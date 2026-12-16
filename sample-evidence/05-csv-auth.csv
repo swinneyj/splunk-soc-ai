@@ -1,0 +1,3 @@
+_time,host,EventCode,User,TargetUserName,LogonType,IpAddress,WorkstationName,signature
+2026-12-15T12:03:58-05:00,WKS-LAB-0142,4624,user.test,user.test,3,192.0.2.91,WKS-LAB-0142,Access - Inactive Account Usage
+2026-12-15T12:04:11-05:00,WKS-LAB-0142,4624,user.test,user.test,3,192.0.2.91,WKS-LAB-0142,Access - Inactive Account Usage

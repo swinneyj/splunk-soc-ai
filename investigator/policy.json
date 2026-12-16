@@ -1,0 +1,70 @@
+{
+  "version": "2.1",
+  "mode": "read_only_autonomous",
+  "splunk_rest_namespace": "/servicesNS/splunk_analyst/SplunkEnterpriseSecuritySuite/search/jobs",
+  "model": {
+    "provider": "gemini",
+    "name": "gemini-2.5-flash",
+    "offline_fallback": "mock",
+    "temperature": 0.0
+  },
+  "execution_limits": {
+    "max_auto_queries": 5,
+    "max_rows_per_query": 200,
+    "max_lookback_days": 30,
+    "latest_time_pad_minutes": 5,
+    "forbid_inline_iso_time_bounds": true
+  },
+  "allowed_indexes": [
+    "notable",
+    "Windows"
+  ],
+  "allowed_lookups": [
+    "dns_resolution_map_v2.csv",
+    "high_risk_hosts.csv"
+  ],
+  "allowed_rest_endpoints": [
+    "/servicesNS/-/-/saved/searches"
+  ],
+  "blocked_spl_patterns": [
+    "index=*",
+    "index=\\*"
+  ],
+  "blocked_spl_commands": [
+    "collect",
+    "outputlookup",
+    "outputcsv",
+    "delete",
+    "sendemail",
+    "script",
+    "run",
+    "map"
+  ],
+  "output_enums": {
+    "verdict": [
+      "True Positive",
+      "Benign Positive",
+      "False Positive",
+      "Inconclusive"
+    ],
+    "recommended_status": [
+      "Resolved",
+      "In Progress",
+      "Pending"
+    ],
+    "recommended_disposition": [
+      "True Positive - Suspicious Activity",
+      "Benign Positive - Suspicious But Expected",
+      "False Positive - Incorrect Analytic Logic",
+      "False Positive - Inaccurate Data",
+      "Undetermined"
+    ]
+  },
+  "guardrails": {
+    "require_raw_trigger_for_benign_verdict": true,
+    "forbid_bare_shell_suppression_recommendations": true,
+    "auto_pivot_4104_on_bare_powershell": true,
+    "gemini_never_receives_raw_identifiers": true,
+    "restore_identifiers_only_into_local_closure_note_and_local_spl": true
+  }
+}

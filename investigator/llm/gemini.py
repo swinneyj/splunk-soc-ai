@@ -1,0 +1,504 @@
+"""Approved Gemini provider. Sends only redacted JSON. Never logs payloads.
+
+Enterprise GenAI Gateway (https://genai-gateway.example.invalid):
+
+- POST /v1/chat/completions  — planner calls (this client)
+- GET  /v1/models            — smoke/auth check
+- GET  /v1/models/{id}       — single-model lookup (no quota)
+
+Google generateContent remains supported when GEMINI_ENDPOINT_URL points at
+generativelanguage.googleapis.com or a :generateContent path.
+
+Auth modes (GEMINI_AUTH_MODE):
+
+- auto          — bearer for openai, x-goog-api-key for google
+- bearer        — Authorization: Bearer <key>   (genai-gateway.example.invalid / Gateway)
+- x-api-key     — x-api-key: <key>
+- api-key       — api-key: <key>
+- x-goog-api-key
+
+Key env vars (first non-empty wins): LLM_TEST_API_KEY, GEMINI_API_KEY,
+GENAI_API_KEY, GOOGLE_API_KEY, OPENAI_API_KEY.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse, urlunparse
+
+
+CLIENT_VERSION = "2026-12-15-genai-test-4"
+
+DEFAULT_GENAI_MIL_URL = "https://genai-gateway.example.invalid/v1/chat/completions"
+DEFAULT_GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "{model}:generateContent"
+)
+DEFAULT_Gateway_MODEL = "gemini-3.8-flash-withtools"
+DEFAULT_GOOGLE_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = DEFAULT_GOOGLE_MODEL
+DEFAULT_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", "60"))
+API_KEY_ENV_VARS = (
+    "LLM_TEST_API_KEY",
+    "GEMINI_API_KEY",
+    "GENAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+)
+
+
+class GeminiError(RuntimeError):
+    """Raised when the Gemini endpoint cannot return a planner decision."""
+
+
+def _sanitize_key(raw: str) -> str:
+    key = (raw or "").strip()
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in {'"', "'"}:
+        key = key[1:-1].strip()
+    if key.lower().startswith("bearer "):
+        key = key[7:].strip()
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in {'"', "'"}:
+        key = key[1:-1].strip()
+    return key
+
+
+def _first_configured_key() -> tuple[str, str]:
+    """Return (env_name, sanitized_key) or ('', '')."""
+    for name in API_KEY_ENV_VARS:
+        key = _sanitize_key(os.environ.get(name) or "")
+        if key:
+            return name, key
+    return "", ""
+
+
+def api_key_configured() -> bool:
+    """True when a live Gateway/Gemini key is present in this process."""
+    return bool(_first_configured_key()[1])
+
+
+def _env_stripped(name: str) -> str:
+    return (os.environ.get(name) or "").strip().strip('"').strip("'")
+
+
+@dataclass(frozen=True)
+class GeminiConfig:
+    api_key: str
+    model: str = DEFAULT_MODEL
+    endpoint_url: str = ""
+    timeout_seconds: int = DEFAULT_TIMEOUT
+    api_style: str = "auto"
+    auth_mode: str = "auto"
+
+    @classmethod
+    def from_env(cls) -> "GeminiConfig":
+        source, api_key = _first_configured_key()
+        if not api_key:
+            raise GeminiError(
+                "LLM_TEST_API_KEY is not configured. Set it in this PowerShell window "
+                "(the same variable that returned HTTP 200 from Invoke-WebRequest), "
+                "or run with INVESTIGATOR_LLM_PROVIDER=mock."
+            )
+        endpoint = _env_stripped("GEMINI_ENDPOINT_URL")
+        model = _env_stripped("GEMINI_MODEL")
+        gatewayish = source == "LLM_TEST_API_KEY" or "genai-gateway.example.invalid" in endpoint.lower()
+        if not endpoint and gatewayish:
+            endpoint = DEFAULT_GENAI_MIL_URL
+        if not model:
+            model = DEFAULT_Gateway_MODEL if gatewayish or "genai-gateway.example.invalid" in endpoint.lower() else DEFAULT_GOOGLE_MODEL
+        return cls(
+            api_key=api_key,
+            model=model,
+            endpoint_url=endpoint,
+            timeout_seconds=int(os.environ.get("GEMINI_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT))),
+            api_style=(_env_stripped("GEMINI_API_STYLE") or "auto").lower() or "auto",
+            auth_mode=(_env_stripped("GEMINI_AUTH_MODE") or "auto").lower() or "auto",
+        )
+
+    def request_url(self) -> str:
+        if self.endpoint_url:
+            return self.endpoint_url
+        return DEFAULT_GEMINI_URL.format(model=self.model)
+
+    def resolved_style(self) -> str:
+        style = self.api_style
+        if style in {"openai", "chat", "chat_completions", "chat-completions"}:
+            return "openai"
+        if style in {"google", "generatecontent", "gemini"}:
+            return "google"
+        url = self.request_url().lower()
+        if any(
+            token in url
+            for token in (
+                "/chat/completions",
+                "/v1/completions",
+                "/v1/responses",
+                "/v1/messages",
+                "genai-gateway.example.invalid",
+                "openai",
+            )
+        ):
+            return "openai"
+        if any(
+            token in url
+            for token in (
+                "generatecontent",
+                "generativelanguage.googleapis.com",
+                "aiplatform.googleapis.com",
+            )
+        ):
+            return "google"
+        return "openai" if self.endpoint_url else "google"
+
+    def resolved_auth(self) -> str:
+        mode = self.auth_mode
+        aliases = {
+            "bearer": "bearer",
+            "authorization": "bearer",
+            "x-api-key": "x-api-key",
+            "x_api_key": "x-api-key",
+            "api-key": "api-key",
+            "api_key": "api-key",
+            "apikey": "api-key",
+            "x-goog-api-key": "x-goog-api-key",
+            "x_goog_api_key": "x-goog-api-key",
+        }
+        if mode in aliases:
+            return aliases[mode]
+        return "bearer" if self.resolved_style() == "openai" else "x-goog-api-key"
+
+    def models_url(self) -> str:
+        """Phase 0 GET /v1/models derived from the chat/completions URL."""
+        parsed = urlparse(self.request_url())
+        path = parsed.path.rstrip("/")
+        replacements = (
+            "/v1/chat/completions",
+            "/v1beta/chat/completions",
+            "/v1/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/embeddings",
+        )
+        lower = path.lower()
+        for suffix in replacements:
+            if lower.endswith(suffix):
+                path = path[: -len(suffix)] + "/v1/models"
+                break
+        else:
+            if lower.endswith("/v1"):
+                path = path + "/models"
+            elif "/v1/" in lower:
+                idx = lower.find("/v1/")
+                path = path[:idx] + "/v1/models"
+            else:
+                path = path.rsplit("/", 1)[0] + "/models" if "/" in path else "/v1/models"
+        return urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+
+    def model_metadata_url(self) -> str:
+        return self.models_url().rstrip("/") + "/" + self.model.lstrip("/")
+
+    def key_fingerprint(self) -> str:
+        key = self.api_key
+        if key.lower().startswith("http://") or key.lower().startswith("https://"):
+            kind = "looks-like-url"
+        elif key.startswith("AIza"):
+            kind = "google-ai-studio"
+        elif key.lower().startswith("sk-"):
+            kind = "sk-prefix"
+        else:
+            kind = "opaque"
+        return f"len={len(key)} kind={kind}"
+
+
+class _KeepAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """urllib strips Authorization on 3xx; genai-gateway.example.invalid 401s if that happens."""
+
+    _AUTH_HEADERS = ("Authorization", "X-Api-Key", "Api-Key", "X-Goog-Api-Key")
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        for name in self._AUTH_HEADERS:
+            value = req.get_header(name) or req.get_header(name.replace("-", "_"))
+            if value:
+                new.add_unredirected_header(name, value)
+                new.add_header(name, value)
+        return new
+
+
+def _urlopen(request: urllib.request.Request, timeout: int):
+    opener = urllib.request.build_opener(_KeepAuthRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+
+class GeminiProvider:
+    name = "gemini"
+
+    def __init__(self, config: GeminiConfig | None = None) -> None:
+        self.config = config or GeminiConfig.from_env()
+
+    def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        url = self.config.request_url()
+        style = self.config.resolved_style()
+        body = _request_body(style, self.config.model, system, user)
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers=_request_headers(self.config),
+        )
+        payload = _read_json(request, self.config)
+        text = _extract_text(payload)
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise GeminiError("Gemini returned non-JSON planner output.") from exc
+
+    def list_models(self) -> dict[str, Any]:
+        request = urllib.request.Request(
+            self.config.models_url(),
+            method="GET",
+            headers=_request_headers(self.config, with_content_type=False),
+        )
+        return _read_json(request, self.config)
+
+    def get_model(self) -> dict[str, Any]:
+        request = urllib.request.Request(
+            self.config.model_metadata_url(),
+            method="GET",
+            headers=_request_headers(self.config, with_content_type=False),
+        )
+        return _read_json(request, self.config)
+
+
+def _read_json(request: urllib.request.Request, config: GeminiConfig) -> dict[str, Any]:
+    try:
+        with _urlopen(request, timeout=config.timeout_seconds) as response:
+            raw = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        raise GeminiError(_http_error_message(config, exc)) from exc
+    except urllib.error.URLError as exc:
+        raise GeminiError(f"Gemini endpoint is unreachable: {exc.reason}.") from exc
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise GeminiError("Gemini returned non-JSON.") from exc
+    if not isinstance(payload, dict):
+        raise GeminiError("Unexpected Gemini response schema.")
+    return payload
+
+
+def _request_headers(config: GeminiConfig, with_content_type: bool = True) -> dict[str, str]:
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": f"splunk-investigator/{CLIENT_VERSION}",
+    }
+    if with_content_type:
+        headers["Content-Type"] = "application/json"
+    auth = config.resolved_auth()
+    if auth == "bearer":
+        headers["Authorization"] = f"Bearer {config.api_key}"
+    elif auth == "x-api-key":
+        headers["x-api-key"] = config.api_key
+    elif auth == "api-key":
+        headers["api-key"] = config.api_key
+    else:
+        headers["x-goog-api-key"] = config.api_key
+    org = os.environ.get("GEMINI_ORGANIZATION", "").strip()
+    if org:
+        headers["OpenAI-Organization"] = org
+    extra = os.environ.get("GEMINI_EXTRA_HEADER", "").strip()
+    if extra and ":" in extra:
+        name, value = extra.split(":", 1)
+        name = name.strip()
+        if name.lower() not in {"authorization", "x-api-key", "api-key", "x-goog-api-key"}:
+            headers[name] = value.strip()
+    return headers
+
+
+def _wants_json_response_format(style: str) -> bool:
+    raw = os.environ.get("GEMINI_JSON_RESPONSE_FORMAT")
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+    # Gateway / Phase 0 chat/completions may 400 on response_format.
+    return style != "openai"
+
+
+def _request_body(style: str, model: str, system: str, user: str) -> dict[str, Any]:
+    if style == "openai":
+        body: dict[str, Any] = {
+            "model": model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        if _wants_json_response_format(style):
+            body["response_format"] = {"type": "json_object"}
+        max_tokens = os.environ.get("GEMINI_MAX_TOKENS", "").strip()
+        if max_tokens.isdigit():
+            body["max_tokens"] = int(max_tokens)
+        return body
+    return {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {
+            "temperature": 0,
+            "responseMimeType": "application/json",
+        },
+    }
+
+
+def _http_error_message(config: GeminiConfig, exc: urllib.error.HTTPError) -> str:
+    if exc.code == 401:
+        return (
+            f"Gemini HTTP 401 Unauthorized ({CLIENT_VERSION}; "
+            f"style={config.resolved_style()} auth={config.resolved_auth()} "
+            f"{config.key_fingerprint()}). "
+            "genai-gateway.example.invalid expects Authorization: Bearer <LLM_TEST_API_KEY> "
+            "from THIS PowerShell window. A Google AI Studio key (AIza...) "
+            "will 401. Confirm LLM_TEST_API_KEY is set here, then retry."
+        )
+    detail = ""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")[:240]
+        lowered = raw.lower()
+        if raw and "key" not in lowered and "token" not in lowered and "bearer" not in lowered:
+            detail = f" Body: {raw}"
+    except Exception:
+        detail = ""
+    if exc.code in {400, 404, 422}:
+        return (
+            f"Gemini request failed with HTTP {exc.code} "
+            f"(model={config.model} style={config.resolved_style()})."
+            f"{detail}"
+        )
+    return f"Gemini request failed with HTTP {exc.code}.{detail}"
+
+
+def _extract_text(payload: dict[str, Any]) -> str:
+    text = _raw_text(payload)
+    return _strip_json_fence(text)
+
+
+def _raw_text(payload: dict[str, Any]) -> str:
+    if not isinstance(payload, dict):
+        raise GeminiError("Unexpected Gemini response schema.")
+    try:
+        message = payload["choices"][0]["message"]
+        content = message.get("content")
+        if isinstance(content, list):
+            chunks = []
+            for part in content:
+                if isinstance(part, dict):
+                    chunks.append(str(part.get("text") or part.get("content") or ""))
+                else:
+                    chunks.append(str(part))
+            text = "".join(chunks).strip()
+            if text:
+                return text
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+    except (KeyError, IndexError, TypeError):
+        pass
+    try:
+        output = payload.get("output")
+        if isinstance(output, list):
+            chunks = []
+            for item in output:
+                if not isinstance(item, dict):
+                    continue
+                for part in item.get("content") or []:
+                    if isinstance(part, dict) and part.get("text"):
+                        chunks.append(str(part["text"]))
+            text = "".join(chunks).strip()
+            if text:
+                return text
+    except (KeyError, IndexError, TypeError):
+        pass
+    try:
+        parts = payload["candidates"][0]["content"]["parts"]
+        chunks = [str(part.get("text", "")) for part in parts]
+        text = "".join(chunks).strip()
+        if text:
+            return text
+    except (KeyError, IndexError, TypeError):
+        pass
+    raise GeminiError("Unexpected Gemini response schema.")
+
+
+def _strip_json_fence(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return stripped
+
+
+def _model_ids(payload: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    data = payload.get("data") or payload.get("models") or []
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict):
+                ident = item.get("id") or item.get("name") or ""
+                if ident:
+                    ids.append(str(ident))
+            elif item:
+                ids.append(str(item))
+    return ids
+
+
+def diagnose() -> None:
+    print(f"CLIENT_VERSION={CLIENT_VERSION}")
+    print(f"file={__file__}")
+    config = GeminiConfig.from_env()
+    print(f"url={config.request_url()}")
+    print(f"models_url={config.models_url()}")
+    print(f"model={config.model}")
+    print(f"style={config.resolved_style()}")
+    print(f"auth={config.resolved_auth()}")
+    print(f"key={config.key_fingerprint()}")
+    if "looks-like-url" in config.key_fingerprint():
+        raise GeminiError("GEMINI_API_KEY looks like a URL. That field is the portal key, not the endpoint.")
+    if "google-ai-studio" in config.key_fingerprint():
+        print("WARN: key looks like Google AI Studio (AIza...). genai-gateway.example.invalid will 401.")
+    provider = GeminiProvider(config)
+    if config.resolved_style() == "openai":
+        print("step=GET /v1/models (optional)")
+        try:
+            catalog = provider.list_models()
+            ids = _model_ids(catalog)
+            print(f"models_visible={len(ids)}")
+            if config.model in ids:
+                print("configured_model_in_catalog=yes")
+            elif ids:
+                print("configured_model_in_catalog=no")
+                print("catalog_sample=" + ",".join(ids[:8]))
+        except GeminiError as exc:
+            print(f"models_catalog_skipped={exc}")
+    print("step=POST /v1/chat/completions")
+    out = provider.complete_json(
+        "Return JSON only. No markdown.",
+        '{"instruction":"reply with {\\"ok\\":true,\\"source\\":\\"genai-test\\"}"}',
+    )
+    print("OK keys:", sorted(out.keys())[:8])
+    print("OK sample:", json.dumps({k: out[k] for k in list(out)[:4]}))
+
+
+if __name__ == "__main__":
+    try:
+        diagnose()
+    except GeminiError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)

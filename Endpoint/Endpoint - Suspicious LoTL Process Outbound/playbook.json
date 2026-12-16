@@ -1,0 +1,57 @@
+{
+  "playbook_id": "lotl_outbound_connection",
+  "match_rules": ["Suspicious LotL Process Outbound Connection"],
+  "entity_mapping": {
+    "affected_host_fields": ["src_host", "orig_host", "src", "host"],
+    "destination_fields": ["alert_destination", "destinationips", "dest"]
+  },
+  "allowed_indexes": ["notable", "Windows"],
+  "allowed_lookups": ["dns_resolution_map_v2.csv"],
+  "rule_schedule_context": "This correlation search runs once daily at approximately 02:00 EST over the prior 24 hours. The notable _time is the scheduled correlation-search execution time, not the endpoint event time. Matching Sysmon EventCode 1, 3, and 22 activity within the prior 24 hours is the triggering event; do not spend follow-up turns searching for activity specifically at the 02:00 notable timestamp.",
+  "max_auto_queries": 5,
+  "max_rows_per_query": 200,
+  "initial_queries": [
+    {
+      "name": "rule_history_30d",
+      "purpose": "Rule-health context",
+      "spl": "index=notable search_name=\"Endpoint - Suspicious LotL Process Outbound Connection - Rule\" | stats count dc(src_host) as host_count values(alert_destination) as dests values(process_name) as procs earliest(_time) as first_seen latest(_time) as last_seen",
+      "earliest": "-30d",
+      "latest": "now"
+    },
+    {
+      "name": "sysmon_correlation",
+      "purpose": "Process lineage and connection/DNS evidence",
+      "spl": "index=Windows sourcetype=\"XmlWinEventLog\" source=\"XmlWinEventLog:Microsoft-Windows-Sysmon/Operational\" host=\"{host}*\" EventCode IN (1,3,11,22) (Image=\"*{process_name}*\" OR ParentImage=\"*{process_name}*\") (DestinationIp=\"{destination_ip}\" OR User=\"*{username}*\") | table _time EventCode host User ProcessGuid ParentProcessGuid Image CommandLine ParentImage ParentCommandLine TargetFilename Initiated DestinationIp DestinationHostname DestinationPort QueryName QueryResults QueryStatus | sort 0 -_time",
+      "earliest": "{telemetry_earliest}",
+      "latest": "{telemetry_latest}"
+    },
+    {
+      "name": "dest_ip_prevalence_30d",
+      "purpose": "Destination ownership and prevalence",
+      "spl": "index=Windows sourcetype=\"XmlWinEventLog\" source=\"XmlWinEventLog:Microsoft-Windows-Sysmon/Operational\" EventCode=3 Initiated=true DestinationIp=\"{destination_ip}\" | stats count dc(host) as host_count values(host) as hosts values(User) as users values(Image) as images values(DestinationPort) as ports earliest(_time) as first_seen latest(_time) as last_seen",
+      "earliest": "-30d",
+      "latest": "now"
+    },
+    {
+      "name": "dns_attribution",
+      "purpose": "DNS attribution",
+      "spl": "| inputlookup dns_resolution_map_v2.csv | search dest_ip=\"{destination_ip}\" | table lc_host dest_ip remoteURL first_seen_epoch last_seen_epoch",
+      "earliest": "-24h",
+      "latest": "now"
+    },
+    {
+      "name": "powershell_script_block",
+      "purpose": "Interactive PowerShell command evidence for bare shell launches",
+      "spl": "index=Windows source=\"XmlWinEventLog:Microsoft-Windows-PowerShell/Operational\" host=\"{host}*\" EventCode IN (4103,4104) (UserID=\"*{username}*\" OR Message=\"*{username}*\") | table _time EventCode host UserID ScriptBlockText Payload Path Message | sort 0 -_time",
+      "earliest": "{telemetry_earliest}",
+      "latest": "{telemetry_latest}"
+    }
+  ],
+  "required_questions": [
+    "What parent process spawned the LoTL binary and with what command line?",
+    "Is the destination IP/domain attributed to a known business service or SaaS?",
+    "How many other hosts contacted this destination in the last 30 days?",
+    "Is this correlation rule firing repeatedly on benign admin/system activity?"
+  ],
+  "conclusion_criteria": "Conclude after the evidence pillars are answered, confidence is at least 0.80 without a high-impact gap, or five automatic follow-up searches execute."
+}

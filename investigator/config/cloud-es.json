@@ -1,0 +1,13 @@
+{
+  "environment_id": "cloud-es",
+  "display_name": "Enterprise Cloud ES (cloudes)",
+  "base_url": "https://splunk-cloud.test",
+  "transport": "powershell_cloud_es",
+  "rest_client": "../../splunk_helpers/Invoke-CloudEsSplunkRest.ps1",
+  "default_username": "",
+  "reports_directory_name": "SplunkInvestigations-CloudES",
+  "database_name": "splunk_investigations",
+  "verify_tls": true,
+  "requires_windows_powershell": true,
+  "requires_cac": true
+}

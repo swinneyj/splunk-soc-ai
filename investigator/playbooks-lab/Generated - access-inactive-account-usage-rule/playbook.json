@@ -1,0 +1,73 @@
+{
+  "starter_version": 2,
+  "playbook_id": "lab_access_inactive_account_usage_rule",
+  "match_rules": [
+    "Access - Inactive Account Usage - Rule"
+  ],
+  "entity_mapping": {
+    "affected_host_fields": [
+      "src_host",
+      "orig_host",
+      "src",
+      "dest_host",
+      "dvc"
+    ],
+    "identity_fields": [
+      "user",
+      "src_user",
+      "User",
+      "TargetUserName",
+      "AccountName"
+    ],
+    "activity_time_fields": [
+      "lastTime",
+      "last_time",
+      "last_seen"
+    ],
+    "destination_fields": [
+      "alert_destination",
+      "destinationips",
+      "dest_ip",
+      "dest",
+      "title"
+    ]
+  },
+  "allowed_indexes": [
+    "notable",
+    "Windows"
+  ],
+  "allowed_lookups": [],
+  "rule_schedule_context": "Lab identity/account starter. The notable `host` field is typically the search head, not the affected endpoint. Investigate the user/identifier and `lastTime` activity window. Compact 12-hex values (especially VMware OUI 005056) may be MAC/device identifiers that bypassed a colon-separated MAC filter in the correlation search.",
+  "max_auto_queries": 5,
+  "max_rows_per_query": 200,
+  "initial_queries": [
+    {
+      "name": "starter_identity_notable_history",
+      "purpose": "Recover this identifier's notable history including lastTime and inactiveDays",
+      "spl": "index=notable search_name=\"Access - Inactive Account Usage - Rule\" user=\"{user}\" | table _time event_id search_name user tag inactiveDays lastTime src_host orig_host dest host process_name alert_destination status_label | sort 0 -_time",
+      "earliest": "-30d",
+      "latest": "now"
+    },
+    {
+      "name": "starter_windows_identity_context",
+      "purpose": "Collect Windows logon and process telemetry for the identifier around last activity",
+      "spl": "index=Windows (\"{user}\" OR User=\"{user}\" OR user=\"{user}\" OR TargetUserName=\"{user}\" OR AccountName=\"{user}\" OR SubjectUserName=\"{user}\") EventCode IN (4624,4625,4648,4768,4776,1,3) | table _time host source sourcetype EventCode User user TargetUserName AccountName SubjectUserName Image ParentImage CommandLine DestinationIp DestinationHostname DestinationPort | sort 0 -_time",
+      "earliest": "{telemetry_earliest}",
+      "latest": "{telemetry_latest}"
+    },
+    {
+      "name": "starter_windows_identifier_string",
+      "purpose": "Search Windows telemetry for compact and colon/dash MAC-like forms of the identifier",
+      "spl": "index=Windows (\"{user}\" OR \"{user_mac_colon}\" OR \"{user_mac_dash}\") | head 200 | table _time host source sourcetype EventCode User user Image ParentImage CommandLine DestinationIp DestinationHostname DestinationPort | sort 0 -_time",
+      "earliest": "{telemetry_earliest}",
+      "latest": "{telemetry_latest}"
+    }
+  ],
+  "required_questions": [
+    "Is the notable identifier a user account, a computer account, or a MAC/device/VM UUID?",
+    "What lastTime / inactiveDays values did the analytic report, and was raw triggering telemetry recovered?",
+    "Which host, authentication source, process, or destination actually used the identifier?",
+    "Did the correlation MAC/device filter miss a compact hex form that should be excluded?"
+  ],
+  "conclusion_criteria": "Starter only: conclude Inconclusive unless raw triggering telemetry for this identifier is recovered. Do not treat the notable host field as the affected endpoint when it is the search head. Do not recommend suppressing the identifier until identity normalization is validated."
+}

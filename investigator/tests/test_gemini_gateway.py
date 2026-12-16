@@ -1,0 +1,458 @@
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from llm.gateway import InvestigationSession
+from llm.gemini import GeminiError, GeminiProvider
+from llm.mock import MockGeminiProvider
+from llm.query_policy import PolicyViolation, validate_spl
+from llm.redaction import redact_payload
+from llm.staging import EncryptedStaging
+from llm.token_vault import TokenVault
+import investigation_service as service
+
+
+PLAYBOOK = ROOT / "playbooks-lab" / "Generated - access-inactive-account-usage-rule" / "playbook.json"
+
+
+def _playbook():
+    return service.load_playbook(PLAYBOOK)
+
+
+class TokenVaultTests(unittest.TestCase):
+    def test_interns_stable_tokens_and_restores(self):
+        vault = TokenVault("inv-1")
+        first = vault.intern("USER", "user.test")
+        second = vault.intern("USER", "USER.TEST")
+        # Identifier matching is case-insensitive; repeated values retain one token.
+        self.assertEqual(first, second)
+        self.assertEqual(first, "[USER_1]")
+        self.assertEqual(vault.restore(f"account {first} on [HOST_1]"), "account user.test on [HOST_1]")
+        self.assertTrue(vault.contains_raw_identifier("talk to user.test"))
+        vault.close()
+        with self.assertRaises(RuntimeError):
+            vault.intern("USER", "other")
+
+
+class RedactionTests(unittest.TestCase):
+    def test_redacts_identifiers_and_secrets(self):
+        vault = TokenVault("inv-2")
+        payload = {
+            "user": "user.test",
+            "src_host": "WKS-LAB-0142",
+            "dest": "192.0.2.91",
+            "edipi": "1234567890",
+            "email": "user.test@example.invalid",
+            "note": "password=SuperSecret!99 TEST\\user.test",
+        }
+        redacted = redact_payload(payload, vault)
+        blob = json.dumps(redacted)
+        for raw in ("user.test", "WKS-LAB-0142", "192.0.2.91", "1234567890", "SuperSecret!99"):
+            self.assertNotIn(raw, blob)
+        self.assertTrue(str(redacted["user"]).startswith("[USER_"))
+        self.assertTrue(str(redacted["src_host"]).startswith("[HOST_"))
+        self.assertTrue(str(redacted["dest"]).startswith("[IP_"))
+        self.assertTrue(str(redacted["edipi"]).startswith("[EDIPI_"))
+
+
+class QueryPolicyTests(unittest.TestCase):
+    def test_blocks_writes_and_unbounded_index(self):
+        playbook = _playbook()
+        with self.assertRaises(PolicyViolation):
+            validate_spl("index=Windows | delete", allowed_indexes=playbook.allowed_indexes)
+        with self.assertRaises(PolicyViolation):
+            validate_spl("index=* | head 10", allowed_indexes=playbook.allowed_indexes)
+        with self.assertRaises(PolicyViolation):
+            validate_spl("index=linux | head 10", allowed_indexes=playbook.allowed_indexes)
+        ok = validate_spl(
+            'index=Windows User="x" | head 10',
+            allowed_indexes=playbook.allowed_indexes,
+            allowed_lookups=playbook.allowed_lookups,
+        )
+        self.assertIn("index=Windows", ok)
+
+
+class StagingTests(unittest.TestCase):
+    def test_encrypts_then_wipes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = EncryptedStaging("inv-3", root=Path(tmp))
+            staging.put_json("notable", {"user": "user.test"})
+            self.assertEqual(staging.get_json("notable")["user"], "user.test")
+            raw = next(Path(tmp).joinpath("inv-3").glob("*.bin")).read_bytes()
+            self.assertNotIn(b"user.test", raw)
+            staging.wipe()
+            self.assertFalse(staging.exists())
+            staging.assert_wiped()
+
+
+class GatewayTests(unittest.TestCase):
+    def test_mock_session_redacts_restores_and_wipes(self):
+        playbook = _playbook()
+        notable = {
+            "user": "user.test", "src_host": "WKS-LAB-0142",
+            "dest": "192.0.2.91", "edipi": "1234567890",
+            "email": "user.test@example.invalid",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            session = InvestigationSession(provider=MockGeminiProvider(), staging_root=Path(tmp))
+            session.ingest("notable", notable)
+            investigation = {"notable": notable, "alert_user": "user.test", "host": "WKS-LAB-0142"}
+            query = session.request_decision(investigation, [], playbook)
+            self.assertEqual(query.action, "query")
+            self.assertIn("user.test", query.spl)
+            user_prompt = query.redacted_request["user"]
+            self.assertNotIn("user.test", user_prompt)
+            self.assertNotIn("192.0.2.91", user_prompt)
+            conclude = session.request_decision(investigation, [], playbook, budget_exhausted=True)
+            self.assertEqual(conclude.action, "conclude")
+            self.assertIn("user.test", conclude.conclusion["closure_note"])
+            gemini_note = conclude.redacted_response["conclusion"]["closure_note"]
+            self.assertNotIn("user.test", gemini_note)
+            session.close()
+            self.assertFalse(session.staging.exists())
+            session.staging.assert_wiped()
+
+    def test_service_uses_attached_gateway(self):
+        playbook = _playbook()
+        from llm.gateway import attach_session, reset_session
+        session = InvestigationSession(provider=MockGeminiProvider())
+        attach_session(session)
+        try:
+            investigation = {"alert_user": "user.test", "host": "WKS-LAB-0142", "notable": {"user": "user.test"}}
+            decision = service.request_autonomous_decision(investigation, [], playbook, "mock")
+            self.assertEqual(decision.action, "query")
+            self.assertTrue(decision.spl.startswith("index=Windows"))
+        finally:
+            reset_session()
+
+    def test_masks_windows_profile_path_in_foundation_prompt(self):
+        playbook = _playbook()
+        foundation = (
+            "Rule metadata:\n"
+            r'{"source": "C:\Users\<ANALYST_USERNAME>\\AppData\\Local\\Temp\\splunk-investigator-web\\paste.log"}'
+        )
+        investigation = {
+            "alert_user": "user.test",
+            "host": "WKS-LAB-0142",
+            "ad_hoc_submission": {
+                "source": r"C:\Users\<ANALYST_USERNAME>\AppData\Local\Temp\splunk-investigator-web\paste.log",
+                "provenance": "analyst-submitted-unverified",
+            },
+            "notable": {"user": "user.test", "src_host": "WKS-LAB-0142", "dest": "192.0.2.91"},
+        }
+        session = InvestigationSession(provider=MockGeminiProvider())
+        session.ingest("investigation", investigation)
+        decision = session.request_decision(investigation, [], playbook, foundation_prompt=foundation)
+        user_prompt = decision.redacted_request["user"]
+        self.assertEqual(decision.action, "query")
+        self.assertNotIn("ANALYS~1.TST", user_prompt)
+        self.assertNotIn("user.test", user_prompt)
+        self.assertNotIn("192.0.2.91", user_prompt)
+
+    def test_keeps_authorized_infrastructure_examples_in_foundation_prompt(self):
+        playbook = _playbook()
+        foundation = "Authorized SMTP: mail.example.invalid (198.51.100.24)"
+        investigation = {
+            "alert_user": "user.test",
+            "host": "WKS-LAB-0142",
+            "notable": {"user": "user.test", "src_host": "WKS-LAB-0142"},
+        }
+        session = InvestigationSession(provider=MockGeminiProvider())
+        session.ingest("investigation", investigation)
+        decision = session.request_decision(investigation, [], playbook, foundation_prompt=foundation)
+        user_prompt = decision.redacted_request["user"]
+        self.assertIn("198.51.100.24", user_prompt)
+        self.assertIn("mail.example.invalid", user_prompt)
+        self.assertNotIn("user.test", user_prompt)
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return json.dumps(self._payload).encode("utf-8")
+
+
+class ApiGatewayProviderTests(unittest.TestCase):
+    def test_openai_responses_request_and_parse(self):
+        from llm.api_gateway import ApiGatewayConfig, ApiGatewayProvider
+
+        config = ApiGatewayConfig(
+            api_key="gateway-key",
+            model="gpt-5.4",
+            endpoint_url="https://api.gateway.example.invalid/server/openai/v1/responses",
+        )
+        provider = ApiGatewayProvider(config)
+        captured = {}
+
+        def fake_urlopen(request, timeout=60):
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return _FakeResponse({
+                "output": [{
+                    "type": "message",
+                    "content": [{
+                        "type": "output_text",
+                        "text": json.dumps({"action": "query", "spl": "index=Windows | head 10"}),
+                    }],
+                }]
+            })
+
+        with patch("llm.api_gateway._urlopen", side_effect=fake_urlopen):
+            payload = provider.complete_json("system prompt", "redacted user prompt")
+        self.assertEqual(payload["action"], "query")
+        self.assertEqual(captured["url"], config.endpoint_url)
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer gateway-key")
+        self.assertEqual(captured["body"]["instructions"], "system prompt")
+        self.assertEqual(captured["body"]["input"], "redacted user prompt")
+
+    def test_anthropic_messages_request_and_parse(self):
+        from llm.api_gateway import ApiGatewayConfig, ApiGatewayProvider
+
+        config = ApiGatewayConfig(
+            api_key="gateway-key",
+            model="claude-sonnet-5",
+            endpoint_url="https://api.gateway.example.invalid/server/anthropic/v1/messages",
+        )
+        provider = ApiGatewayProvider(config)
+        captured = {}
+
+        def fake_urlopen(request, timeout=60):
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return _FakeResponse({
+                "content": [{
+                    "type": "text",
+                    "text": json.dumps({"action": "conclude", "conclusion": {"verdict": "Inconclusive"}}),
+                }]
+            })
+
+        with patch("llm.api_gateway._urlopen", side_effect=fake_urlopen):
+            payload = provider.complete_json("system prompt", "redacted user prompt")
+        self.assertEqual(payload["action"], "conclude")
+        headers = {key.lower(): value for key, value in captured["headers"].items()}
+        self.assertEqual(headers["x-api-key"], "gateway-key")
+        self.assertEqual(headers["anthropic-version"], "2023-06-01")
+        self.assertEqual(captured["body"]["system"], "system prompt")
+        self.assertEqual(captured["body"]["messages"][0]["role"], "user")
+
+
+class PlannerTests(unittest.TestCase):
+    def test_deterministic_planner_suggests_multiple_policy_valid_queries(self):
+        from llm.planner import suggest_queries
+
+        playbook = _playbook()
+        investigation = {
+            "alert_user": "[USER_1]",
+            "host": "[HOST_1]",
+            "destination_ip": "[IP_1]",
+            "process_name": "powershell.exe",
+            "search_name": "Access - Inactive Account Usage - Rule",
+            "time_window": {"earliest": "-24h", "latest": "now"},
+        }
+        suggestions = suggest_queries(investigation, playbook, [], limit=5)
+        self.assertGreaterEqual(len(suggestions), 3)
+        titles = [item["title"] for item in suggestions]
+        self.assertIn("Identity telemetry", titles)
+        self.assertIn("PowerShell script-block pivot", titles)
+        for item in suggestions:
+            validate_spl(
+                item["spl"],
+                allowed_indexes=playbook.allowed_indexes,
+                allowed_lookups=playbook.allowed_lookups,
+                max_rows=item["max_rows"],
+                playbook_max_rows=playbook.max_rows_per_query,
+            )
+
+    def test_planner_dedupes_queries_already_in_timeline(self):
+        from llm.planner import suggest_queries
+
+        playbook = _playbook()
+        investigation = {"alert_user": "[USER_1]", "host": "[HOST_1]"}
+        first = suggest_queries(investigation, playbook, [], limit=1)[0]
+        timeline = [{"state": "executed", "proposal": {"spl": first["spl"]}}]
+        second = suggest_queries(investigation, playbook, timeline, limit=1)[0]
+        self.assertNotEqual(first["spl"], second["spl"])
+
+
+class GeminiProviderTests(unittest.TestCase):
+    def test_parses_generate_content_json(self):
+        provider = GeminiProvider.__new__(GeminiProvider)
+        from llm.gemini import GeminiConfig
+        provider.config = GeminiConfig(
+            api_key="test-key",
+            model="gemini-2.5-flash",
+            endpoint_url="https://example.invalid/models/gemini-2.5-flash:generateContent",
+        )
+        payload_body = {
+            "candidates": [{
+                "content": {"parts": [{"text": json.dumps({"action": "conclude", "conclusion": {"verdict": "Inconclusive"}})}]}
+            }]
+        }
+        with patch("llm.gemini._urlopen", return_value=_FakeResponse(payload_body)):
+            payload = provider.complete_json("sys", "user")
+        self.assertEqual(payload["action"], "conclude")
+
+    def test_genai_mil_uses_openai_chat_completions(self):
+        from llm.gemini import GeminiConfig, _request_body, _request_headers
+
+        config = GeminiConfig(
+            api_key="test-key",
+            model="gemini-2.5-flash",
+            endpoint_url="https://genai-gateway.example.invalid/v1/chat/completions",
+        )
+        self.assertEqual(config.resolved_style(), "openai")
+        self.assertEqual(config.resolved_auth(), "bearer")
+        headers = _request_headers(config)
+        self.assertEqual(headers["Authorization"], "Bearer test-key")
+        self.assertNotIn("x-goog-api-key", headers)
+        body = _request_body(config.resolved_style(), config.model, "sys", "user")
+        self.assertEqual(body["messages"][0]["role"], "system")
+        self.assertNotIn("response_format", body)
+
+        provider = GeminiProvider.__new__(GeminiProvider)
+        provider.config = config
+        captured = {}
+
+        def fake_urlopen(request, timeout=60):
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return _FakeResponse({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps({"action": "query", "spl": "index=Windows | head 10"}),
+                    }
+                }]
+            })
+
+        with patch("llm.gemini._urlopen", side_effect=fake_urlopen):
+            payload = provider.complete_json("sys", "user")
+        self.assertEqual(payload["action"], "query")
+        self.assertEqual(captured["url"], "https://genai-gateway.example.invalid/v1/chat/completions")
+        self.assertEqual(captured["body"]["model"], "gemini-2.5-flash")
+        self.assertTrue(
+            any(k.lower() == "authorization" and v == "Bearer test-key" for k, v in captured["headers"].items())
+        )
+
+    def test_strips_markdown_fence_from_chat_content(self):
+        from llm.gemini import GeminiConfig
+
+        provider = GeminiProvider.__new__(GeminiProvider)
+        provider.config = GeminiConfig(
+            api_key="test-key",
+            endpoint_url="https://genai-gateway.example.invalid/v1/chat/completions",
+        )
+        fenced = "```json\n" + json.dumps({"action": "conclude", "conclusion": {"verdict": "Benign"}}) + "\n```"
+        with patch(
+            "llm.gemini._urlopen",
+            return_value=_FakeResponse({"choices": [{"message": {"content": fenced}}]}),
+        ):
+            payload = provider.complete_json("sys", "user")
+        self.assertEqual(payload["conclusion"]["verdict"], "Benign")
+
+    def test_models_url_from_chat_completions(self):
+        from llm.gemini import GeminiConfig
+
+        config = GeminiConfig(
+            api_key="test-key",
+            model="gemini-2.5-flash",
+            endpoint_url="https://genai-gateway.example.invalid/v1/chat/completions",
+        )
+        self.assertEqual(config.models_url(), "https://genai-gateway.example.invalid/v1/models")
+        self.assertEqual(config.model_metadata_url(), "https://genai-gateway.example.invalid/v1/models/gemini-2.5-flash")
+
+    def test_gateway_key_defaults_to_genai_mil(self):
+        from llm.gemini import GeminiConfig, _request_headers
+
+        env = {
+            "LLM_TEST_API_KEY": "gateway-test-key",
+            "GEMINI_ENDPOINT_URL": "",
+            "GEMINI_MODEL": "",
+            "GEMINI_API_KEY": "",
+            "GOOGLE_API_KEY": "",
+            "GENAI_API_KEY": "",
+            "OPENAI_API_KEY": "",
+        }
+        with patch.dict("os.environ", env, clear=False):
+            config = GeminiConfig.from_env()
+        self.assertEqual(config.api_key, "gateway-test-key")
+        self.assertEqual(config.request_url(), "https://genai-gateway.example.invalid/v1/chat/completions")
+        self.assertEqual(config.model, "gemini-3.8-flash-withtools")
+        self.assertEqual(config.resolved_style(), "openai")
+        self.assertEqual(config.resolved_auth(), "bearer")
+        headers = _request_headers(config)
+        self.assertEqual(headers["Authorization"], "Bearer gateway-test-key")
+        self.assertNotIn("x-goog-api-key", headers)
+
+    def test_strips_bearer_prefix_and_quotes(self):
+        from llm.gemini import GeminiConfig
+
+        env = {
+            "GEMINI_API_KEY": 'Bearer "abc123"',
+            "GEMINI_ENDPOINT_URL": "https://genai-gateway.example.invalid/v1/chat/completions",
+            "GEMINI_MODEL": "gemini-2.5-flash",
+        }
+        with patch.dict("os.environ", env, clear=False):
+            config = GeminiConfig.from_env()
+        self.assertEqual(config.api_key, "abc123")
+        self.assertEqual(config.resolved_auth(), "bearer")
+
+    def test_401_message_has_no_secret(self):
+        from llm.gemini import GeminiConfig, _http_error_message
+        import urllib.error
+        from io import BytesIO
+
+        config = GeminiConfig(
+            api_key="super-secret-portal-key",
+            endpoint_url="https://genai-gateway.example.invalid/v1/chat/completions",
+        )
+        exc = urllib.error.HTTPError(
+            "https://genai-gateway.example.invalid/v1/chat/completions",
+            401,
+            "Unauthorized",
+            hdrs=None,
+            fp=BytesIO(b'{"error":"invalid_api_key super-secret-portal-key"}'),
+        )
+        msg = _http_error_message(config, exc)
+        self.assertIn("HTTP 401", msg)
+        self.assertIn("auth=bearer", msg)
+        self.assertNotIn("super-secret-portal-key", msg)
+
+    def test_missing_key_errors(self):
+        with patch.dict("os.environ", {"GEMINI_API_KEY": ""}, clear=False):
+            env = {
+                k: v
+                for k, v in __import__("os").environ.items()
+                if k not in {
+                    "LLM_TEST_API_KEY",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "GENAI_API_KEY",
+                    "OPENAI_API_KEY",
+                }
+            }
+            with patch.dict("os.environ", env, clear=True):
+                with self.assertRaises(GeminiError):
+                    GeminiProvider()
+
+
+if __name__ == "__main__":
+    unittest.main()

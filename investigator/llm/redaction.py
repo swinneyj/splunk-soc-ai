@@ -1,0 +1,162 @@
+"""Redact identifiers and secrets before any Gemini request."""
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from .token_vault import TokenVault
+
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+IPV6_RE = re.compile(r"\b(?:[A-Fa-f0-9]{1,4}:){2,7}[A-Fa-f0-9]{1,4}\b")
+MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}([-:])){5}[0-9A-Fa-f]{2}\b")
+COMPACT_MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{12})\b")
+EDIPI_RE = re.compile(r"\b\d{10}\b")
+FQDN_RE = re.compile(
+    r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:example\.invalid|local|internal|corp|lan)\b",
+    re.IGNORECASE,
+)
+HOSTNAME_RE = re.compile(
+    r"\b(?:WKS|NDC|Lab|HOST|SRV|WKSTN|LAPTOP|DESKTOP|VM)-[A-Za-z0-9-]+\b",
+    re.IGNORECASE,
+)
+# Negative lookbehind so C:\Users\<ANALYST_USERNAME> is not treated as DOMAIN\user.
+DOMAIN_USER_RE = re.compile(
+    r"(?<![\\:])\b[A-Za-z][A-Za-z0-9._-]{1,32}\\[A-Za-z][A-Za-z0-9._-]{1,64}\b"
+)
+UPN_USER_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9._-]{1,64}@[A-Za-z0-9.-]+\b")
+SECRET_ASSIGN_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|bearer)\s*[:=]\s*([^\s,;]+)"
+)
+BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+=/]{8,}")
+PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL)
+# Matches C:\Users\<ANALYST_USERNAME> and JSON-escaped C:\Users\<ANALYST_USERNAME> including
+# 8.3 short names such as ANALYS~1.TST. Do not intern later path segments
+# (Users, AppData, Temp) as USER tokens.
+WINDOWS_PROFILE_RE = re.compile(r"(?i)C:\\+Users\\+([A-Za-z0-9._~-]+)")
+JSON_USER_FIELD_RE = re.compile(
+    r'(?i)"(?:user|username|src_user|dest_user|accountname|owner|alert_user)"\s*:\s*"([^"]{1,64})"'
+)
+
+SENSITIVE_FIELD_NAMES = {
+    "user", "src_user", "dest_user", "username", "accountname", "targetusername",
+    "subjectusername", "userid", "src_user_id", "owner", "alert_user",
+    "host", "hostname", "src_host", "dest_host", "orig_host", "dvc", "computer",
+    "src", "dest", "src_ip", "dest_ip", "destinationip", "destinationips",
+    "alert_destination", "clientip", "ip", "c_ip",
+    "edipi", "test-org_id", "test-orgid", "cac_edipi",
+    "email", "mail", "user_email",
+    "mac", "src_mac", "dest_mac",
+    "password", "passwd", "secret", "token", "api_key", "apikey", "authorization",
+    "cookie", "session_id",
+}
+
+SKIP_REDACT_KEYS = {"spl", "earliest", "latest", "playbook_id", "question_answered", "rationale"}
+
+
+@dataclass
+class RedactionResult:
+    payload: Any
+    token_count: int
+    kinds: dict[str, int] = field(default_factory=dict)
+
+
+def redact_text(text: str, vault: TokenVault) -> str:
+    if not text:
+        return text
+    redacted = text
+    redacted = PEM_RE.sub(lambda m: vault.intern("SECRET", m.group(0)), redacted)
+    redacted = SECRET_ASSIGN_RE.sub(lambda m: f"{m.group(1)}={vault.intern('SECRET', m.group(2))}", redacted)
+    redacted = BEARER_RE.sub(lambda m: vault.intern("SECRET", m.group(0)), redacted)
+
+    def _win_profile(match: re.Match[str]) -> str:
+        return match.group(0).replace(match.group(1), vault.intern("USER", match.group(1)))
+
+    redacted = WINDOWS_PROFILE_RE.sub(_win_profile, redacted)
+
+    def _json_user(match: re.Match[str]) -> str:
+        return match.group(0).replace(match.group(1), vault.intern("USER", match.group(1)))
+
+    redacted = JSON_USER_FIELD_RE.sub(_json_user, redacted)
+    redacted = EMAIL_RE.sub(lambda m: vault.intern("EMAIL", m.group(0)), redacted)
+    redacted = DOMAIN_USER_RE.sub(lambda m: vault.intern("USER", m.group(0)), redacted)
+
+    def _ip(match: re.Match[str]) -> str:
+        value = match.group(0)
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            return value
+        return vault.intern("IP", value)
+
+    redacted = IPV4_RE.sub(_ip, redacted)
+    redacted = IPV6_RE.sub(_ip, redacted)
+    redacted = MAC_RE.sub(lambda m: vault.intern("MAC", m.group(0)), redacted)
+    redacted = FQDN_RE.sub(lambda m: vault.intern("HOST", m.group(0)), redacted)
+    redacted = HOSTNAME_RE.sub(lambda m: vault.intern("HOST", m.group(0)), redacted)
+    redacted = EDIPI_RE.sub(lambda m: vault.intern("EDIPI", m.group(0)), redacted)
+    return vault.mask(redacted)
+
+
+def _field_kind(name: str) -> str | None:
+    lowered = re.sub(r"[^a-z0-9]", "", name.lower())
+    if lowered in {"user", "srcuser", "destuser", "username", "accountname", "targetusername",
+                   "subjectusername", "userid", "srcuserid", "owner", "alertuser"}:
+        return "USER"
+    if lowered in {"host", "hostname", "srchost", "desthost", "orighost", "dvc", "computer"}:
+        return "HOST"
+    if lowered in {"src", "dest", "srcip", "destip", "destinationip", "destinationips",
+                   "alertdestination", "clientip", "ip", "cip"}:
+        return "IP"
+    if lowered in {"edipi", "test-orgid", "cacedipi"}:
+        return "EDIPI"
+    if lowered in {"email", "mail", "useremail"}:
+        return "EMAIL"
+    if lowered in {"mac", "srcmac", "destmac"}:
+        return "MAC"
+    if lowered in {"password", "passwd", "secret", "token", "apikey", "authorization", "cookie", "sessionid"}:
+        return "SECRET"
+    return None
+
+
+def redact_payload(payload: Any, vault: TokenVault, *, path: str = "") -> Any:
+    """Recursively redact a JSON-able payload using the investigation vault."""
+    if payload is None or isinstance(payload, (int, float, bool)):
+        return payload
+    if isinstance(payload, str):
+        return redact_text(payload, vault)
+    if isinstance(payload, list):
+        return [redact_payload(item, vault, path=f"{path}[]") for item in payload]
+    if isinstance(payload, dict):
+        redacted: dict[str, Any] = {}
+        for key, value in payload.items():
+            kind = _field_kind(str(key))
+            if kind and isinstance(value, str) and value.strip():
+                if kind == "IP":
+                    try:
+                        ipaddress.ip_address(value.strip())
+                        redacted[key] = vault.intern("IP", value.strip())
+                        continue
+                    except ValueError:
+                        # Hostnames sometimes land in dest/src. Treat as host.
+                        redacted[key] = vault.intern("HOST", value.strip())
+                        continue
+                redacted[key] = vault.intern(kind, value.strip())
+                continue
+            redacted[key] = redact_payload(value, vault, path=f"{path}.{key}")
+        return redacted
+    return redact_text(str(payload), vault)
+
+
+def summarize_redaction(vault: TokenVault) -> RedactionResult:
+    kinds: dict[str, int] = {}
+    for token, kind in vault.mapping_for_audit().items():
+        kinds[kind] = kinds.get(kind, 0) + 1
+    return RedactionResult(payload=None, token_count=len(vault.tokens()), kinds=kinds)
+
+
+def dumps_redacted(payload: Any, vault: TokenVault) -> str:
+    return json.dumps(redact_payload(payload, vault), default=str)

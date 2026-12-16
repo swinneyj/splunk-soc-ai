@@ -1,0 +1,2069 @@
+#!/usr/bin/env python3
+"""Local-only analyst UI for explicit-start Splunk investigations with live SSE terminal streaming."""
+from __future__ import annotations
+
+import argparse
+import atexit
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import autonomous_investigator as investigator
+
+MAX_METADATA_LENGTH = 1_000
+MAX_CONCURRENT_JOBS = 4
+MAX_RETAINED_JOBS = 50
+MAX_EVENTS_PER_JOB = 2_000
+NOTABLES_CACHE_TTL_SECONDS = 30.0
+SSE_HEARTBEAT_SECONDS = 15.0
+SUPPORTED_EXTENSIONS = {".json", ".jsonl", ".csv", ".txt", ".log"}
+SUPPORTED_MODELS = [
+    {"id": model_id, "label": label}
+    for model_id, label in investigator.runner.PLANNER_MODELS.items()
+]
+VALID_MODEL_IDS = {item["id"] for item in SUPPORTED_MODELS}
+DEFAULT_MODEL = "mock"
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _local_clock() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def classify_terminal_line(line: str) -> str:
+    stripped = line.strip()
+    if stripped.startswith(("PS>", "$ ", "> ")):
+        return "cmd"
+    if stripped.startswith("[web]") or stripped.startswith("[runner]") or stripped.startswith("[demo]"):
+        return "meta"
+    if stripped.startswith("=== ") and stripped.endswith(" ==="):
+        return "banner"
+    if stripped.startswith(("SPL:", "Window:", "Question:")):
+        return "spl"
+    if stripped.startswith(("Results:", "Fields:", "Evidence delta:", "Result count:", "Using executable contract:", "Investigation database ID:", "Final report:", "Verdict:", "Confidence:", "Recommended ES action:")):
+        return "highlight"
+    if stripped.startswith("Result "):
+        return "row"
+    if any(token in stripped.lower() for token in ("error:", "traceback", "failed", "exception", "cancelled", "timed out")):
+        return "error"
+    return "log"
+
+
+@dataclass
+class Submission:
+    evidence: str
+    source_name: str
+    earliest: str
+    latest: str
+    host: str = ""
+    user: str = ""
+    retain_unredacted_local_copy: bool = False
+    stage_path: Path | None = None
+    local_evidence_path: Path | None = None
+
+
+@dataclass
+class Job:
+    job_id: str = ""
+    submission: Submission | None = None
+    notable: dict[str, Any] | None = None
+    demo: bool = False
+    model: str = DEFAULT_MODEL
+    environment: str = "cloud-es"
+    live_mode: bool = True
+    state: str = "review"
+    stage: str = "Awaiting analyst approval"
+    progress_percent: int = 0
+    activity: list[str] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
+    next_seq: int = 1
+    output: str = ""
+    report_path: str = ""
+    error: str = ""
+    command_preview: str = ""
+    created_at: str = field(default_factory=_utc_iso)
+    started_at: float | None = None
+    finished_at: float | None = None
+    persisted_elapsed_seconds: float = 0.0
+    process: subprocess.Popen[str] | None = field(default=None, repr=False)
+    cancel_requested: bool = False
+    condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
+
+
+class ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class InvestigationWebApp:
+    """Keep app state in-process; each analyst submission requires an explicit start."""
+
+    def __init__(self, workspace: Path, environment: str | None = None) -> None:
+        self.workspace = workspace
+        self.environment = (environment or investigator.runner.active_environment()).lower()
+        if self.environment not in investigator.runner.VALID_ENVIRONMENTS:
+            raise ValueError("environment must be local, lab, or cloud-es")
+        self.profile = investigator.runner.set_active_environment(self.environment)
+        self.staging = Path(tempfile.mkdtemp(prefix="splunk-investigator-web-"))
+        self.jobs: dict[str, Job] = {}
+        self.job_order: list[str] = []
+        self.lock = threading.Lock()
+        self._db_lock = threading.Lock()
+        self._closed = False
+        self._notables_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._contracts_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._bind_history_db()
+        self._init_history_db()
+        self._load_persisted_jobs()
+        atexit.register(self.cleanup)
+
+    def _bind_history_db(self) -> None:
+        db_override = os.environ.get("SPLUNK_INVESTIGATOR_SQLITE", "").strip()
+        if db_override or self.workspace.resolve() == Path(__file__).resolve().parent:
+            self._history_db = investigator.runner.sqlite_db_path(self.environment)
+        else:
+            db_name = investigator.runner.active_database_name(self.environment)
+            self._history_db = self.workspace / f"{db_name}.sqlite3"
+
+    def _init_history_db(self) -> None:
+        self._history_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self._history_db) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS web_recent_runs (
+                    id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    demo INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    started_at REAL,
+                    finished_at REAL,
+                    stage TEXT NOT NULL,
+                    progress_percent INTEGER NOT NULL,
+                    report_path TEXT,
+                    error TEXT,
+                    command_preview TEXT,
+                    output TEXT,
+                    activity TEXT NOT NULL,
+                    events TEXT NOT NULL DEFAULT '[]',
+                    elapsed_seconds REAL NOT NULL DEFAULT 0,
+                    submission TEXT NOT NULL
+                )
+            """)
+            # Existing local databases may predate the event/elapsed columns.
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(web_recent_runs)")}
+            if "events" not in columns:
+                conn.execute("ALTER TABLE web_recent_runs ADD COLUMN events TEXT NOT NULL DEFAULT '[]'")
+            if "elapsed_seconds" not in columns:
+                conn.execute("ALTER TABLE web_recent_runs ADD COLUMN elapsed_seconds REAL NOT NULL DEFAULT 0")
+            conn.commit()
+
+    def _persist_job(self, job_id: str) -> None:
+        if self._closed:
+            return
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                return
+            submission = ({"type": "notable", "notable": job.notable} if job.notable else {
+                "type": "ad_hoc_evidence",
+                "source_name": job.submission.source_name if job.submission else "",
+                "evidence": job.submission.evidence if job.submission else "",
+                "earliest": job.submission.earliest if job.submission else "",
+                "latest": job.submission.latest if job.submission else "",
+                "host": job.submission.host if job.submission else "",
+                "user": job.submission.user if job.submission else "",
+            })
+            elapsed = job.persisted_elapsed_seconds
+            if job.started_at is not None:
+                end = job.finished_at if job.finished_at is not None else time.monotonic()
+                elapsed = max(0.0, end - job.started_at)
+            job.persisted_elapsed_seconds = elapsed
+            values = (job_id, job.environment, job.state, job.model, int(job.demo), job.created_at,
+                      job.started_at, job.finished_at, job.stage, job.progress_percent,
+                      job.report_path, job.error, job.command_preview, job.output,
+                      json.dumps(job.activity[-250:]), json.dumps(job.events[-MAX_EVENTS_PER_JOB:]), elapsed,
+                      json.dumps(submission))
+        with self._db_lock:
+            if self._closed or not self._history_db.exists():
+                return
+            try:
+                with sqlite3.connect(self._history_db) as conn:
+                    conn.execute("""
+                        INSERT INTO web_recent_runs
+                        (id, environment, state, model, demo, created_at, started_at, finished_at,
+                         stage, progress_percent, report_path, error, command_preview, output, activity, events,
+                         elapsed_seconds, submission)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            environment = excluded.environment,
+                            state = excluded.state,
+                            model = excluded.model,
+                            demo = excluded.demo,
+                            created_at = excluded.created_at,
+                            started_at = excluded.started_at,
+                            finished_at = excluded.finished_at,
+                            stage = excluded.stage,
+                            progress_percent = excluded.progress_percent,
+                            report_path = excluded.report_path,
+                            error = excluded.error,
+                            command_preview = excluded.command_preview,
+                            output = excluded.output,
+                            activity = excluded.activity,
+                            events = excluded.events,
+                            elapsed_seconds = excluded.elapsed_seconds,
+                            submission = excluded.submission
+                    """, values)
+                    conn.commit()
+            except sqlite3.OperationalError:
+                if self._closed or not self._history_db.exists():
+                    return
+                raise
+
+    def _load_persisted_jobs(self) -> None:
+        with sqlite3.connect(self._history_db) as conn:
+            rows = conn.execute("""
+                SELECT id, state, model, demo, created_at, started_at, finished_at, stage,
+                       progress_percent, report_path, error, command_preview, output, activity, events,
+                       elapsed_seconds, submission
+                FROM web_recent_runs WHERE environment = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+            """, (self.environment, MAX_RETAINED_JOBS)).fetchall()
+        for row in reversed(rows):
+            (job_id, state, model, demo, created_at, started_at, finished_at, stage,
+             progress, report_path, error, command_preview, output, activity, events_raw,
+             elapsed_seconds, submission_raw) = row
+            try:
+                submission = json.loads(submission_raw)
+                activity_list = json.loads(activity or "[]")
+                events_list = json.loads(events_raw or "[]")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(activity_list, list):
+                activity_list = []
+            if not isinstance(events_list, list):
+                events_list = []
+            if not events_list and activity_list:
+                events_list = [
+                    {"seq": idx, "ts": "", "kind": classify_terminal_line(str(line)), "text": str(line)}
+                    for idx, line in enumerate(activity_list, start=1)
+                ]
+            # No child process survives an application restart. Preserve an interrupted
+            # in-flight record as cancelled rather than implying it remains active.
+            was_running = state == "running"
+            if was_running:
+                state = "cancelled"
+                stage = "Investigation interrupted by web-app restart"
+                error = "The web app restarted while this investigation was running."
+            with self.lock:
+                if job_id in self.jobs:
+                    continue
+            if submission.get("type") == "notable":
+                job = Job(job_id=job_id, notable=submission.get("notable") or {}, model=model, environment=self.environment)
+            else:
+                sub = Submission(submission.get("evidence", ""), submission.get("source_name", "pasted-evidence.log"),
+                                 submission.get("earliest", ""), submission.get("latest", ""),
+                                 submission.get("host", ""), submission.get("user", ""))
+                job = Job(job_id=job_id, submission=sub, model=model, environment=self.environment)
+            job.demo = bool(demo)
+            job.state = state
+            job.created_at = created_at
+            # Monotonic timestamps are process-local; use persisted_elapsed_seconds across restarts.
+            job.started_at = None
+            job.finished_at = None
+            job.stage, job.progress_percent = stage, int(progress or 0)
+            job.report_path, job.error, job.command_preview = report_path or "", error or "", command_preview or ""
+            job.output, job.activity, job.events = output or "", activity_list, events_list
+            job.next_seq = max((int(event.get("seq", 0)) for event in job.events if isinstance(event, dict)), default=0) + 1
+            job.persisted_elapsed_seconds = float(elapsed_seconds or 0)
+            with self.lock:
+                self._register_job_locked(job_id, job)
+            if was_running:
+                self._persist_job(job_id)
+
+    def delete_job(self, job_id: str) -> None:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise KeyError("Submission was not found.")
+            if job.state == "running":
+                raise ValueError("Stop the running investigation before deleting it.")
+            self.jobs.pop(job_id, None)
+            self.job_order = [item for item in self.job_order if item != job_id]
+        with self._db_lock:
+            if not self._closed and self._history_db.parent.exists():
+                with sqlite3.connect(self._history_db) as conn:
+                    conn.execute("DELETE FROM web_recent_runs WHERE id = ? AND environment = ?", (job_id, self.environment))
+                    conn.commit()
+
+    def cleanup(self) -> None:
+        self._closed = True
+        with self.lock:
+            processes = [job.process for job in self.jobs.values() if job.process and job.process.poll() is None]
+        for proc in processes:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        shutil.rmtree(self.staging, ignore_errors=True)
+
+    def _register_job_locked(self, job_id: str, job: Job) -> None:
+        job.job_id = job_id
+        self.jobs[job_id] = job
+        self.job_order.append(job_id)
+        while len(self.job_order) > MAX_RETAINED_JOBS:
+            oldest_id = self.job_order[0]
+            oldest = self.jobs.get(oldest_id)
+            if oldest and oldest.state == "running":
+                break
+            self.job_order.pop(0)
+            self.jobs.pop(oldest_id, None)
+
+    def _emit_event(self, job: Job, line: str, *, kind: str | None = None, update_progress: bool = False) -> dict[str, Any]:
+        clean = line.rstrip("\r\n")
+        event_kind = kind or classify_terminal_line(clean)
+        with self.lock:
+            seq = job.next_seq
+            job.next_seq += 1
+            entry = {
+                "seq": seq,
+                "ts": _local_clock(),
+                "kind": event_kind,
+                "text": clean,
+            }
+            job.events.append(entry)
+            if len(job.events) > MAX_EVENTS_PER_JOB:
+                job.events = job.events[-MAX_EVENTS_PER_JOB:]
+            job.activity.append(clean)
+            if len(job.activity) > 250:
+                job.activity = job.activity[-250:]
+            if update_progress:
+                job.stage, job.progress_percent = progress_from_output(clean, job.progress_percent)
+        with job.condition:
+            job.condition.notify_all()
+        if job.job_id:
+            self._persist_job(job.job_id)
+        return entry
+
+    def _notify_job(self, job: Job) -> None:
+        with job.condition:
+            job.condition.notify_all()
+
+    def get_contracts(self, refresh: bool = False) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if not refresh and self._contracts_cache and (now - self._contracts_cache[0]) < 60.0:
+            return self._contracts_cache[1]
+        contracts = investigator.runner.registered_contracts()
+        self._contracts_cache = (now, contracts)
+        return contracts
+
+    def match_contract_for_rule(self, search_name: str) -> dict[str, Any] | None:
+        if not search_name:
+            return None
+        lowered = search_name.lower()
+        for contract in self.get_contracts():
+            if any(rule.lower() in lowered for rule in contract.get("match_rules", [])):
+                return contract
+        return None
+
+    def health_status(self) -> dict[str, Any]:
+        is_windows = os.name == "nt"
+        pwsh_path = shutil.which("powershell.exe") or shutil.which("pwsh")
+        profile = self.profile
+        rest_client = profile.rest_client
+        storage = investigator.runner.storage_backend_info(self.environment)
+        requested_storage = os.environ.get("SPLUNK_INVESTIGATOR_STORAGE", "sqlite").strip().lower() or "sqlite"
+        try:
+            psql_path = str(investigator.runner.resolve_psql_binary())
+            psql_ok = True
+        except RuntimeError:
+            psql_path = ""
+            psql_ok = False
+        storage_ok = storage["backend"] == "sqlite" or psql_ok
+        gateway_configured = bool(os.environ.get("LLM_TEST_API_KEY") or os.environ.get("LLM_TEST_API_KEY_USER"))
+        from llm.gemini import api_key_configured as _gemini_key_configured
+        gemini_configured = _gemini_key_configured()
+        contracts = self.get_contracts()
+        splunk_on = investigator.runner.splunk_connected(self.environment)
+        if profile.transport in {"none", "local", ""}:
+            live_ready = storage_ok
+        elif profile.transport == "lab_async_jobs":
+            live_ready = storage_ok
+        else:
+            python_cloud_ready = investigator.runner.cloud_es_python_configured()
+            live_ready = bool((python_cloud_ready or (is_windows and pwsh_path and rest_client.is_file())) and storage_ok)
+        notes: list[str] = []
+        if profile.transport in {"none", "local", ""}:
+            notes.append("Local mode: Gemini analyzes pasted evidence only. Splunk searches and Incident Review notables stay disabled until you switch Target to Lab Lab or Enterprise Cloud ES.")
+        elif profile.transport == "lab_async_jobs":
+            notes.append("Lab profile: local Splunk login (SPLUNK_Lab_USERNAME / SPLUNK_Lab_PASSWORD) and async REST jobs on port 8000; no CAC or PowerShell bridge.")
+            if not (os.environ.get("SPLUNK_Lab_PASSWORD") or os.environ.get("SPLUNK_PASSWORD")):
+                notes.append("SPLUNK_Lab_PASSWORD is not set in this process. Ad-hoc Gemini still runs; Splunk searches will fail until you set it and restart, or switch Target to Local.")
+        elif investigator.runner.cloud_es_python_configured():
+            notes.append("Enterprise Cloud ES (cloudes) uses the cross-platform Python REST transport (SPLUNK_CLOUD_TOKEN or SPLUNK_CLOUD_USERNAME + SPLUNK_CLOUD_PASSWORD).")
+        elif not is_windows or not pwsh_path:
+            notes.append("Windows PowerShell 5.1 (powershell.exe) is unavailable; set SPLUNK_CLOUD_TOKEN or SPLUNK_CLOUD_USERNAME + SPLUNK_CLOUD_PASSWORD to use the cross-platform Python Cloud ES transport.")
+        else:
+            notes.append("Enterprise Cloud ES (cloudes) uses CAC + Invoke-CloudEsSplunkRest.ps1. Do not mix Lab password env vars with this profile.")
+        if requested_storage == "postgresql" and not psql_ok:
+            notes.append("SPLUNK_INVESTIGATOR_STORAGE=postgresql was requested, but psql was not detected; falling back to local SQLite.")
+        if not gemini_configured:
+            notes.append("LLM_TEST_API_KEY is not set; autonomous investigations use the offline mock Gemini provider.")
+        if not gateway_configured:
+            notes.append("LLM_TEST_API_KEY is not set; the legacy Gateway draft-assessment path is unavailable.")
+        return {
+            "status": "ok",
+            "environment": {
+                "id": profile.environment_id,
+                "display_name": profile.display_name,
+                "base_url": profile.base_url,
+                "transport": profile.transport,
+                "splunk_connected": splunk_on,
+            },
+            "environments": investigator.runner.list_environment_profiles(),
+            "storage": storage,
+            "platform": platform.platform(),
+            "python": sys.version.split()[0],
+            "os_name": os.name,
+            "live_execution_ready": live_ready,
+            "checks": {
+                "powershell": bool(pwsh_path),
+                "rest_client_script": rest_client.is_file(),
+                "storage": storage_ok,
+                "sqlite": storage["backend"] == "sqlite",
+                "psql": psql_ok,
+                "gateway_api_key_configured": gateway_configured,
+                "gemini_api_key_configured": gemini_configured,
+            },
+            "paths": {
+                "workspace": str(self.workspace),
+                "playbook_root": str(investigator.runner.playbook_root()),
+                "rest_client": str(rest_client),
+                "database": storage["target"],
+                "psql": psql_path,
+            },
+            "registered_contracts": contracts,
+            "models": SUPPORTED_MODELS,
+            "default_model": DEFAULT_MODEL,
+            "notes": notes,
+        }
+
+    def lookup_sop(self, rule_name: str) -> dict[str, Any]:
+        sop_path, content = investigator.runner.find_advisory_sop(rule_name)
+        contract = self.match_contract_for_rule(rule_name)
+        return {
+            "rule_name": rule_name,
+            "contract": contract,
+            "sop_found": sop_path is not None,
+            "sop_path": str(sop_path) if sop_path else "",
+            "sop_filename": sop_path.name if sop_path else "",
+            "sop_excerpt": content,
+        }
+
+    def stage_submission(self, payload: dict[str, Any]) -> str:
+        submission = validate_submission(payload)
+        model = str(payload.get("model") or DEFAULT_MODEL)
+        if model not in VALID_MODEL_IDS:
+            raise ValueError(f"Unsupported Gateway model: {model}")
+        raw_evidence = str(payload.get("evidence") or "")
+        metadata = "\n".join(
+            value for value in (f"host={submission.host}" if submission.host else "", f"user={submission.user}" if submission.user else "") if value
+        )
+        if metadata:
+            submission.evidence = f"{metadata}\n{submission.evidence}"
+            raw_evidence = f"{metadata}\n{raw_evidence}"
+        job_id = str(uuid.uuid4())
+        safe_name = Path(submission.source_name).name or "pasted-evidence.log"
+        suffix = Path(safe_name).suffix.lower() or ".log"
+        stage_path = self.staging / f"{job_id}{suffix}"
+        stage_path.write_text(submission.evidence, encoding="utf-8")
+        submission.stage_path = stage_path
+        if submission.retain_unredacted_local_copy:
+            local_evidence_path = self.staging / f"{job_id}.local-evidence{suffix}"
+            local_evidence_path.write_text(raw_evidence, encoding="utf-8")
+            submission.local_evidence_path = local_evidence_path
+        job = Job(submission=submission, model=model, environment=self.environment, live_mode=bool(payload.get("live", True)))
+        with self.lock:
+            self._register_job_locked(job_id, job)
+        self._persist_job(job_id)
+        return job_id
+
+    def switch_environment(self, environment: str) -> dict[str, Any]:
+        """Switch Splunk target without restarting the web app. Running jobs keep their original target."""
+        name = str(environment or "").strip().lower()
+        if name not in investigator.runner.VALID_ENVIRONMENTS:
+            raise ValueError("environment must be local, lab, or cloud-es")
+        if name == self.environment:
+            return self.health_status()
+        for job_id in list(self.jobs):
+            self._persist_job(job_id)
+        self.environment = name
+        self.profile = investigator.runner.set_active_environment(name)
+        os.environ["SPLUNK_INVESTIGATOR_ENVIRONMENT"] = name
+        self._bind_history_db()
+        self._init_history_db()
+        self._notables_cache = None
+        self._contracts_cache = None
+        with self.lock:
+            keep = {job_id: job for job_id, job in self.jobs.items() if job.state == "running"}
+            self.jobs = keep
+            self.job_order = [job_id for job_id in self.job_order if job_id in keep]
+        self._load_persisted_jobs()
+        return self.health_status()
+
+    def list_notables(self, force_refresh: bool = False) -> list[dict[str, Any]]:
+        """Return recent open Incident Review notables without selecting or changing one."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Incident Review notables require a Splunk environment. "
+                "Switch Target to Lab Lab or Enterprise Cloud ES (cloudes)."
+            )
+        now = time.monotonic()
+        if not force_refresh and self._notables_cache and (now - self._notables_cache[0]) < NOTABLES_CACHE_TTL_SECONDS:
+            return self._notables_cache[1]
+        client = investigator.runner.create_splunk_client(
+            self.environment, max_rows=investigator.GLOBAL_POLICY["execution_limits"]["max_rows_per_query"]
+        )
+        result = client.search(
+            "live-open-notables-web",
+            # Cloud ES export searches otherwise return only fields used in the
+            # pipeline. Explicitly projecting event_id and the stable notable
+            # schema preserves selection identity; the trailing wildcard keeps
+            # rule-specific evidence available to the analyst.
+            '`notable` | search NOT `suppression` '
+            '| eval _notable_status=coalesce(status_label, event_status, status) '
+            '| where _notable_status IN ("New", "In Progress") '
+            '| table _time event_id rule_name rule_title title search_name description rule_description '
+            'status status_label owner urgency host orig_host src src_host dest dest_host dvc user '
+            'process_name alert_destination destinationips orig_sid orig_rid sid rid drilldown_search '
+            'drilldown_earliest drilldown_latest drilldown_url * '
+            '| sort 0 - _time event_id | head 100',
+            "-7d", "now",
+        )
+        enriched: list[dict[str, Any]] = []
+        for original_row in result.rows:
+            # Do not project a fixed field list: correlation searches carry rule-specific
+            # evidence (for example Audit ID and Command Executed) needed for review.
+            row = investigator.runner.normalize_notable_row(original_row)
+            search_name = investigator.runner.first_value(row, "search_name", "rule_name", "rule_title", "title")
+            contract = self.match_contract_for_rule(search_name)
+            title = investigator.runner.notable_display_title(row)
+            host = investigator.runner.notable_host(row)
+            event_id = investigator.runner.first_value(row, "event_id")
+            # Keep the complete event ID in the analyst-visible label: truncating the
+            # suffix can make otherwise distinct correlation-search events ambiguous.
+            identity = event_id if event_id else "no event ID"
+            entity = host or investigator.runner.first_value(row, "user", "dest", "src") or "no entity"
+            enriched.append({
+                **row,
+                "_display_title": title,
+                "_affected_host": host,
+                "_display_label": f"{row.get('_time') or '-'} — {title} — {entity} — ID {identity}",
+                "_contract_registered": contract is not None,
+                "_playbook_id": contract["playbook_id"] if contract else "",
+            })
+        self._notables_cache = (now, enriched)
+        return enriched
+
+    def stage_notable(self, notable: dict[str, Any]) -> str:
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Incident Review notables require a Splunk environment. "
+                "Switch Target to Lab Lab or Enterprise Cloud ES (cloudes)."
+            )
+        if not investigator.runner.first_value(notable, "event_id"):
+            raise ValueError("The selected notable has no event_id.")
+        # A missing contract is not an error: the investigator creates a bounded,
+        # local generated playbook from Turn-0 saved-search metadata at launch.
+        # Existing contracts still route normally.
+        model = str(notable.get("_model") or DEFAULT_MODEL)
+        if model not in VALID_MODEL_IDS:
+            model = DEFAULT_MODEL
+        # Preserve Splunk evidence fields such as _time and _raw. Only omit UI-only
+        # metadata that this app added while rendering the selector.
+        ui_metadata = {
+            "_display_title", "_affected_host", "_display_label",
+            "_contract_registered", "_playbook_id",
+        }
+        clean_notable = {key: value for key, value in notable.items() if key not in ui_metadata}
+        job_id = str(uuid.uuid4())
+        job = Job(notable=clean_notable, model=model, environment=self.environment, live_mode=True)
+        with self.lock:
+            self._register_job_locked(job_id, job)
+        self._persist_job(job_id)
+        return job_id
+
+    def stage_demo(self, model: str = DEFAULT_MODEL) -> str:
+        """Stage an offline simulated PowerShell live-stream run (makes zero Splunk/Gateway calls)."""
+        if model not in VALID_MODEL_IDS:
+            model = DEFAULT_MODEL
+        job_id = str(uuid.uuid4())
+        job = Job(
+            notable={
+                "event_id": f"demo-lotl-{job_id[:8]}",
+                "search_name": "Endpoint - Suspicious LotL Process Outbound Connection - Rule",
+                "rule_title": "LoTL Outbound — powershell.exe -> 198.51.100.24 on WKS-TEST-0120",
+                "src_host": "WKS-TEST-0120.example.invalid",
+                "user": "TEST\\analyst.test",
+                "process_name": "powershell.exe",
+                "alert_destination": "198.51.100.24",
+                "_time": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "status_label": "New",
+                "urgency": "high",
+            },
+            demo=True,
+            model=model,
+            environment=self.environment,
+            live_mode=True,
+            stage="Offline live-stream demo staged",
+        )
+        with self.lock:
+            self._register_job_locked(job_id, job)
+        self._persist_job(job_id)
+        return job_id
+
+    def start_job(self, job_id: str, model: str | None = None, live: bool | None = None) -> Job:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise KeyError("Submission was not found.")
+            if job.state != "review":
+                raise ValueError("Only a reviewed submission may be started.")
+            running_count = sum(1 for item in self.jobs.values() if item.state == "running")
+            if running_count >= MAX_CONCURRENT_JOBS:
+                raise ValueError(f"Maximum of {MAX_CONCURRENT_JOBS} concurrent investigations reached; wait or cancel one first.")
+            if model:
+                if model not in VALID_MODEL_IDS:
+                    raise ValueError(f"Unsupported Gateway model: {model}")
+                job.model = model
+            if live is not None:
+                job.live_mode = bool(live)
+            job.state = "running"
+            job.stage = "Launching investigator process"
+            job.progress_percent = 5
+            job.started_at = time.monotonic()
+            job.persisted_elapsed_seconds = 0.0
+
+        self._persist_job(job_id)
+        if job.demo:
+            job.command_preview = (
+                f"PS> & python -u autonomous_investigator.py --notable-file demo.notable.json "
+                f"--model {job.model} --live  # [OFFLINE SIMULATION]"
+            )
+            self._emit_event(job, job.command_preview, kind="cmd")
+            self._emit_event(job, "[demo] Starting offline PowerShell-style SSE stream simulation (no Splunk/Gateway calls).", kind="meta")
+            threading.Thread(target=self._run_demo_job, args=(job_id,), daemon=True).start()
+            return job
+
+        if job.notable:
+            notable_path = self.staging / f"{job_id}.notable.json"
+            notable_path.write_text(json.dumps(job.notable), encoding="utf-8")
+            command = [
+                sys.executable, "-u", str(self.workspace / "autonomous_investigator.py"),
+                "--notable-file", str(notable_path),
+                "--model", job.model, "--environment", job.environment,
+            ]
+        else:
+            assert job.submission
+            if not job.submission.stage_path or not job.submission.stage_path.is_file():
+                safe_name = Path(job.submission.source_name).name or "pasted-evidence.log"
+                suffix = Path(safe_name).suffix.lower() or ".log"
+                stage_path = self.staging / f"{job_id}{suffix}"
+                stage_path.write_text(job.submission.evidence, encoding="utf-8")
+                job.submission.stage_path = stage_path
+            command = [
+                sys.executable, "-u", str(self.workspace / "autonomous_investigator.py"),
+                "--input-file", str(job.submission.stage_path),
+                "--earliest", job.submission.earliest,
+                "--latest", job.submission.latest,
+                "--model", job.model, "--environment", job.environment,
+            ]
+        if job.live_mode:
+            command.append("--live")
+
+        job.command_preview = "PS> & " + " ".join(
+            f"'{part}'" if " " in part else part for part in command
+        )
+        self._emit_event(job, job.command_preview, kind="cmd")
+        self._emit_event(job, "[web] Investigation started; Splunk Cloud ES remains read-only.", kind="meta")
+
+        environment = os.environ.copy()
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONIOENCODING"] = "utf-8"
+        try:
+            job.process = subprocess.Popen(
+                command,
+                cwd=self.workspace,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=environment,
+            )
+        except OSError as exc:
+            with self.lock:
+                job.state = "failed"
+                job.stage = "Unable to launch investigator"
+                job.error = str(exc)
+                job.finished_at = time.monotonic()
+            self._emit_event(job, f"[web] Launch error: {exc}", kind="error")
+            raise
+        with self.lock:
+            job.stage = "Investigator process launched; waiting for first output"
+            job.progress_percent = 10
+        self._emit_event(job, f"[web] PID {job.process.pid} running with --live streaming enabled. Waiting for output...", kind="meta")
+        threading.Thread(target=self._collect_job, args=(job_id,), daemon=True).start()
+        return job
+
+    def cancel_job(self, job_id: str) -> Job:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise KeyError("Submission was not found.")
+            if job.state != "running":
+                raise ValueError("Only a running investigation can be cancelled.")
+            job.cancel_requested = True
+            proc = job.process
+        self._emit_event(job, "[web] Cancellation requested by analyst; terminating child process...", kind="error")
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            except OSError:
+                pass
+        return job
+
+    def _collect_job(self, job_id: str) -> None:
+        with self.lock:
+            job = self.jobs[job_id]
+            process = job.process
+        assert process and process.stdout
+        lines: list[str] = []
+        self._emit_event(job, "[web] Live terminal stream connected (SSE).", kind="meta")
+        heartbeat = threading.Event()
+        threading.Thread(target=self._wait_heartbeat, args=(job_id, process, heartbeat), daemon=True).start()
+        for raw_line in process.stdout:
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                continue
+            lines.append(line)
+            self._emit_event(job, line, update_progress=True)
+        heartbeat.set()
+        return_code = process.wait()
+        output = "\n".join(lines)
+        with self.lock:
+            job.output = output[-40_000:]
+            match = re.search(r"^(?:Final report|Investigation report written to|Playbook context report written to):\s*(.+)$", output, re.MULTILINE)
+            job.report_path = match.group(1).strip() if match else ""
+            job.finished_at = time.monotonic()
+            cancelled = job.cancel_requested
+            if cancelled:
+                job.state = "cancelled"
+                job.stage = "Investigation cancelled by analyst"
+                job.error = "Investigation was cancelled before completion."
+            elif return_code == 0:
+                job.state = "completed"
+                job.stage = "Investigation completed"
+                job.progress_percent = 100
+            else:
+                job.state = "failed"
+                job.stage = "Investigation failed"
+                job.error = f"Investigation exited with code {return_code}."
+        if cancelled:
+            self._emit_event(job, "[web] Investigation stopped by analyst.", kind="error")
+        elif return_code == 0:
+            self._emit_event(job, "[web] Final assessment and report are ready.", kind="highlight")
+        else:
+            self._emit_event(job, f"[web] {job.error}", kind="error")
+
+    def _run_demo_job(self, job_id: str) -> None:
+        """Emit a realistic PowerShell-style live investigation trace for UI verification."""
+        with self.lock:
+            job = self.jobs[job_id]
+        demo_report_path = self.staging / f"{job_id}.demo-report.json"
+        demo_report = {
+            "generated_at": _utc_iso(),
+            "workflow": "lotl_outbound_connection",
+            "mode": "offline_demo_simulation",
+            "input": {
+                "host": "WKS-TEST-0120",
+                "destination_ip": "198.51.100.24",
+                "user": "TEST\\analyst.test",
+                "timestamp": _utc_iso(),
+            },
+            "assessment": {
+                "verdict": "Benign Positive",
+                "confidence": 0.94,
+                "recommended_status": "Resolved",
+                "recommended_disposition": "Benign Positive - Suspicious But Expected",
+                "verdict_summary": "Simulated live-stream demonstration: Sysmon EventCode 1/3/22 lineage links powershell.exe to a signed internal update task contacting an attributed Enterprise service endpoint across 19 hosts over 30 days.",
+                "evidence_summary": [
+                    "EventCode 1: ParentImage=C:\\Windows\\System32\\svchost.exe spawned powershell.exe with signed internal telemetry check.",
+                    "EventCode 3/22 + dns_resolution_map_v2.csv: 198.51.100.24 resolves to internal-repo.example.invalid.",
+                    "30-day prevalence: 19 hosts contacted 198.51.100.24:443 with identical parent/script hash.",
+                ],
+                "evidence_gaps": ["Offline demo trace — run on Windows workstation with CAC to query live Cloud ES."],
+                "closure_note": "[DEMO] Verified authorized scheduled PowerShell telemetry check on WKS-TEST-0120 to internal-repo.example.invalid (198.51.100.24:443). Benign Positive - Suspicious But Expected.",
+                "tuning_recommendation": "No generic powershell.exe exclusion; consider fixed-path + signed-script hash scope only after change-control review.",
+                "model": job.model,
+                "completed_at": _utc_iso(),
+            },
+            "searches": [],
+        }
+        steps = [
+            (0.20, "[runner] Starting autonomous investigator"),
+            (0.25, "[runner] Verifying local PostgreSQL investigation schema"),
+            (0.25, "[runner] PostgreSQL schema ready"),
+            (0.25, "[runner] Resolving raw notable record from Cloud ES"),
+            (0.30, "[runner] Running Turn-0 correlation search bootstrap"),
+            (0.25, "=== SEARCH: turn-zero-full-notable ==="),
+            (0.10, 'SPL: index=notable event_id="demo-lotl-0001"'),
+            (0.10, "Window: -30d to now; row cap: 200"),
+            (0.45, "Executing read-only search..."),
+            (0.15, "Results: 1 (0.4s)"),
+            (0.10, "Fields: _time, alert_destination, event_id, process_name, search_name, src_host, user"),
+            (0.15, 'Result 1: {"src_host": "WKS-TEST-0120", "process_name": "powershell.exe", "alert_destination": "198.51.100.24", "user": "TEST\\\\analyst.test"}'),
+            (0.30, "Using executable contract: Identity/Endpoint/Endpoint - Suspicious LoTL Process Outbound"),
+            (0.25, f"Investigation database ID: {job_id}"),
+            (0.20, "[runner] Workflow selected: lotl_outbound_connection"),
+            (0.25, "[runner] Running initial query 1/3: Process lineage and connection/DNS evidence"),
+            (0.15, "=== SEARCH: Process lineage and connection/DNS evidence ==="),
+            (0.10, 'SPL: index=Windows sourcetype="XmlWinEventLog" source="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" host="WKS-TEST-0120*" EventCode IN (1,3,11,22) DestinationIp="198.51.100.24" | sort 0 -_time'),
+            (0.10, "Window: -24h to +5m; row cap: 200"),
+            (0.55, "Executing read-only search..."),
+            (0.15, "Results: 3 (0.6s)"),
+            (0.10, "Fields: CommandLine, DestinationIp, DestinationPort, EventCode, Image, ParentImage, ProcessGuid, QueryName, User"),
+            (0.12, 'Result 1: {"EventCode": "3", "Image": "C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe", "DestinationIp": "198.51.100.24", "DestinationPort": "443"}'),
+            (0.12, 'Result 2: {"EventCode": "1", "ParentImage": "C:\\\\Windows\\\\System32\\\\svchost.exe", "CommandLine": "powershell.exe -NoProfile -File C:\\\\ProgramData\\\\Ops\\\\HealthCheck.ps1"}'),
+            (0.12, 'Result 3: {"EventCode": "22", "QueryName": "internal-repo.example.invalid", "QueryStatus": "0"}'),
+            (0.15, "Evidence delta: Process lineage and connection/DNS evidence"),
+            (0.10, "Result count: 3"),
+            (0.25, "[runner] Running initial query 2/3: DNS attribution"),
+            (0.15, "=== SEARCH: DNS attribution ==="),
+            (0.10, 'SPL: | inputlookup dns_resolution_map_v2.csv | search dest_ip="198.51.100.24" | table lc_host dest_ip remoteURL'),
+            (0.40, "Executing read-only search..."),
+            (0.15, "Results: 1 (0.4s)"),
+            (0.12, 'Result 1: {"lc_host": "wkstn-0120", "dest_ip": "198.51.100.24", "remoteURL": "internal-repo.example.invalid"}'),
+            (0.15, "Evidence delta: DNS attribution"),
+            (0.10, "Result count: 1"),
+            (0.25, "[runner] Loaded advisory SOP: SOP_Investigation_Playbook.md"),
+            (0.30, f"[runner] Requesting Gateway decision for turn 1/5 (model={job.model})..."),
+            (0.55, "[runner] Gateway decision received in 0.6s: action=query"),
+            (0.15, "=== AUTO TURN 1/5 ==="),
+            (0.10, "Question: How many other hosts contacted 198.51.100.24 over the past 30 days?"),
+            (0.15, "=== SEARCH: turn-demo-1 ==="),
+            (0.10, 'SPL: index=Windows sourcetype="XmlWinEventLog" EventCode=3 DestinationIp="198.51.100.24" | stats count dc(host) as host_count values(DestinationPort) as ports'),
+            (0.50, "Executing read-only search..."),
+            (0.15, "Results: 1 (0.5s)"),
+            (0.12, 'Result 1: {"count": "412", "host_count": "19", "ports": "443"}'),
+            (0.15, "Evidence delta: Destination prevalence across enterprise"),
+            (0.10, "Result count: 1"),
+            (0.30, f"[runner] Requesting Gateway decision for turn 2/5 (model={job.model})..."),
+            (0.45, "[runner] Gateway decision received in 0.5s: action=conclude"),
+        ]
+        lines: list[str] = []
+        for delay, line in steps:
+            if job.cancel_requested:
+                with self.lock:
+                    job.state = "cancelled"
+                    job.stage = "Investigation cancelled by analyst"
+                    job.error = "Demo stream cancelled by analyst."
+                    job.finished_at = time.monotonic()
+                self._emit_event(job, "[demo] Simulation cancelled.", kind="error")
+                return
+            time.sleep(delay)
+            lines.append(line)
+            self._emit_event(job, line, update_progress=True)
+        demo_report_path.write_text(json.dumps(demo_report, indent=2), encoding="utf-8")
+        conclusion_lines = [
+            "=== AUTONOMOUS CONCLUSION ===",
+            "Verdict: Benign Positive",
+            "Confidence: 0.94",
+            "Recommended ES action: Resolved / Benign Positive - Suspicious But Expected",
+            "Summary: Simulated trace confirms authorized internal telemetry check across 19 hosts.",
+            f"Final report: {demo_report_path}",
+        ]
+        for line in conclusion_lines:
+            lines.append(line)
+            self._emit_event(job, line, update_progress=True)
+            time.sleep(0.08)
+        with self.lock:
+            job.output = "\n".join(lines)
+            job.report_path = str(demo_report_path)
+            job.state = "completed"
+            job.stage = "Investigation completed (offline demo)"
+            job.progress_percent = 100
+            job.finished_at = time.monotonic()
+        self._emit_event(job, "[demo] Final assessment and report are ready.", kind="highlight")
+
+    def _wait_heartbeat(self, job_id: str, process: subprocess.Popen[str], finished: threading.Event) -> None:
+        """Make slow startup prerequisites visible even before the child emits a line."""
+        elapsed = 0
+        while not finished.wait(15):
+            if process.poll() is not None:
+                return
+            elapsed += 15
+            with self.lock:
+                job = self.jobs[job_id]
+                if job.state != "running":
+                    return
+                if not job.events or len(job.events) <= 3:
+                    job.stage = f"Waiting for PostgreSQL, Splunk CAC auth, or network ({elapsed}s)"
+                    msg = f"[web] Still waiting on startup dependency or Splunk authentication ({elapsed}s elapsed)..."
+                else:
+                    msg = f"[web] Investigation still active ({elapsed}s elapsed; awaiting current Splunk/Gateway call)..."
+            self._emit_event(job, msg, kind="meta")
+
+    def read_report(self, job_id: str) -> dict[str, Any]:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise KeyError("Submission was not found.")
+            report_path = job.report_path
+        if not report_path:
+            raise ValueError("No report has been produced for this investigation yet.")
+        path = Path(report_path)
+        if not path.is_file():
+            raise ValueError(f"Report file not found: {report_path}")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self.lock:
+            ids = list(reversed(self.job_order))
+        summaries: list[dict[str, Any]] = []
+        for job_id in ids:
+            status = self.job_status(job_id)
+            summaries.append({
+                "id": status["id"],
+                "state": status["state"],
+                "stage": status["stage"],
+                "progress_percent": status["progress_percent"],
+                "model": status["model"],
+                "demo": status["demo"],
+                "created_at": status["created_at"],
+                "elapsed_seconds": status["elapsed_seconds"],
+                "type": status["submission"]["type"],
+                "environment": status["environment"],
+                "label": (
+                    status["submission"]["notable"].get("rule_title")
+                    or status["submission"]["notable"].get("search_name")
+                    or status["submission"]["notable"].get("event_id")
+                    if status["submission"]["type"] == "notable"
+                    else status["submission"]["source_name"]
+                ),
+            })
+        return summaries
+
+    def job_status(self, job_id: str) -> dict[str, Any]:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise KeyError("Submission was not found.")
+            elapsed = job.persisted_elapsed_seconds
+            if job.started_at is not None and job.state == "running":
+                elapsed = max(elapsed, time.monotonic() - job.started_at)
+            elif job.started_at is not None and job.finished_at is not None:
+                elapsed = max(elapsed, job.finished_at - job.started_at)
+            elapsed = round(max(0.0, elapsed), 1)
+            assessment: dict[str, Any] | None = None
+            report_path = job.report_path
+            if report_path and job.state == "completed":
+                try:
+                    report_file = Path(report_path)
+                    if report_file.is_file():
+                        assessment = json.loads(report_file.read_text(encoding="utf-8")).get("assessment")
+                except (OSError, json.JSONDecodeError):
+                    assessment = None
+            return {
+                "id": job_id,
+                "state": job.state,
+                "stage": job.stage,
+                "progress_percent": job.progress_percent,
+                "activity": list(job.activity),
+                "events": list(job.events[-200:]),
+                "event_count": job.next_seq - 1,
+                "error": job.error,
+                "output": job.output,
+                "report_path": job.report_path,
+                "assessment": assessment,
+                "model": job.model,
+                "environment": job.environment,
+                "live_mode": job.live_mode,
+                "demo": job.demo,
+                "command_preview": job.command_preview,
+                "created_at": job.created_at,
+                "elapsed_seconds": elapsed,
+                "submission": (
+                    {"type": "notable", "notable": job.notable}
+                    if job.notable else {
+                        "type": "ad_hoc_evidence", "source_name": job.submission.source_name,
+                        "byte_count": len(job.submission.evidence.encode("utf-8")),
+                        "earliest": job.submission.earliest, "latest": job.submission.latest,
+                        "host": job.submission.host, "user": job.submission.user,
+                        "unredacted_local_copy_retained": bool(job.submission.local_evidence_path),
+                    }
+                ),
+            }
+
+
+def progress_from_output(line: str, current: int) -> tuple[str, int]:
+    """Translate runner milestones into conservative UI progress, capped before completion."""
+    if line.startswith("Investigation database ID:"):
+        return "Creating local investigation record", max(current, 15)
+    if line.startswith("Using executable contract:"):
+        return "Loading registered investigation playbook", max(current, 25)
+    if line.startswith("[runner] Running Turn-0"):
+        return "Running Turn-0 correlation search bootstrap", max(current, 18)
+    if line.startswith("[runner] Running initial query"):
+        match = re.search(r"(\d+)/(\d+):\s*(.+)$", line)
+        if match:
+            idx, total, desc = match.groups()
+            pct = min(44, 28 + int(16 * int(idx) / max(1, int(total))))
+            return f"Initial query {idx}/{total}: {desc}", max(current, pct)
+        return "Collecting initial playbook evidence", max(current, 32)
+    if line.startswith("=== SEARCH:"):
+        name = line.strip("= ").replace("SEARCH:", "").strip()
+        return f"Executing Splunk search: {name}", max(current, 22)
+    if line.startswith("Evidence delta:"):
+        return "Collecting initial evidence", max(current, 40)
+    if line.startswith("[runner] Requesting Gateway decision"):
+        match = re.search(r"turn (\d+)/(\d+)", line)
+        if match:
+            turn, maximum = map(int, match.groups())
+            return f"Waiting on Gateway planner (turn {turn}/{maximum})", max(current, min(88, 42 + turn * 9))
+        return "Waiting on Gateway planner", max(current, 48)
+    if line.startswith("=== AUTO TURN"):
+        match = re.search(r"(\d+)/(\d+)", line)
+        if match:
+            turn, maximum = map(int, match.groups())
+            return f"Running automated evidence pivot {turn} of {maximum}", max(current, min(90, 45 + turn * 9))
+        return "Running automated evidence pivots", max(current, 50)
+    if line.startswith("AUTONOMOUS CONCLUSION") or line.startswith("=== AUTONOMOUS CONCLUSION"):
+        return "Producing evidence-backed conclusion", max(current, 95)
+    if line.startswith("[web] Process launched") or line.startswith("[web] PID "):
+        return "Investigator process launched; waiting for first output", max(current, 10)
+    return ("Collecting and evaluating approved evidence", max(current, 10))
+
+
+def validate_submission(payload: dict[str, Any]) -> Submission:
+    """Validate browser input before it is staged or sent to the CLI pipeline."""
+    evidence = str(payload.get("evidence") or "")
+    source_name = str(payload.get("source_name") or "pasted-evidence.log")
+    earliest = str(payload.get("earliest") or "")
+    latest = str(payload.get("latest") or "")
+    host = str(payload.get("host") or "")
+    user = str(payload.get("user") or "")
+    retain_unredacted_local_copy = bool(payload.get("retain_unredacted_local_copy"))
+    if not evidence.strip():
+        raise ValueError("Paste evidence or select a supported log file.")
+    if len(evidence.encode("utf-8")) > investigator.AD_HOC_MAX_INPUT_BYTES:
+        raise ValueError(f"Evidence exceeds the {investigator.AD_HOC_MAX_INPUT_BYTES:,}-byte limit.")
+    if Path(source_name).suffix.lower() not in SUPPORTED_EXTENSIONS:
+        raise ValueError("Supported files are .json, .jsonl, .csv, .txt, and .log.")
+    if not earliest or not latest:
+        raise ValueError("Both earliest and latest are required for a bounded investigation.")
+    investigator.normalize_ad_hoc_bound(earliest)
+    investigator.normalize_ad_hoc_bound(latest)
+    if len(host) > MAX_METADATA_LENGTH or len(user) > MAX_METADATA_LENGTH:
+        raise ValueError("Host and user context must be at most 1,000 characters.")
+    return Submission(
+        investigator.redact_ad_hoc_text(evidence), source_name, earliest, latest, host, user,
+        retain_unredacted_local_copy,
+    )
+
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Splunk Evidence Investigator — Live Console</title>
+<style>
+:root{
+  --bg:#0b1120;--surface:#111827;--panel:#162032;--border:#263348;
+  --text:#e2e8f0;--muted:#94a3b8;--accent:#38bdf8;--accent-strong:#0284c7;
+  --ok:#34d399;--warn:#fbbf24;--err:#fb7185;--term-bg:#050914;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{background:linear-gradient(90deg,#0f172a,#172554);border-bottom:1px solid var(--border);padding:1rem 1.5rem;display:flex;flex-wrap:wrap;gap:1rem;align-items:center;justify-content:space-between}
+header h1{margin:0;font-size:1.25rem;letter-spacing:.01em}
+header p{margin:.15rem 0 0;color:var(--muted);font-size:.85rem}
+.badges{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+.env-switch{display:flex;flex-direction:column;gap:.15rem;min-width:16rem}
+.env-switch span{font-size:.68rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-weight:700}
+.env-switch select{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--accent);border-radius:6px;padding:.35rem .5rem;font-size:.78rem;font-weight:600}
+.badge{font-size:.75rem;padding:.25rem .6rem;border-radius:999px;border:1px solid var(--border);background:rgba(15,23,42,.8);color:var(--text)}
+.badge.ok{border-color:#065f46;color:#6ee7b7;background:rgba(6,78,59,.35)}
+.badge.warn{border-color:#92400e;color:#fde68a;background:rgba(120,53,15,.35)}
+.badge.ro{border-color:#0369a1;color:#7dd3fc;background:rgba(7,89,133,.35)}
+main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-columns:minmax(360px,460px) minmax(0,1fr);gap:1.25rem;align-items:start}
+@media(max-width:980px){main{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:1rem;box-shadow:0 6px 24px rgba(0,0,0,.25)}
+.card h2{margin:0 0 .75rem;font-size:1rem;color:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.card h3{margin:1rem 0 .5rem;font-size:.9rem;color:#cbd5e1}
+.banner-warn{background:rgba(120,53,15,.32);border:1px solid #92400e;border-radius:8px;padding:.75rem .9rem;margin:0 1.25rem 0;margin-top:1rem;font-size:.85rem;color:#fde68a;display:none}
+.banner-warn ul{margin:.35rem 0 0 1.1rem;padding:0}
+.tabs{display:flex;gap:.4rem;margin-bottom:1rem;flex-wrap:wrap}
+.tab{background:var(--panel);color:var(--muted);border:1px solid var(--border);padding:.45rem .8rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.85rem}
+.tab.active{background:var(--accent-strong);color:#fff;border-color:var(--accent)}
+label{display:block;font-size:.8rem;color:#cbd5e1;margin:.55rem 0 .2rem;font-weight:600}
+textarea,input[type=text],input[type=file],select{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem;font:inherit}
+textarea{min-height:10rem;font-family:Consolas,ui-monospace,monospace;font-size:.82rem;resize:vertical}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:.65rem}
+.check{display:flex;align-items:flex-start;gap:.5rem;margin:.6rem 0;font-weight:400;color:var(--muted);font-size:.82rem}
+.check input{width:auto;margin-top:.2rem}
+.btn-row{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.85rem}
+button{background:var(--accent-strong);color:#fff;border:1px solid transparent;border-radius:6px;padding:.52rem .9rem;cursor:pointer;font-weight:600;font-size:.84rem;transition:opacity .15s,background .15s}
+button:hover{background:#0369a1}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.secondary{background:var(--panel);color:var(--text);border-color:var(--border)}
+button.secondary:hover{background:#1e293b}
+button.danger{background:#9f1239}
+button.danger:hover{background:#be123c}
+button.success{background:#047857}
+button.success:hover{background:#059669}
+button.xs{padding:.25rem .55rem;font-size:.75rem}
+.muted{color:var(--muted);font-size:.82rem}
+pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padding:.75rem;overflow:auto;max-height:14rem;white-space:pre-wrap;font:12px/1.45 Consolas,ui-monospace,monospace;margin:.4rem 0}
+.review-box{margin-top:1rem;padding:.85rem;border-radius:8px;border:1px solid #0369a1;background:rgba(7,89,133,.16)}
+.progress-wrap{margin:.6rem 0}
+.progress-meta{display:flex;justify-content:space-between;align-items:center;font-size:.83rem;margin-bottom:.35rem;gap:.5rem}
+.progress{height:1rem;background:#0b1220;border:1px solid var(--border);border-radius:999px;overflow:hidden}
+.progress>div{height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8);color:#04121f;font-size:.73rem;font-weight:700;text-align:center;line-height:1rem;transition:width .25s ease}
+.progress>div.done{background:linear-gradient(90deg,#059669,#34d399)}
+.progress>div.fail{background:linear-gradient(90deg,#be123c,#fb7185);color:#fff}
+.term-shell{border:1px solid #334155;border-radius:8px;overflow:hidden;background:var(--term-bg);margin-top:.75rem}
+.term-bar{background:#0f172a;border-bottom:1px solid #1e293b;padding:.45rem .7rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem}
+.term-title{display:flex;align-items:center;gap:.45rem;font:600 .8rem Consolas,ui-monospace,monospace;color:#cbd5e1}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;background:#475569}
+.dot.live{background:#22c55e;box-shadow:0 0 8px #22c55e}
+.dot.err{background:#f43f5e}
+.term-controls{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center}
+.term-controls input[type=text]{width:140px;padding:.22rem .45rem;font-size:.75rem;margin:0}
+.terminal{height:28rem;overflow-y:auto;padding:.75rem .9rem;font:12.5px/1.48 Consolas,"Cascadia Mono",ui-monospace,monospace;background:var(--term-bg);color:#e2e8f0}
+.tline{white-space:pre-wrap;word-break:break-word;margin:0}
+.tline .ts{color:#475569;margin-right:.55rem;user-select:none}
+.tline.cmd{color:#38bdf8;font-weight:700}
+.tline.meta{color:#94a3b8}
+.tline.banner{color:#fbbf24;font-weight:700;margin-top:.45rem}
+.tline.spl{color:#7dd3fc}
+.tline.highlight{color:#34d399;font-weight:600}
+.tline.row{color:#bbf7d0}
+.tline.error{color:#fb7185;font-weight:600}
+.assessment-card{margin-top:1rem;padding:.9rem;border-radius:8px;border:1px solid #065f46;background:rgba(6,78,59,.2);display:none}
+.assessment-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.6rem;margin:.6rem 0}
+.kv{background:rgba(15,23,42,.7);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem}
+.kv small{display:block;color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.04em}
+.kv strong{font-size:.9rem;color:#f8fafc}
+.history-list{display:flex;flex-direction:column;gap:.4rem;max-height:14rem;overflow-y:auto}
+.history-item{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:#0b1220;cursor:pointer;font-size:.8rem}.history-actions{display:flex;align-items:center;gap:.4rem;flex-shrink:0}
+.history-item:hover,.history-item.active{border-color:var(--accent);background:#122038}
+.pill{font-size:.7rem;padding:.12rem .45rem;border-radius:999px;font-weight:700;text-transform:uppercase}
+.pill.running{background:#0369a1;color:#e0f2fe}
+.pill.completed{background:#065f46;color:#d1fae5}
+.pill.failed,.pill.cancelled{background:#881337;color:#ffe4e6}
+.pill.review{background:#334155;color:#e2e8f0}
+details{margin-top:.75rem}
+summary{cursor:pointer;color:var(--muted);font-size:.82rem}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Splunk Evidence Investigator</h1>
+    <p>Read-only autonomous triage with live PowerShell-style terminal streaming (SSE)</p>
+  </div>
+  <div class="badges" id="envBadges">
+    <label class="env-switch">
+      <span>Target</span>
+      <select id="envSelect" title="Switch between Local (no Splunk), CORP RDT&amp;E, and Enterprise Cloud ES without restarting"></select>
+    </label>
+    <span class="badge ro">Read-Only ES</span>
+    <span class="badge" id="badgeRuntime">Checking environment…</span>
+    <span class="badge" id="badgeContracts">Playbooks: …</span>
+    <button class="secondary xs" id="demoBtn" title="Watch the live SSE terminal stream a realistic offline trace">Simulate Live Stream</button>
+  </div>
+</header>
+
+<div class="banner-warn" id="envNotice"></div>
+
+<main>
+  <section class="card">
+    <h2>
+      <span>1. Stage Investigation</span>
+      <select id="modelSelect" style="width:auto;padding:.25rem .5rem;font-size:.78rem" title="Gateway reasoning model"></select>
+    </h2>
+
+    <div class="tabs">
+      <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
+      <button class="tab" id="notableTab" type="button">Incident Review notable</button>
+      <button class="tab" id="historyTab" type="button">Recent runs</button>
+    </div>
+
+    <div id="evidencePanel">
+      <form id="submission">
+        <label for="evidence">Paste log or event text</label>
+        <textarea id="evidence" placeholder="Paste multi-line JSON, JSONL, CSV, Sysmon, or raw log evidence"></textarea>
+        <label for="file">Or load UTF-8 file (.json, .jsonl, .csv, .txt, .log — max 1 MB)</label>
+        <input id="file" type="file" accept=".json,.jsonl,.csv,.txt,.log">
+        <div class="row">
+          <div><label for="earliest">Earliest</label><input id="earliest" type="text" value="-1h" required></div>
+          <div><label for="latest">Latest</label><input id="latest" type="text" value="now" required></div>
+        </div>
+        <div class="row">
+          <div><label for="host">Optional host</label><input id="host" type="text" placeholder="WKS-TEST-0120"></div>
+          <div><label for="user">Optional user</label><input id="user" type="text" placeholder="TEST\analyst"></div>
+        </div>
+        <label class="check"><input id="retainLocal" type="checkbox"><span>Retain unredacted local copy in temp staging only (Gateway, PostgreSQL, and report always get redacted text)</span></label>
+        <div class="btn-row">
+          <button type="submit">Stage for review</button>
+          <button type="button" class="secondary" id="stageAndRunBtn">Stage &amp; Run Live</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="notablePanel" hidden>
+      <p class="muted" style="margin-top:0" id="notableHint">Load recent New / In Progress Incident Review notables from the selected Splunk environment (cached 30s).</p>
+      <div class="btn-row" style="margin-top:.2rem">
+        <button id="loadNotables" type="button">Load notables</button>
+        <button id="refreshNotables" type="button" class="secondary">Force refresh</button>
+      </div>
+      <label for="notables">Select notable</label>
+      <select id="notables"><option value="">— click Load notables —</option></select>
+      <div id="notableContractBadge" class="muted" style="margin:.4rem 0"></div>
+      <pre class="box" id="notableDetails">No notable selected.</pre>
+      <details id="sopPreviewWrap" hidden>
+        <summary>Matching Advisory SOP preview</summary>
+        <pre class="box" id="sopPreview"></pre>
+      </details>
+      <div class="btn-row">
+        <button id="stageNotable" type="button" disabled>Stage notable for review</button>
+        <button id="runNotable" type="button" class="success" disabled>Stage &amp; Run Live</button>
+      </div>
+    </div>
+
+    <div id="historyPanel" hidden>
+      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem">
+        <button id="refreshHistory" type="button" class="secondary xs">Refresh list</button>
+      </div>
+      <div class="history-list" id="historyList"><span class="muted">No saved investigations yet.</span></div>
+    </div>
+
+    <div class="review-box" id="reviewBox" hidden>
+      <h3 style="margin-top:0">2. Analyst Review Gate</h3>
+      <p class="muted" id="reviewSummary" style="margin:.25rem 0 .5rem">Inspect staged parameters before launching the read-only runner.</p>
+      <pre class="box" id="details" style="max-height:9rem"></pre>
+      <div class="btn-row">
+        <button id="confirmStartBtn" type="button" class="success">Start read-only investigation</button>
+        <button id="discardReviewBtn" type="button" class="secondary">Close preview</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span>Live PowerShell Investigator Console</span>
+      <span style="display:flex;gap:.4rem;align-items:center">
+        <span class="pill review" id="statePill">IDLE</span>
+        <span class="muted" id="elapsedEl" style="font-family:Consolas,monospace">00:00</span>
+        <button id="cancelBtn" type="button" class="danger xs" hidden>Stop / Cancel</button>
+      </span>
+    </h2>
+
+    <div class="progress-wrap">
+      <div class="progress-meta">
+        <span id="stage">Ready — stage an investigation or run the offline live-stream simulation.</span>
+        <span id="streamMode" class="muted">SSE idle</span>
+      </div>
+      <div class="progress"><div id="bar" style="width:0%">0%</div></div>
+    </div>
+
+    <div class="term-shell">
+      <div class="term-bar">
+        <div class="term-title">
+          <span class="dot" id="liveDot"></span>
+          <span>autonomous_investigator.py --live</span>
+        </div>
+        <div class="term-controls">
+          <input type="text" id="termFilter" placeholder="Filter lines…">
+          <button type="button" class="secondary xs" id="toggleTsBtn">Hide TS</button>
+          <button type="button" class="secondary xs" id="followBtn">Follow: ON</button>
+          <button type="button" class="secondary xs" id="copyLogBtn">Copy</button>
+          <button type="button" class="secondary xs" id="downloadLogBtn">Save .log</button>
+        </div>
+      </div>
+      <div class="terminal" id="activity"></div>
+    </div>
+
+    <div class="assessment-card" id="assessmentCard">
+      <h3 style="margin-top:0;color:#6ee7b7">Evidence-Backed Assessment (Read-Only Recommendation)</h3>
+      <div class="assessment-grid" id="assessmentGrid"></div>
+      <label>Verdict summary</label>
+      <pre class="box" id="verdictSummary"></pre>
+      <label>Closure note (copy/paste into ES Incident Review; not applied)</label>
+      <pre class="box" id="closureNote"></pre>
+      <div class="btn-row" style="margin-top:.35rem">
+        <button type="button" class="secondary xs" id="copyClosureBtn">Copy closure note</button>
+        <span class="muted" id="reportPathText" style="align-self:center"></span>
+      </div>
+      <label>Tuning recommendation</label>
+      <pre class="box" id="tuningRec"></pre>
+    </div>
+
+    <details>
+      <summary>Structured job JSON</summary>
+      <pre class="box" id="result">No active job.</pre>
+    </details>
+  </section>
+</main>
+
+<script>
+const byId = id => document.getElementById(id);
+let jobId = null;
+let rows = [];
+let eventSource = null;
+let pollTimer = null;
+let elapsedTimer = null;
+let runStartedMs = null;
+let showTimestamps = true;
+let autoFollow = true;
+let renderedSeq = 0;
+let allEvents = [];
+let currentJobState = 'idle';
+
+const activityEl = byId('activity');
+const barEl = byId('bar');
+const stageEl = byId('stage');
+const statePill = byId('statePill');
+const liveDot = byId('liveDot');
+const streamMode = byId('streamMode');
+const cancelBtn = byId('cancelBtn');
+const resultEl = byId('result');
+const elapsedEl = byId('elapsedEl');
+
+function setActiveTab(tab) {
+  ['evidence', 'notable', 'history'].forEach(name => {
+    byId(name + 'Tab').classList.toggle('active', name === tab);
+    byId(name + 'Panel').hidden = name !== tab;
+  });
+  if (tab === 'history') loadHistory();
+}
+byId('evidenceTab').onclick = () => setActiveTab('evidence');
+byId('notableTab').onclick = () => setActiveTab('notable');
+byId('historyTab').onclick = () => setActiveTab('history');
+
+byId('file').onchange = async () => {
+  const f = byId('file').files[0];
+  if (f) byId('evidence').value = await f.text();
+};
+
+function fmtClock(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+
+function startElapsedTicker(initialSeconds) {
+  stopElapsedTicker();
+  runStartedMs = Date.now() - (initialSeconds || 0) * 1000;
+  elapsedEl.textContent = fmtClock(initialSeconds || 0);
+  elapsedTimer = setInterval(() => {
+    elapsedEl.textContent = fmtClock((Date.now() - runStartedMs) / 1000);
+  }, 500);
+}
+
+function stopElapsedTicker(finalSeconds) {
+  if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+  if (typeof finalSeconds === 'number') elapsedEl.textContent = fmtClock(finalSeconds);
+}
+
+function clearTerminal() {
+  activityEl.innerHTML = '';
+  renderedSeq = 0;
+  allEvents = [];
+}
+
+function appendTerminalEvent(ev) {
+  if (ev.seq <= renderedSeq) return;
+  renderedSeq = ev.seq;
+  allEvents.push(ev);
+  const filter = byId('termFilter').value.trim().toLowerCase();
+  if (filter && !ev.text.toLowerCase().includes(filter)) return;
+  activityEl.appendChild(buildLineNode(ev));
+  if (autoFollow) activityEl.scrollTop = activityEl.scrollHeight;
+}
+
+function buildLineNode(ev) {
+  const div = document.createElement('div');
+  div.className = 'tline ' + (ev.kind || 'log');
+  if (showTimestamps && ev.ts) {
+    const ts = document.createElement('span');
+    ts.className = 'ts';
+    ts.textContent = '[' + ev.ts + ']';
+    div.appendChild(ts);
+  }
+  div.appendChild(document.createTextNode(ev.text));
+  return div;
+}
+
+function rerenderTerminal() {
+  const filter = byId('termFilter').value.trim().toLowerCase();
+  activityEl.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (const ev of allEvents) {
+    if (!filter || ev.text.toLowerCase().includes(filter)) frag.appendChild(buildLineNode(ev));
+  }
+  activityEl.appendChild(frag);
+  if (autoFollow) activityEl.scrollTop = activityEl.scrollHeight;
+}
+
+byId('termFilter').oninput = rerenderTerminal;
+byId('toggleTsBtn').onclick = () => {
+  showTimestamps = !showTimestamps;
+  byId('toggleTsBtn').textContent = showTimestamps ? 'Hide TS' : 'Show TS';
+  rerenderTerminal();
+};
+byId('followBtn').onclick = () => {
+  autoFollow = !autoFollow;
+  byId('followBtn').textContent = 'Follow: ' + (autoFollow ? 'ON' : 'OFF');
+  if (autoFollow) activityEl.scrollTop = activityEl.scrollHeight;
+};
+activityEl.onscroll = () => {
+  const nearBottom = activityEl.scrollHeight - activityEl.scrollTop - activityEl.clientHeight < 28;
+  if (!nearBottom && autoFollow) {
+    autoFollow = false;
+    byId('followBtn').textContent = 'Follow: OFF';
+  }
+};
+byId('copyLogBtn').onclick = async () => {
+  const text = allEvents.map(e => (showTimestamps ? '[' + e.ts + '] ' : '') + e.text).join('\n');
+  await navigator.clipboard.writeText(text);
+  byId('copyLogBtn').textContent = 'Copied';
+  setTimeout(() => byId('copyLogBtn').textContent = 'Copy', 1200);
+};
+byId('downloadLogBtn').onclick = () => {
+  const text = allEvents.map(e => '[' + (e.ts || '') + '] ' + e.text).join('\n');
+  const blob = new Blob([text], {type: 'text/plain'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'splunk-investigator-' + (jobId || 'console') + '.log';
+  a.click();
+};
+byId('copyClosureBtn').onclick = async () => {
+  await navigator.clipboard.writeText(byId('closureNote').textContent);
+  byId('copyClosureBtn').textContent = 'Copied';
+  setTimeout(() => byId('copyClosureBtn').textContent = 'Copy closure note', 1200);
+};
+
+function closeStream() {
+  if (eventSource) { eventSource.close(); eventSource = null; }
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+}
+
+function renderStatus(data) {
+  currentJobState = data.state;
+  stageEl.textContent = data.stage || data.state;
+  barEl.style.width = (data.progress_percent || 0) + '%';
+  barEl.textContent = (data.progress_percent || 0) + '%';
+  barEl.className = data.state === 'completed' ? 'done' : (data.state === 'failed' || data.state === 'cancelled' ? 'fail' : '');
+  statePill.textContent = (data.state || 'idle').toUpperCase();
+  statePill.className = 'pill ' + (data.state || 'review');
+  cancelBtn.hidden = data.state !== 'running';
+  liveDot.className = 'dot ' + (data.state === 'running' ? 'live' : (data.state === 'failed' || data.state === 'cancelled' ? 'err' : ''));
+
+  if (data.state === 'running') {
+    if (!elapsedTimer) startElapsedTicker(data.elapsed_seconds || 0);
+  } else {
+    stopElapsedTicker(data.elapsed_seconds || 0);
+  }
+
+  if (Array.isArray(data.events)) {
+    for (const ev of data.events) appendTerminalEvent(ev);
+  }
+
+  if (data.assessment) {
+    renderAssessment(data.assessment, data.report_path);
+  } else {
+    byId('assessmentCard').style.display = 'none';
+  }
+  resultEl.textContent = JSON.stringify(data, null, 2);
+}
+
+function renderAssessment(a, reportPath) {
+  byId('assessmentCard').style.display = 'block';
+  const items = [
+    ['Verdict', a.verdict || '-'],
+    ['Confidence', a.confidence != null ? Math.round(Number(a.confidence) * 100) + '%' : '-'],
+    ['Recommended Status', a.recommended_status || '-'],
+    ['Disposition', a.recommended_disposition || '-'],
+  ];
+  byId('assessmentGrid').innerHTML = items.map(([k, v]) => '<div class="kv"><small>' + k + '</small><strong>' + String(v) + '</strong></div>').join('');
+  byId('verdictSummary').textContent = a.verdict_summary || '-';
+  byId('closureNote').textContent = a.closure_note || '-';
+  byId('tuningRec').textContent = a.tuning_recommendation || '-';
+  byId('reportPathText').textContent = reportPath ? 'Report: ' + reportPath : '';
+}
+
+function connectStream(id) {
+  closeStream();
+  streamMode.textContent = 'SSE live stream';
+  const es = new EventSource('/api/submissions/' + id + '/events?since=' + renderedSeq);
+  eventSource = es;
+  es.addEventListener('line', ev => {
+    const payload = JSON.parse(ev.data);
+    appendTerminalEvent(payload);
+  });
+  es.addEventListener('status', ev => {
+    const payload = JSON.parse(ev.data);
+    renderStatus(payload);
+  });
+  es.addEventListener('done', ev => {
+    const payload = JSON.parse(ev.data);
+    renderStatus(payload);
+    streamMode.textContent = 'Stream finished';
+    closeStream();
+    loadHistory();
+  });
+  es.onerror = () => {
+    closeStream();
+    if (currentJobState === 'running') {
+      streamMode.textContent = 'Polling fallback';
+      pollOnce(id);
+    }
+  };
+}
+
+async function pollOnce(id) {
+  try {
+    const res = await fetch('/api/submissions/' + id);
+    if (!res.ok) return;
+    const data = await res.json();
+    renderStatus(data);
+    if (data.state === 'running') pollTimer = setTimeout(() => pollOnce(id), 1000);
+  } catch (_) {}
+}
+
+async function stageJob(url, body, autoStart) {
+  const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  const data = await response.json();
+  if (!response.ok) { alert(data.error || 'Request failed'); return; }
+  closeStream();
+  clearTerminal();
+  jobId = data.id;
+  byId('details').textContent = JSON.stringify(data.submission, null, 2);
+  byId('reviewBox').hidden = false;
+  byId('confirmStartBtn').disabled = false;
+  renderStatus(data);
+  if (autoStart) {
+    await startCurrentJob();
+  }
+}
+
+async function startCurrentJob() {
+  if (!jobId) return;
+  byId('confirmStartBtn').disabled = true;
+  const started = await fetch('/api/submissions/' + jobId + '/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({model: byId('modelSelect').value, live: true}),
+  });
+  const data = await started.json();
+  if (!started.ok) {
+    alert(data.error || 'Unable to start');
+    byId('confirmStartBtn').disabled = false;
+    return;
+  }
+  byId('reviewBox').hidden = true;
+  renderStatus(data);
+  connectStream(jobId);
+}
+
+byId('confirmStartBtn').onclick = startCurrentJob;
+byId('discardReviewBtn').onclick = () => { byId('reviewBox').hidden = true; };
+
+cancelBtn.onclick = async () => {
+  if (!jobId) return;
+  cancelBtn.disabled = true;
+  await fetch('/api/submissions/' + jobId + '/cancel', {method: 'POST'});
+  cancelBtn.disabled = false;
+};
+
+function adHocPayload() {
+  const f = byId('file').files[0];
+  return {
+    evidence: byId('evidence').value,
+    source_name: f ? f.name : 'pasted-evidence.log',
+    earliest: byId('earliest').value,
+    latest: byId('latest').value,
+    host: byId('host').value,
+    user: byId('user').value,
+    retain_unredacted_local_copy: byId('retainLocal').checked,
+    model: byId('modelSelect').value,
+    live: true,
+  };
+}
+
+byId('submission').onsubmit = async ev => {
+  ev.preventDefault();
+  await stageJob('/api/submissions', adHocPayload(), false);
+};
+byId('stageAndRunBtn').onclick = async () => {
+  await stageJob('/api/submissions', adHocPayload(), true);
+};
+
+async function fetchNotables(force) {
+  byId('loadNotables').disabled = true;
+  byId('refreshNotables').disabled = true;
+  try {
+    const res = await fetch('/api/notables' + (force ? '?refresh=1' : ''));
+    const data = await res.json();
+    if (!res.ok) { alert(data.error || 'Failed to load notables'); return; }
+    rows = data.notables || [];
+    byId('notables').innerHTML = rows.length
+      ? rows.map((row, i) => '<option value="' + i + '">' + (row._contract_registered ? '[READY] ' : '[GENERATE] ') + escapeHtml(row._display_label || row._time || '-') + '</option>').join('')
+      : '<option value="">No open notables returned</option>';
+    byId('stageNotable').disabled = !rows.length;
+    byId('runNotable').disabled = !rows.length;
+    showNotable();
+  } finally {
+    byId('loadNotables').disabled = false;
+    byId('refreshNotables').disabled = false;
+  }
+}
+
+async function showNotable() {
+  const idx = byId('notables').value;
+  if (idx === '' || !rows[idx]) { byId('notableDetails').textContent = 'No notable selected.'; return; }
+  const row = rows[idx];
+  byId('notableDetails').textContent = JSON.stringify(row, null, 2);
+  const contractReady = !!row._contract_registered;
+  byId('notableContractBadge').textContent = contractReady
+    ? 'Registered executable contract: ' + row._playbook_id
+    : 'No playbook.json yet; a conservative local playbook will be auto-generated from Turn-0 metadata on launch.';
+  byId('stageNotable').disabled = false;
+  byId('runNotable').disabled = false;
+  const ruleName = row.search_name || row.rule_name || row.rule_title || '';
+  if (ruleName) {
+    const res = await fetch('/api/sop?rule=' + encodeURIComponent(ruleName));
+    if (res.ok) {
+      const sop = await res.json();
+      byId('sopPreviewWrap').hidden = !sop.sop_found;
+      if (sop.sop_found) byId('sopPreview').textContent = sop.sop_filename + '\n\n' + sop.sop_excerpt;
+    }
+  }
+}
+byId('loadNotables').onclick = () => fetchNotables(false);
+byId('refreshNotables').onclick = () => fetchNotables(true);
+byId('notables').onchange = showNotable;
+byId('stageNotable').onclick = () => {
+  const row = rows[byId('notables').value];
+  if (row) stageJob('/api/notable-submissions', {...row, _model: byId('modelSelect').value}, false);
+};
+byId('runNotable').onclick = () => {
+  const row = rows[byId('notables').value];
+  if (row) stageJob('/api/notable-submissions', {...row, _model: byId('modelSelect').value}, true);
+};
+
+byId('demoBtn').onclick = async () => {
+  await stageJob('/api/demo-stream', {model: byId('modelSelect').value}, true);
+};
+
+function escapeHtml(text) {
+  return String(text ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
+async function loadHistory() {
+  const res = await fetch('/api/submissions');
+  if (!res.ok) return;
+  const data = await res.json();
+  const list = byId('historyList');
+  if (!data.jobs.length) {
+    list.innerHTML = '<span class="muted">No saved investigations yet.</span>';
+    return;
+  }
+  list.innerHTML = data.jobs.map(j =>
+    '<div class="history-item' + (j.id === jobId ? ' active' : '') + '" data-id="' + escapeHtml(j.id) + '">' +
+    '<span><strong>' + (j.demo ? '[DEMO] ' : '') + escapeHtml(j.label || j.type) + '</strong><br><span class="muted">' + escapeHtml(j.model) + ' · ' + escapeHtml(j.elapsed_seconds) + 's</span></span>' +
+    '<span class="history-actions"><span class="pill ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
+    (j.state === 'running' ? '' : '<button class="danger xs delete-run" type="button" data-id="' + escapeHtml(j.id) + '">Delete</button>') +
+    '</span></div>'
+  ).join('');
+  list.querySelectorAll('.history-item').forEach(el => {
+    el.onclick = async () => {
+      const id = el.dataset.id;
+      const r = await fetch('/api/submissions/' + id);
+      if (!r.ok) return;
+      const d = await r.json();
+      closeStream();
+      clearTerminal();
+      jobId = id;
+      renderStatus(d);
+      if (d.state === 'running') connectStream(id);
+    };
+  });
+  list.querySelectorAll('.delete-run').forEach(button => {
+    button.onclick = async event => {
+      event.stopPropagation();
+      const id = button.dataset.id;
+      if (!confirm('Delete this saved Recent Run? This cannot be undone.')) return;
+      const res = await fetch('/api/submissions/' + id, {method: 'DELETE'});
+      const data = await res.json();
+      if (!res.ok) { alert(data.error || 'Unable to delete saved run'); return; }
+      if (jobId === id) {
+        closeStream(); jobId = null; clearTerminal();
+        byId('assessmentCard').style.display = 'none';
+        byId('result').textContent = 'No active job.';
+        barEl.style.width = '0%'; barEl.textContent = '0%'; barEl.className = '';
+        statePill.textContent = 'IDLE'; statePill.className = 'pill review';
+        cancelBtn.hidden = true; liveDot.className = 'dot';
+        stopElapsedTicker(0);
+        stageEl.textContent = 'Ready — stage an investigation or run the offline live-stream simulation.';
+      }
+      await loadHistory();
+    };
+  });
+}
+byId('refreshHistory').onclick = loadHistory;
+
+function applyHealth(h) {
+  const sel = byId('modelSelect');
+  if (sel && !(sel.options && sel.options.length)) {
+    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
+  } else if (sel && (!sel.options || !sel.options.length) && h.models) {
+    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
+  }
+  if (sel && h.models && sel.options.length === 0) {
+    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
+  }
+  const envSel = byId('envSelect');
+  const current = (h.environment && h.environment.id) || '';
+  if (envSel) {
+    envSel.innerHTML = (h.environments || []).map(e =>
+      '<option value="' + e.id + '"' + (e.id === current ? ' selected' : '') + '>' + escapeHtml(e.label || e.display_name || e.id) + '</option>'
+    ).join('');
+  }
+  const br = byId('badgeRuntime');
+  const envName = (h.environment && h.environment.display_name) || 'Splunk';
+  const connected = !!(h.environment && h.environment.splunk_connected);
+  if (h.live_execution_ready) {
+    br.textContent = connected ? ('Live ' + envName + ' Ready') : (envName + ' — Gemini only');
+    br.className = 'badge ok';
+  } else {
+    br.textContent = 'Container Mode (PowerShell/CAC unavailable)';
+    br.className = 'badge warn';
+  }
+  byId('badgeContracts').textContent = 'Playbooks: ' + (h.registered_contracts || []).length + ' registered';
+  const hint = byId('notableHint');
+  if (hint) {
+    hint.textContent = connected
+      ? ('Load recent New / In Progress Incident Review notables from ' + envName + ' (cached 30s).')
+      : 'Incident Review requires Lab or Enterprise Cloud ES. Switch the Target dropdown, then Load notables.';
+  }
+  const loadBtn = byId('loadNotables');
+  const refreshBtn = byId('refreshNotables');
+  if (loadBtn) loadBtn.disabled = !connected;
+  if (refreshBtn) refreshBtn.disabled = !connected;
+  const box = byId('envNotice');
+  if (h.notes && h.notes.length) {
+    box.style.display = 'block';
+    box.innerHTML = '<strong>Runtime diagnostics:</strong><ul>' + h.notes.map(n => '<li>' + n + '</li>').join('') + '</ul>';
+  } else {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+}
+
+async function initHealth() {
+  try {
+    const res = await fetch('/api/health');
+    const h = await res.json();
+    const sel = byId('modelSelect');
+    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
+    applyHealth(h);
+  } catch (_) {}
+}
+byId('envSelect').onchange = async () => {
+  const id = byId('envSelect').value;
+  try {
+    const res = await fetch('/api/environment', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({environment: id})
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.error || 'Unable to switch environment');
+      await initHealth();
+      return;
+    }
+    applyHealth(data);
+    await loadHistory();
+  } catch (err) {
+    alert('Unable to switch environment');
+  }
+};
+initHealth();
+loadHistory();
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    app: InvestigationWebApp
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def send_json(self, status: int, data: dict[str, Any]) -> None:
+        body = json.dumps(data, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _stream_sse(self, job_id: str, since_seq: int) -> None:
+        with self.app.lock:
+            job = self.app.jobs.get(job_id)
+        if not job:
+            self.send_json(HTTPStatus.NOT_FOUND, {"error": "Submission was not found."})
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+        def write_event(event_name: str, payload: dict[str, Any], event_id: int | None = None) -> None:
+            chunks: list[str] = []
+            if event_id is not None:
+                chunks.append(f"id: {event_id}\n")
+            chunks.append(f"event: {event_name}\n")
+            chunks.append(f"data: {json.dumps(payload, default=str)}\n\n")
+            self.wfile.write("".join(chunks).encode("utf-8"))
+            self.wfile.flush()
+
+        last_sent = since_seq
+        last_state = ""
+        last_progress = -1
+        try:
+            while True:
+                with self.app.lock:
+                    pending = [ev for ev in job.events if ev["seq"] > last_sent]
+                    state = job.state
+                    progress = job.progress_percent
+                for ev in pending:
+                    write_event("line", ev, event_id=ev["seq"])
+                    last_sent = ev["seq"]
+                if pending or state != last_state or progress != last_progress:
+                    status_payload = self.app.job_status(job_id)
+                    status_payload["events"] = []
+                    write_event("status", status_payload)
+                    last_state = state
+                    last_progress = progress
+                if state in {"completed", "failed", "cancelled"}:
+                    final_payload = self.app.job_status(job_id)
+                    final_payload["events"] = []
+                    write_event("done", final_payload)
+                    return
+                with job.condition:
+                    notified = job.condition.wait(timeout=SSE_HEARTBEAT_SECONDS)
+                if not notified:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+    def _read_optional_json_body(self) -> dict[str, Any]:
+        content_length = int(self.headers.get("Content-Length", "0") or "0")
+        if content_length == 0:
+            return {}
+        if content_length > investigator.AD_HOC_MAX_INPUT_BYTES + 20_000:
+            raise ValueError("Request is too large.")
+        raw = self.rfile.read(content_length).decode("utf-8").strip()
+        if not raw:
+            return {}
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("Request JSON body must be an object.")
+        return parsed
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        try:
+            if path == "/":
+                body = PAGE.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/api/health":
+                self.send_json(HTTPStatus.OK, self.app.health_status())
+                return
+            if path == "/api/environment":
+                self.send_json(HTTPStatus.OK, self.app.health_status())
+                return
+            if path == "/api/playbooks":
+                refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+                self.send_json(HTTPStatus.OK, {"contracts": self.app.get_contracts(refresh=refresh)})
+                return
+            if path == "/api/sop":
+                rule_name = query.get("rule", [""])[0]
+                self.send_json(HTTPStatus.OK, self.app.lookup_sop(rule_name))
+                return
+            if path == "/api/notables":
+                refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+                try:
+                    self.send_json(HTTPStatus.OK, {"notables": self.app.list_notables(force_refresh=refresh)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            if path == "/api/submissions":
+                self.send_json(HTTPStatus.OK, {"jobs": self.app.list_jobs()})
+                return
+            match_events = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/events", path)
+            if match_events:
+                since_raw = query.get("since", [self.headers.get("Last-Event-ID", "0")])[0]
+                since_seq = int(since_raw) if str(since_raw).isdigit() else 0
+                self._stream_sse(match_events.group(1), since_seq)
+                return
+            match_report = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/report", path)
+            if match_report:
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.read_report(match_report.group(1)))
+                except KeyError as exc:
+                    self.send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            match = re.fullmatch(r"/api/submissions/([0-9a-f-]+)", path)
+            if match:
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.job_status(match.group(1)))
+                except KeyError as exc:
+                    self.send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+        except Exception as exc:
+            self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def do_DELETE(self) -> None:
+        path = urlparse(self.path).path
+        match = re.fullmatch(r"/api/submissions/([0-9a-f-]+)", path)
+        if not match:
+            self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+            return
+        try:
+            self.app.delete_job(match.group(1))
+            self.send_json(HTTPStatus.OK, {"deleted": match.group(1)})
+        except KeyError as exc:
+            self.send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except ValueError as exc:
+            self.send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            if path == "/api/environment":
+                body = self._read_optional_json_body()
+                health = self.app.switch_environment(str((body or {}).get("environment") or ""))
+                self.send_json(HTTPStatus.OK, health)
+                return
+            match_start = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/start", path)
+            if match_start:
+                body = self._read_optional_json_body()
+                if body:
+                    self.app.start_job(
+                        match_start.group(1),
+                        model=body.get("model"),
+                        live=body.get("live"),
+                    )
+                else:
+                    self.app.start_job(match_start.group(1))
+                self.send_json(HTTPStatus.ACCEPTED, self.app.job_status(match_start.group(1)))
+                return
+            match_cancel = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/cancel", path)
+            if match_cancel:
+                self.app.cancel_job(match_cancel.group(1))
+                self.send_json(HTTPStatus.ACCEPTED, self.app.job_status(match_cancel.group(1)))
+                return
+            if path == "/api/demo-stream":
+                body = self._read_optional_json_body()
+                job_id = self.app.stage_demo(model=str(body.get("model") or DEFAULT_MODEL))
+                self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
+                return
+            payload = self._read_optional_json_body()
+            if path == "/api/submissions":
+                job_id = self.app.stage_submission(payload)
+                self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
+                return
+            if path == "/api/notable-submissions":
+                job_id = self.app.stage_notable(payload)
+                self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
+                return
+            self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+        except (KeyError, ValueError, json.JSONDecodeError) as exc:
+            self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except OSError as exc:
+            self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run the local analyst evidence investigation web app.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--environment", choices=list(investigator.runner.VALID_ENVIRONMENTS), default=investigator.runner.active_environment())
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535.")
+    Handler.app = InvestigationWebApp(Path(__file__).parent, args.environment)
+    server = ReuseThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"Splunk Evidence Investigator [{args.environment}]: http://{args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        Handler.app.cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,37 @@
+{
+  "notable": {
+    "event_id": "notable-aa11bb22",
+    "search_name": "Access - Inactive Account Usage - Rule",
+    "user": "user.test",
+    "src_host": "WKS-LAB-0142",
+    "orig_host": "WKS-LAB-0142",
+    "dest": "192.0.2.91",
+    "alert_destination": "192.0.2.91",
+    "edipi": "1234567890",
+    "email": "user.test@example.invalid",
+    "status_label": "New",
+    "inactiveDays": "94",
+    "lastTime": "2026-12-14T21:04:11Z",
+    "_time": "2026-12-14T21:04:11Z",
+    "host": "splunk-lab.test"
+  },
+  "windows_rows": [
+    {
+      "_time": "2026-12-14T21:03:58Z",
+      "host": "WKS-LAB-0142",
+      "EventCode": "4624",
+      "User": "user.test",
+      "TargetUserName": "user.test",
+      "DestinationIp": "192.0.2.91"
+    },
+    {
+      "_time": "2026-12-14T21:04:02Z",
+      "host": "WKS-LAB-0142",
+      "EventCode": "1",
+      "User": "user.test",
+      "Image": "C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe",
+      "CommandLine": "powershell.exe -NoProfile -File \\\\files.example.invalid\\\\it\\\\checkin.ps1"
+    }
+  ],
+  "secret_sample": "password=SuperSecret!99 token=sk-live-demo-not-real"
+}

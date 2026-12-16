@@ -1,0 +1,52 @@
+{
+  "playbook_id": "generated_endpoint_windows_service_created_in_suspicious_path_rule",
+  "match_rules": [
+    "Endpoint - Windows Service Created in Suspicious Path - Rule"
+  ],
+  "entity_mapping": {
+    "affected_host_fields": [
+      "src_host",
+      "orig_host",
+      "dest",
+      "dest_host",
+      "host",
+      "dvc",
+      "src"
+    ],
+    "destination_fields": [
+      "alert_destination",
+      "destinationips",
+      "dest_ip",
+      "dest",
+      "title"
+    ]
+  },
+  "allowed_indexes": [
+    "notable"
+  ],
+  "allowed_lookups": [
+    "dns_resolution_map_v2.csv",
+    "high_risk_hosts.csv"
+  ],
+  "rule_schedule_context": "Generated locally from the selected Splunk correlation search. Confirm schedule and entity mappings from Turn-0 metadata.",
+  "max_auto_queries": 5,
+  "max_rows_per_query": 200,
+  "initial_queries": [
+    {
+      "name": "generated_rule_history",
+      "purpose": "Rule-health history for this selected correlation search",
+      "spl": "index=notable search_name=\"Endpoint - Windows Service Created in Suspicious Path - Rule\" | stats count earliest(_time) as first_seen latest(_time) as last_seen values(dest) as destinations values(src_host) as source_hosts",
+      "earliest": "-30d",
+      "latest": "now"
+    }
+  ],
+  "required_questions": [
+    "What raw telemetry caused this correlation search to fire?",
+    "Which host, user, process, command, or destination entities are present?",
+    "Is the activity prevalent or expected in the environment?",
+    "What evidence supports the recommended disposition?"
+  ],
+  "conclusion_criteria": "A generated local contract is read-only. Conclude only from recovered evidence; use Inconclusive when trigger telemetry or entity context is unavailable.",
+  "generated": true,
+  "generation_source": "local saved-search metadata and selected notable; not a Splunk modification"
+}

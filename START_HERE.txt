@@ -1,0 +1,29 @@
+Lab Splunk Investigator — start here (Windows)
+
+You already extracted a zip. PowerShell Expand-Archive creates a folder named
+after the ZIP FILE, then the project folder sits inside that.
+
+If you extracted splunk-investigator-gemini.zip, the demo script is here:
+
+  cd $HOME\Downloads\splunk-investigator-gemini\splunk-investigator\investigator
+  python run_gemini_demo.py
+
+If you extracted the newer splunk-investigator.zip, it is here:
+
+  cd $HOME\Downloads\splunk-investigator\investigator
+  python run_gemini_demo.py
+
+Find it no matter where it landed:
+
+  Get-ChildItem $HOME\Downloads -Recurse -Filter run_gemini_demo.py | Select-Object FullName
+
+Then:
+
+  cd <folder that contains run_gemini_demo.py>
+  python run_gemini_demo.py
+  python web_app.py --host 127.0.0.1 --port 8765 --environment lab
+
+Open http://127.0.0.1:8765  and click Simulate Live Stream.
+Leave the model on "mock" unless you have a Gemini key.
+
+Or double-click START.bat in this folder (or in the investigator folder).

@@ -1,0 +1,43 @@
+12/15/2026 12:03:58 PM
+LogName=Security
+EventCode=4624
+EventType=0
+ComputerName=WKS-LAB-0142
+SourceName=Microsoft Windows security auditing.
+Type=Information
+RecordNumber=184221
+Keywords=Audit Success
+TaskCategory=Logon
+OpCode=Info
+Message=An account was successfully logged on.
+
+Subject:
+	Security ID:		NULL SID
+	Account Name:		-
+	Account Domain:		-
+	Logon ID:		0x0
+
+Logon Type:			3
+
+New Logon:
+	Security ID:		TEST\user.test
+	Account Name:		user.test
+	Account Domain:		CORP
+	Logon ID:		0x3A91C2
+	Logon GUID:		{00000000-0000-0000-0000-000000000000}
+
+Process Information:
+	Process ID:		0x0
+	Process Name:		-
+
+Network Information:
+	Workstation Name:	WKS-LAB-0142
+	Source Network Address:	192.0.2.91
+	Source Port:		49218
+
+Detailed Authentication Information:
+	Logon Process:		NtLmSsp
+	Authentication Package:	NTLM
+	Transited Services:	-
+	Package Name (NTLM only):	NTLM V2
+	Key Length:		128
