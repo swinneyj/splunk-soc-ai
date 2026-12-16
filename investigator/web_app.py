@@ -341,6 +341,8 @@ class InvestigationWebApp:
                 proc.terminate()
             except OSError:
                 pass
+        with self._db_lock:
+            pass
         shutil.rmtree(self.staging, ignore_errors=True)
 
     def _register_job_locked(self, job_id: str, job: Job) -> None:
