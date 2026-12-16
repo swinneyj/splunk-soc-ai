@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Splunk investigation runner supporting Cloud ES (cloudes) and Lab Lab.
+"""Read-only Splunk investigation runner supporting Cloud ES (cloudes) and Lab Splunk.
 
 Never writes to Splunk, never embeds credentials, and rejects unbounded ``index=*`` searches.
 """
@@ -54,20 +54,20 @@ VALID_ENVIRONMENTS = ("local", "lab", "cloud-es")
 LAB_STARTER_ROOT = HERE / "playbooks-lab"
 _ACTIVE_ENVIRONMENT: str | None = None
 GATEWAY_MODELS = {
-    "1": ("model-test-1", "GPT 5.4 Gov"),
-    "2": ("model-test-2", "GPT 5.6 Sol Gov"),
-    "3": ("model-test-3", "GPT 5.6 Terra Gov"),
+    "1": ("model-test-1", "GPT 5.4"),
+    "2": ("model-test-2", "GPT 5.6"),
+    "3": ("model-test-3", "GPT 5.6 Pro"),
     "4": ("claude-sonnet-5", "Claude Sonnet 5"),
 }
 GEMINI_MODELS = {
-    "gemini-3.8-flash-withtools": "Gemini 3.8 Flash + tools (genai-gateway.example.invalid / Gateway)",
-    "gemini-2.5-flash": "Gemini 2.5 Flash (approved Lab path)",
-    "gemini-2.5-pro": "Gemini 2.5 Pro (approved Lab path)",
-    "mock": "Offline mock Gemini (no network, no API key)",
+    "gemini-3.8-flash-withtools": "Gemini 3.8 Flash",
+    "gemini-2.5-flash": "Gemini 2.5 Flash",
+    "gemini-2.5-pro": "Gemini 2.5 Pro",
+    "mock": "Offline Planner (mock)",
 }
 PLANNER_MODELS = {model_id: label for model_id, label in GATEWAY_MODELS.values()}
 PLANNER_MODELS.update(GEMINI_MODELS)
-PLANNER_MODELS["deterministic"] = "Deterministic autonomous SPL planner (offline, no API key)"
+PLANNER_MODELS["deterministic"] = "Deterministic Planner (offline)"
 
 
 @dataclass
@@ -144,7 +144,7 @@ def list_environment_profiles() -> list[dict[str, Any]]:
     profiles: list[dict[str, Any]] = []
     labels = {
         "local": "Local only (no Splunk)",
-        "lab": "Lab Lab (splunk-lab)",
+        "lab": "Lab Splunk (splunk-lab)",
         "cloud-es": "Enterprise Cloud ES (cloudes)",
     }
     for name in VALID_ENVIRONMENTS:
@@ -208,7 +208,7 @@ def _print_live_search_rows(rows: list[dict[str, Any]], elapsed: float) -> None:
 
 
 class RdteSplunkClient:
-    """Pure-Python Lab Lab client using Splunk Web local-login (:8000) and async jobs."""
+    """Pure-Python Lab Splunk client using Splunk Web local-login (:8000) and async jobs."""
 
     def __init__(
         self,
@@ -665,7 +665,7 @@ class LocalSplunkClient:
 
     def search(self, name: str, spl: str, earliest: str, latest: str) -> SearchResult:
         raise SearchError(
-            "Splunk is not selected. Switch the Target dropdown to Lab Lab "
+            "Splunk is not selected. Switch the Target dropdown to Lab Splunk "
             "(splunk-lab) or Enterprise Cloud ES (cloudes) before running Splunk searches."
         )
 

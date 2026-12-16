@@ -41,6 +41,23 @@ VALID_MODEL_IDS = {item["id"] for item in SUPPORTED_MODELS}
 DEFAULT_MODEL = "mock"
 
 
+def available_models() -> list[dict[str, str]]:
+    """Return only models whose provider credentials are configured, plus offline mock."""
+    from llm.api_gateway import api_gateway_configured
+    from llm.gemini import api_key_configured
+
+    models: list[dict[str, str]] = []
+    if api_gateway_configured():
+        for model_id, label in investigator.runner.GATEWAY_MODELS.values():
+            models.append({"id": model_id, "label": label})
+    if api_key_configured():
+        for model_id, label in investigator.runner.GEMINI_MODELS.items():
+            if model_id != "mock":
+                models.append({"id": model_id, "label": label})
+    models.append({"id": "mock", "label": investigator.runner.GEMINI_MODELS["mock"]})
+    return models
+
+
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -398,7 +415,8 @@ class InvestigationWebApp:
             psql_path = ""
             psql_ok = False
         storage_ok = storage["backend"] == "sqlite" or psql_ok
-        gateway_configured = bool(os.environ.get("LLM_TEST_API_KEY") or os.environ.get("LLM_TEST_API_KEY_USER"))
+        from llm.api_gateway import api_gateway_configured as _gateway_configured
+        gateway_configured = _gateway_configured()
         from llm.gemini import api_key_configured as _gemini_key_configured
         gemini_configured = _gemini_key_configured()
         contracts = self.get_contracts()
@@ -412,7 +430,7 @@ class InvestigationWebApp:
             live_ready = bool((python_cloud_ready or (is_windows and pwsh_path and rest_client.is_file())) and storage_ok)
         notes: list[str] = []
         if profile.transport in {"none", "local", ""}:
-            notes.append("Local mode: Gemini analyzes pasted evidence only. Splunk searches and Incident Review notables stay disabled until you switch Target to Lab Lab or Enterprise Cloud ES.")
+            notes.append("Local mode: analyzes pasted evidence only. Splunk searches stay disabled until Target is switched to Lab Splunk or Enterprise Cloud ES.")
         elif profile.transport == "lab_async_jobs":
             notes.append("Lab profile: local Splunk login (SPLUNK_Lab_USERNAME / SPLUNK_Lab_PASSWORD) and async REST jobs on port 8000; no CAC or PowerShell bridge.")
             if not (os.environ.get("SPLUNK_Lab_PASSWORD") or os.environ.get("SPLUNK_PASSWORD")):
@@ -425,10 +443,8 @@ class InvestigationWebApp:
             notes.append("Enterprise Cloud ES (cloudes) uses CAC + Invoke-CloudEsSplunkRest.ps1. Do not mix Lab password env vars with this profile.")
         if requested_storage == "postgresql" and not psql_ok:
             notes.append("SPLUNK_INVESTIGATOR_STORAGE=postgresql was requested, but psql was not detected; falling back to local SQLite.")
-        if not gemini_configured:
-            notes.append("LLM_TEST_API_KEY is not set; autonomous investigations use the offline mock Gemini provider.")
-        if not gateway_configured:
-            notes.append("LLM_TEST_API_KEY is not set; the legacy Gateway draft-assessment path is unavailable.")
+        if not gemini_configured and not gateway_configured:
+            notes.append("No live LLM API key configured — using the offline deterministic planner (mock).")
         return {
             "status": "ok",
             "environment": {
@@ -461,7 +477,7 @@ class InvestigationWebApp:
                 "psql": psql_path,
             },
             "registered_contracts": contracts,
-            "models": SUPPORTED_MODELS,
+            "models": available_models(),
             "default_model": DEFAULT_MODEL,
             "notes": notes,
         }
@@ -1125,17 +1141,20 @@ main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-c
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:1rem;box-shadow:0 6px 24px rgba(0,0,0,.25)}
 .card h2{margin:0 0 .75rem;font-size:1rem;color:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
 .card h3{margin:1rem 0 .5rem;font-size:.9rem;color:#cbd5e1}
-.banner-warn{background:rgba(120,53,15,.32);border:1px solid #92400e;border-radius:8px;padding:.75rem .9rem;margin:0 1.25rem 0;margin-top:1rem;font-size:.85rem;color:#fde68a;display:none}
+.banner-warn{max-width:1360px;width:calc(100% - 2.5rem);background:rgba(120,53,15,.32);border:1px solid #92400e;border-radius:8px;padding:.75rem .9rem;margin:1rem auto 0;font-size:.85rem;color:#fde68a;display:none}
 .banner-warn ul{margin:.35rem 0 0 1.1rem;padding:0}
-.tabs{display:flex;gap:.4rem;margin-bottom:1rem;flex-wrap:wrap}
-.tab{background:var(--panel);color:var(--muted);border:1px solid var(--border);padding:.45rem .8rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.85rem}
+.tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.4rem;margin-bottom:1rem}
+.tab{background:var(--panel);color:var(--muted);border:1px solid var(--border);padding:.45rem .5rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.82rem;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tab.active{background:var(--accent-strong);color:#fff;border-color:var(--accent)}
 label{display:block;font-size:.8rem;color:#cbd5e1;margin:.55rem 0 .2rem;font-weight:600}
 textarea,input[type=text],input[type=file],select{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem;font:inherit}
+input[type=file]{padding:.35rem .5rem;font-size:.82rem;color:var(--muted)}
+input[type=file]::file-selector-button{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:.35rem .75rem;margin-right:.65rem;cursor:pointer;font-weight:600;font-size:.8rem;transition:background .15s}
+input[type=file]::file-selector-button:hover{background:#1e293b}
 textarea{min-height:10rem;font-family:Consolas,ui-monospace,monospace;font-size:.82rem;resize:vertical}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:.65rem}
 .check{display:flex;align-items:flex-start;gap:.5rem;margin:.6rem 0;font-weight:400;color:var(--muted);font-size:.82rem}
-.check input{width:auto;margin-top:.2rem}
+.check input{width:15px;height:15px;margin-top:.15rem;flex-shrink:0;accent-color:var(--accent)}
 .btn-row{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.85rem}
 button{background:var(--accent-strong);color:#fff;border:1px solid transparent;border-radius:6px;padding:.52rem .9rem;cursor:pointer;font-weight:600;font-size:.84rem;transition:opacity .15s,background .15s}
 button:hover{background:#0369a1}
@@ -1165,6 +1184,7 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .term-controls{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center}
 .term-controls input[type=text]{width:140px;padding:.22rem .45rem;font-size:.75rem;margin:0}
 .terminal{height:28rem;overflow-y:auto;padding:.75rem .9rem;font:12.5px/1.48 Consolas,"Cascadia Mono",ui-monospace,monospace;background:var(--term-bg);color:#e2e8f0}
+.term-empty{color:#64748b;font-style:italic;padding:.35rem 0}
 .tline{white-space:pre-wrap;word-break:break-word;margin:0}
 .tline .ts{color:#475569;margin-right:.55rem;user-select:none}
 .tline.cmd{color:#38bdf8;font-weight:700}
@@ -1200,7 +1220,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
   <div class="badges" id="envBadges">
     <label class="env-switch">
       <span>Target</span>
-      <select id="envSelect" title="Switch between Local (no Splunk), CORP RDT&amp;E, and Enterprise Cloud ES without restarting"></select>
+      <select id="envSelect" title="Switch between Local (no Splunk), Lab Splunk, and Enterprise Cloud ES without restarting"></select>
     </label>
     <span class="badge ro">Read-Only ES</span>
     <span class="badge" id="badgeRuntime">Checking environment…</span>
@@ -1213,15 +1233,17 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 
 <main>
   <section class="card">
-    <h2>
-      <span>1. Stage Investigation</span>
-      <select id="modelSelect" style="width:auto;padding:.25rem .5rem;font-size:.78rem" title="Gateway reasoning model"></select>
-    </h2>
+    <h2>1. Stage Investigation</h2>
 
     <div class="tabs">
       <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
-      <button class="tab" id="notableTab" type="button">Incident Review notable</button>
+      <button class="tab" id="notableTab" type="button">Incident Review</button>
       <button class="tab" id="historyTab" type="button">Recent runs</button>
+    </div>
+
+    <div style="margin-bottom:.75rem">
+      <label for="modelSelect" style="margin-top:0">Reasoning model</label>
+      <select id="modelSelect" title="Configured reasoning model"></select>
     </div>
 
     <div id="evidencePanel">
@@ -1299,7 +1321,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <span id="stage">Ready — stage an investigation or run the offline live-stream simulation.</span>
         <span id="streamMode" class="muted">SSE idle</span>
       </div>
-      <div class="progress"><div id="bar" style="width:0%">0%</div></div>
+      <div class="progress"><div id="bar" style="width:0%"></div></div>
     </div>
 
     <div class="term-shell">
@@ -1316,7 +1338,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <button type="button" class="secondary xs" id="downloadLogBtn">Save .log</button>
         </div>
       </div>
-      <div class="terminal" id="activity"></div>
+      <div class="terminal" id="activity"><div class="term-empty">Ready. Stage evidence on the left or click Simulate Live Stream to preview turns.</div></div>
     </div>
 
     <div class="assessment-card" id="assessmentCard">
@@ -1432,6 +1454,10 @@ function buildLineNode(ev) {
 function rerenderTerminal() {
   const filter = byId('termFilter').value.trim().toLowerCase();
   activityEl.innerHTML = '';
+  if (!allEvents.length) {
+    activityEl.innerHTML = '<div class="term-empty">Ready. Stage evidence on the left or click Simulate Live Stream to preview turns.</div>';
+    return;
+  }
   const frag = document.createDocumentFragment();
   for (const ev of allEvents) {
     if (!filter || ev.text.toLowerCase().includes(filter)) frag.appendChild(buildLineNode(ev));
@@ -1486,8 +1512,9 @@ function closeStream() {
 function renderStatus(data) {
   currentJobState = data.state;
   stageEl.textContent = data.stage || data.state;
-  barEl.style.width = (data.progress_percent || 0) + '%';
-  barEl.textContent = (data.progress_percent || 0) + '%';
+  const pct = data.progress_percent || 0;
+  barEl.style.width = pct + '%';
+  barEl.textContent = pct > 0 ? (pct + '%') : '';
   barEl.className = data.state === 'completed' ? 'done' : (data.state === 'failed' || data.state === 'cancelled' ? 'fail' : '');
   statePill.textContent = (data.state || 'idle').toUpperCase();
   statePill.className = 'pill ' + (data.state || 'review');
