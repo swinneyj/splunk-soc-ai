@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -338,7 +339,7 @@ class WebSubmissionTests(unittest.TestCase):
             workspace = Path(directory)
             db_path = workspace / "splunk_investigations_lab.sqlite3"
             # Pre-create the earlier 16-column web_recent_runs schema to verify ALTER TABLE migration.
-            with web.sqlite3.connect(db_path) as conn:
+            with contextlib.closing(web.sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""
                     CREATE TABLE web_recent_runs (
                         id TEXT PRIMARY KEY,

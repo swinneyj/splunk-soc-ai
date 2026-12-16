@@ -92,7 +92,7 @@ class SplunkClientTests(unittest.TestCase):
 
 class CrossPlatformCloudEsTests(unittest.TestCase):
     def test_cloud_es_python_transport_selected_when_token_is_set(self):
-        with patch.dict(os.environ, {"SPLUNK_CLOUD_TOKEN": "test-token"}, clear=False):
+        with patch.dict(os.environ, {"SPLUNK_CLOUD_TOKEN": "test-token", "SPLUNK_INVESTIGATOR_CLOUD_TRANSPORT": "python"}, clear=False):
             client = investigator.create_splunk_client("cloud-es", max_rows=10)
         self.assertIsInstance(client, investigator.CloudEsPythonClient)
 

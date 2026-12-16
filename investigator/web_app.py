@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import json
 import os
 import platform
@@ -163,7 +164,7 @@ class InvestigationWebApp:
 
     def _init_history_db(self) -> None:
         self._history_db.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self._history_db) as conn:
+        with contextlib.closing(sqlite3.connect(self._history_db)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS web_recent_runs (
                     id TEXT PRIMARY KEY,
@@ -224,7 +225,7 @@ class InvestigationWebApp:
             if self._closed or not self._history_db.exists():
                 return
             try:
-                with sqlite3.connect(self._history_db) as conn:
+                with contextlib.closing(sqlite3.connect(self._history_db)) as conn, conn:
                     conn.execute("""
                         INSERT INTO web_recent_runs
                         (id, environment, state, model, demo, created_at, started_at, finished_at,
@@ -257,7 +258,7 @@ class InvestigationWebApp:
                 raise
 
     def _load_persisted_jobs(self) -> None:
-        with sqlite3.connect(self._history_db) as conn:
+        with contextlib.closing(sqlite3.connect(self._history_db)) as conn, conn:
             rows = conn.execute("""
                 SELECT id, state, model, demo, created_at, started_at, finished_at, stage,
                        progress_percent, report_path, error, command_preview, output, activity, events,
@@ -327,7 +328,7 @@ class InvestigationWebApp:
             self.job_order = [item for item in self.job_order if item != job_id]
         with self._db_lock:
             if not self._closed and self._history_db.parent.exists():
-                with sqlite3.connect(self._history_db) as conn:
+                with contextlib.closing(sqlite3.connect(self._history_db)) as conn, conn:
                     conn.execute("DELETE FROM web_recent_runs WHERE id = ? AND environment = ?", (job_id, self.environment))
                     conn.commit()
 

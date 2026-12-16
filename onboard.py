@@ -27,16 +27,37 @@ def _venv_python() -> Path:
     return VENV_DIR / "bin" / "python"
 
 
+def _ensure_dependencies(python_exe: str) -> None:
+    req = ROOT / "requirements.txt"
+    if not req.is_file():
+        return
+    check = subprocess.run(
+        [python_exe, "-c", "import cryptography"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if check.returncode == 0:
+        return
+    print("  Installing dependencies from requirements.txt...")
+    subprocess.run(
+        [python_exe, "-m", "pip", "install", "--quiet", "-r", str(req)],
+        cwd=ROOT,
+        check=True,
+    )
+
+
 def step_venv(skip: bool) -> str:
     print("\n[1/5] Checking Python environment...")
     if skip:
         print(f"  Using current Python: {sys.executable}")
+        _ensure_dependencies(sys.executable)
         return sys.executable
     vpy = _venv_python()
     if not vpy.is_file():
         print(f"  Creating virtual environment at {VENV_DIR}...")
         venv.EnvBuilder(with_pip=True).create(VENV_DIR)
     print(f"  Using venv Python: {vpy}")
+    _ensure_dependencies(str(vpy))
     return str(vpy)
 
 
