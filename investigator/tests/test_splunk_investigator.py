@@ -303,5 +303,24 @@ class StorageSelectionTests(unittest.TestCase):
         self.assertIn("splunk_investigations", storage["target"])
 
 
+class RunbookConventionTests(unittest.TestCase):
+    def test_slugify_and_find_slug_txt_runbook(self):
+        rule_name = "Endpoint - Windows Service Created in Suspicious Path - Rule"
+        slug = investigator.slugify_rule_title(rule_name)
+        self.assertEqual(slug, "endpoint-windows-service-created-in-suspicious-path")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runbook_dir = root / slug
+            runbook_dir.mkdir(parents=True)
+            runbook_file = runbook_dir / f"{slug}.txt"
+            runbook_file.write_text("1. HEADER & METADATA\nTest runbook", encoding="utf-8")
+            with patch.dict(investigator.os.environ, {"SPLUNK_INVESTIGATOR_PLAYBOOK_ROOT": str(root)}):
+                found_path, content = investigator.find_advisory_sop(rule_name)
+                contract_dir = investigator._generated_contract_folder(rule_name)
+        self.assertEqual(found_path, runbook_file.resolve())
+        self.assertIn("HEADER & METADATA", content)
+        self.assertEqual(contract_dir, runbook_dir.resolve())
+
+
 if __name__ == "__main__":
     unittest.main()

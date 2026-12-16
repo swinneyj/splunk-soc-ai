@@ -766,6 +766,13 @@ def discover_playbooks() -> list[Path]:
     return discovered
 
 
+def slugify_rule_title(title: str) -> str:
+    """Convert a Correlation Search title into a standardized playbook slug."""
+    cleaned = re.sub(r"(?i)\s*-\s*rule\s*$", "", (title or "").strip())
+    cleaned = re.sub(r"[^a-z0-9]+", "-", cleaned.lower()).strip("-")
+    return cleaned or "new-correlation-search"
+
+
 def _starter_slug(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
     return (slug[:80] or "new-correlation-search")
@@ -778,10 +785,13 @@ def _contract_slug(value: str) -> str:
 def _generated_contract_folder(search_name: str) -> Path:
     """Prefer the rule's existing advisory folder; otherwise use the catalog's generated area."""
     normalized = re.sub(r"[^a-z0-9]+", " ", (search_name or "").lower()).strip()
+    rule_slug = slugify_rule_title(search_name)
     if normalized:
         matches = []
         wanted = set(normalized.split())
         for folder in discover_playbooks():
+            if folder.name.lower() == rule_slug:
+                return folder
             folder_normalized = re.sub(r"[^a-z0-9]+", " ", folder.name.lower()).strip()
             if folder_normalized == normalized:
                 return folder
@@ -944,14 +954,17 @@ def registered_contracts() -> list[dict[str, Any]]:
 
 
 def find_advisory_sop(search_name: str, max_chars: int = 6000) -> tuple[Path | None, str]:
-    """Locate the closest matching SOP or rule summary markdown for a correlation search."""
+    """Locate the closest matching SOP, rule summary, or <slug>.txt runbook for a correlation search."""
     normalized = re.sub(r"[^a-z0-9]+", " ", (search_name or "").lower()).strip()
     if not normalized:
         return None, ""
     tokens = [tok for tok in normalized.split() if len(tok) > 2 and tok not in {"rule", "the", "and", "for"}]
     if not tokens:
         return None, ""
+    rule_slug = slugify_rule_title(search_name)
     preferred = (
+        f"{rule_slug}.txt",
+        f"{rule_slug}.md",
         "SOP_Investigation_Playbook.md",
         "SOP_Investigation_Workflow.md",
         "Rule_summary.md",
@@ -959,6 +972,14 @@ def find_advisory_sop(search_name: str, max_chars: int = 6000) -> tuple[Path | N
     )
     best_score = 0.0
     best_file: Path | None = None
+    for root in _playbook_roots():
+        for rank, ext in enumerate((".txt", ".md")):
+            direct = root / f"{rule_slug}{ext}"
+            if direct.is_file() and direct.stat().st_size > 0:
+                score = 150.0 - rank * 0.5
+                if score > best_score:
+                    best_score = score
+                    best_file = direct
     candidates = list(discover_playbooks())
     if HELPERS_DIR.is_dir():
         candidates.extend(path for path in HELPERS_DIR.iterdir() if path.is_dir() and path.name != "investigator")
