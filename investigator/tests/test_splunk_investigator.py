@@ -84,7 +84,7 @@ class SplunkClientTests(unittest.TestCase):
         labels = [item["id"] for item in investigator.list_environment_profiles()]
         self.assertEqual(labels, ["local", "lab", "cloud-es"])
         cloud = investigator.load_environment_profile("cloud-es")
-        self.assertEqual(cloud.display_name, "Enterprise Cloud ES (cloudes)")
+        self.assertEqual(cloud.display_name, "Splunk D")
         self.assertTrue(cloud.base_url.startswith("https://splunk-cloud.test"))
         lab = investigator.load_environment_profile("lab")
         self.assertIn("splunk-lab.test", lab.base_url)

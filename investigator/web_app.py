@@ -432,15 +432,10 @@ class InvestigationWebApp:
         if profile.transport in {"none", "local", ""}:
             notes.append("Offline mode: analyzes pasted evidence only. Switch Target to Splunk R or Splunk D for live Splunk searches.")
         elif profile.transport == "lab_async_jobs":
-            notes.append("Lab profile: local Splunk login (SPLUNK_Lab_USERNAME / SPLUNK_Lab_PASSWORD) and async REST jobs on port 8000; no CAC or PowerShell bridge.")
-            if not (os.environ.get("SPLUNK_Lab_PASSWORD") or os.environ.get("SPLUNK_PASSWORD")):
-                notes.append("SPLUNK_Lab_PASSWORD is not set in this process. Ad-hoc Gemini still runs; Splunk searches will fail until you set it and restart, or switch Target to Local.")
-        elif investigator.runner.cloud_es_python_configured():
-            notes.append("Enterprise Cloud ES (cloudes) uses the cross-platform Python REST transport (SPLUNK_CLOUD_TOKEN or SPLUNK_CLOUD_USERNAME + SPLUNK_CLOUD_PASSWORD).")
-        elif not is_windows or not pwsh_path:
-            notes.append("Windows PowerShell 5.1 (powershell.exe) is unavailable; set SPLUNK_CLOUD_TOKEN or SPLUNK_CLOUD_USERNAME + SPLUNK_CLOUD_PASSWORD to use the cross-platform Python Cloud ES transport.")
-        else:
-            notes.append("Enterprise Cloud ES (cloudes) uses CAC + Invoke-CloudEsSplunkRest.ps1. Do not mix Lab password env vars with this profile.")
+            if not (os.environ.get("SPLUNK_ENV_A_PASSWORD") or os.environ.get("SPLUNK_PASSWORD")):
+                notes.append("SPLUNK_ENV_A_PASSWORD is not set; ad-hoc evidence still runs, but Splunk searches require credentials in .env.")
+        elif not investigator.runner.cloud_es_python_configured() and (not is_windows or not pwsh_path):
+            notes.append("PowerShell is unavailable on this OS; set SPLUNK_CLOUD_TOKEN (or SPLUNK_CLOUD_USERNAME + SPLUNK_CLOUD_PASSWORD) for Splunk D.")
         if requested_storage == "postgresql" and not psql_ok:
             notes.append("SPLUNK_INVESTIGATOR_STORAGE=postgresql was requested, but psql was not detected; falling back to local SQLite.")
         if not gemini_configured and not gateway_configured:
@@ -1141,8 +1136,10 @@ main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-c
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:1rem;box-shadow:0 6px 24px rgba(0,0,0,.25)}
 .card h2{margin:0 0 .75rem;font-size:1rem;color:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
 .card h3{margin:1rem 0 .5rem;font-size:.9rem;color:#cbd5e1}
-.banner-warn{max-width:1360px;width:calc(100% - 2.5rem);background:rgba(120,53,15,.32);border:1px solid #92400e;border-radius:8px;padding:.75rem .9rem;margin:1rem auto 0;font-size:.85rem;color:#fde68a;display:none}
-.banner-warn ul{margin:.35rem 0 0 1.1rem;padding:0}
+.banner-warn{max-width:1360px;width:calc(100% - 2.5rem);background:rgba(120,53,15,.22);border:1px solid #92400e;border-radius:8px;padding:.45rem .85rem;margin:.85rem auto 0;font-size:.82rem;color:#fde68a;display:none}
+.banner-warn summary{cursor:pointer;font-weight:600;color:#fde68a;list-style:none}
+.banner-warn summary::-webkit-details-marker{display:none}
+.banner-warn ul{margin:.45rem 0 .2rem 1.1rem;padding:0}
 .tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.4rem;margin-bottom:1rem}
 .tab{background:var(--panel);color:var(--muted);border:1px solid var(--border);padding:.45rem .5rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.82rem;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tab.active{background:var(--accent-strong);color:#fff;border-color:var(--accent)}
@@ -1226,7 +1223,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
   </div>
 </header>
 
-<div class="banner-warn" id="envNotice"></div>
+<details class="banner-warn" id="envNotice"></details>
 
 <main>
   <section class="card">
@@ -1802,9 +1799,11 @@ function applyHealth(h) {
   const box = byId('envNotice');
   if (h.notes && h.notes.length) {
     box.style.display = 'block';
-    box.innerHTML = '<strong>Runtime diagnostics:</strong><ul>' + h.notes.map(n => '<li>' + n + '</li>').join('') + '</ul>';
+    const label = h.notes.length === 1 ? '1 setup notice' : (h.notes.length + ' setup notices');
+    box.innerHTML = '<summary>' + label + ' — click for details</summary><ul>' + h.notes.map(n => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>';
   } else {
     box.style.display = 'none';
+    box.open = false;
     box.innerHTML = '';
   }
 }

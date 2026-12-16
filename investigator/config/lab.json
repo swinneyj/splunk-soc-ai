@@ -1,6 +1,6 @@
 {
   "environment_id": "lab",
-  "display_name": "Lab Splunk (splunk-lab)",
+  "display_name": "Splunk R",
   "base_url": "https://splunk-lab.test:8000",
   "transport": "lab_async_jobs",
   "rest_client": "../../splunk_helpers/Invoke-SplunkWebRestSearch.ps1",

@@ -1,6 +1,6 @@
 {
   "environment_id": "cloud-es",
-  "display_name": "Enterprise Cloud ES (cloudes)",
+  "display_name": "Splunk D",
   "base_url": "https://splunk-cloud.test",
   "transport": "powershell_cloud_es",
   "rest_client": "../../splunk_helpers/Invoke-CloudEsSplunkRest.ps1",
