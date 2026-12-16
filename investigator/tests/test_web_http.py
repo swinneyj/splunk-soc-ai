@@ -113,9 +113,10 @@ class WebHttpTests(unittest.TestCase):
                 self.assertIn("Investigation Console", html)
                 self.assertIn("EventSource", html)
 
-                conn.request("GET", "/api/sop?rule=Endpoint%20-%20Suspicious%20LotL%20Process%20Outbound%20Connection%20-%20Rule")
-                sop_resp = conn.getresponse()
-                sop_data = json.loads(sop_resp.read())
+                with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_PLAYBOOK_ROOT": ""}, clear=False):
+                    conn.request("GET", "/api/sop?rule=Endpoint%20-%20Suspicious%20LotL%20Process%20Outbound%20Connection%20-%20Rule")
+                    sop_resp = conn.getresponse()
+                    sop_data = json.loads(sop_resp.read())
                 self.assertEqual(sop_resp.status, 200)
                 self.assertTrue(sop_data["sop_found"])
 

@@ -167,7 +167,9 @@ class WebSubmissionTests(unittest.TestCase):
                 app.cleanup()
 
     def test_health_and_sop_lookup_report_registered_contracts(self):
-        with TemporaryDirectory() as directory:
+        with TemporaryDirectory() as directory, patch.dict(
+            web.os.environ, {"SPLUNK_INVESTIGATOR_PLAYBOOK_ROOT": ""}, clear=False
+        ):
             app = web.InvestigationWebApp(Path(directory))
             health = app.health_status()
             self.assertEqual(health["status"], "ok")
