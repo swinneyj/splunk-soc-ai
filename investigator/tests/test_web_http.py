@@ -155,6 +155,7 @@ class WebHttpTests(unittest.TestCase):
             finally:
                 conn.close()
                 self._stop_server(server, thread)
+                app.cleanup()
 
         self.assertIn("event: line", stream_body)
         self.assertIn("=== SEARCH: live-check ===", stream_body)
@@ -199,6 +200,7 @@ class WebHttpTests(unittest.TestCase):
             finally:
                 conn.close()
                 self._stop_server(server, thread)
+                app.cleanup()
                 app.cleanup()
             self.assertTrue(app.jobs[job_id].cancel_requested)
 
