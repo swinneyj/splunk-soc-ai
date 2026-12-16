@@ -4,6 +4,8 @@ __pycache__/
 *.sqlite3
 *.db
 .env
+.env.*
+!.env.example
 reports/staging-tmp/
 reports/*.html
 reports/*.json
