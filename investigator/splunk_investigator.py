@@ -143,9 +143,9 @@ def list_environment_profiles() -> list[dict[str, Any]]:
     """Return switchable Splunk targets for the web UI (no credentials)."""
     profiles: list[dict[str, Any]] = []
     labels = {
-        "local": "Local only (no Splunk)",
-        "lab": "Lab Splunk (splunk-lab)",
-        "cloud-es": "Enterprise Cloud ES (cloudes)",
+        "local": "Offline (no Splunk)",
+        "lab": "Splunk R",
+        "cloud-es": "Splunk D",
     }
     for name in VALID_ENVIRONMENTS:
         profile = load_environment_profile(name)

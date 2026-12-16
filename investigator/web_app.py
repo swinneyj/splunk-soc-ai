@@ -430,7 +430,7 @@ class InvestigationWebApp:
             live_ready = bool((python_cloud_ready or (is_windows and pwsh_path and rest_client.is_file())) and storage_ok)
         notes: list[str] = []
         if profile.transport in {"none", "local", ""}:
-            notes.append("Local mode: analyzes pasted evidence only. Splunk searches stay disabled until Target is switched to Lab Splunk or Enterprise Cloud ES.")
+            notes.append("Offline mode: analyzes pasted evidence only. Switch Target to Splunk R or Splunk D for live Splunk searches.")
         elif profile.transport == "lab_async_jobs":
             notes.append("Lab profile: local Splunk login (SPLUNK_Lab_USERNAME / SPLUNK_Lab_PASSWORD) and async REST jobs on port 8000; no CAC or PowerShell bridge.")
             if not (os.environ.get("SPLUNK_Lab_PASSWORD") or os.environ.get("SPLUNK_PASSWORD")):
@@ -1220,7 +1220,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
   <div class="badges" id="envBadges">
     <label class="env-switch">
       <span>Target</span>
-      <select id="envSelect" title="Switch between Local (no Splunk), Lab Splunk, and Enterprise Cloud ES without restarting"></select>
+      <select id="envSelect" title="Switch between Splunk R and Splunk D without restarting"></select>
     </label>
     <span class="badge" id="badgeRuntime">Checking…</span>
   </div>
@@ -1774,7 +1774,8 @@ function applyHealth(h) {
   const envSel = byId('envSelect');
   const current = (h.environment && h.environment.id) || '';
   if (envSel) {
-    envSel.innerHTML = (h.environments || []).map(e =>
+    const targets = (h.environments || []).filter(e => e.id !== 'local');
+    envSel.innerHTML = targets.map(e =>
       '<option value="' + e.id + '"' + (e.id === current ? ' selected' : '') + '>' + escapeHtml(e.label || e.display_name || e.id) + '</option>'
     ).join('');
   }
@@ -1792,7 +1793,7 @@ function applyHealth(h) {
   if (hint) {
     hint.textContent = connected
       ? ('Load recent New / In Progress Incident Review notables from ' + envName + ' (cached 30s).')
-      : 'Incident Review requires Lab or Enterprise Cloud ES. Switch the Target dropdown, then Load notables.';
+      : 'Select Splunk R or Splunk D in Target, then click Load notables.';
   }
   const loadBtn = byId('loadNotables');
   const refreshBtn = byId('refreshNotables');
