@@ -321,6 +321,34 @@ class RunbookConventionTests(unittest.TestCase):
         self.assertIn("HEADER & METADATA", content)
         self.assertEqual(contract_dir, runbook_dir.resolve())
 
+    def test_ensure_generated_playbook_creates_6_section_runbook_txt(self):
+        rule_name = "Network - Beaconing Activity - Rule"
+        slug = investigator.slugify_rule_title(rule_name)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict(investigator.os.environ, {"SPLUNK_INVESTIGATOR_PLAYBOOK_ROOT": str(root)}):
+                contract = investigator.ensure_generated_playbook(
+                    rule_name,
+                    saved_search="index=firewall action=allowed | stats count by src_ip",
+                    schedule_context="*/15 * * * *",
+                    drilldown_search="index=firewall src_ip=$src_ip$",
+                )
+                found_path, content = investigator.find_advisory_sop(rule_name)
+            expected_txt = contract.parent / f"{slug}.txt"
+            self.assertTrue(contract.is_file())
+            self.assertTrue(expected_txt.is_file())
+            self.assertEqual(contract.parent.name, slug)
+            self.assertEqual(found_path, expected_txt.resolve())
+            for section in (
+                "1. HEADER & METADATA",
+                "2. RULE INTENT",
+                "3. CORRELATION SEARCH SPL (CURRENT)",
+                "4. DRILL-DOWN SEARCH LOGIC",
+                "5. STANDARDIZED INVESTIGATION SPLS",
+                "6. VERDICT MATRIX & KNOWN BENIGN PRECEDENTS",
+            ):
+                self.assertIn(section, content)
+
 
 if __name__ == "__main__":
     unittest.main()

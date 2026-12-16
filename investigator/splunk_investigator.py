@@ -800,21 +800,98 @@ def _generated_contract_folder(search_name: str) -> Path:
                 matches.append((len(wanted & tokens), folder))
         if matches:
             return max(matches, key=lambda item: item[0])[1]
-    return playbook_root() / "_Generated Playbooks" / f"Generated - {_contract_slug(search_name)}"
+    return playbook_root() / "_Generated Playbooks" / slugify_rule_title(search_name)
 
 
-def ensure_generated_playbook(search_name: str, saved_search: str = "", schedule_context: str = "") -> Path:
-    """Create a conservative local contract for a newly selected correlation search.
+def render_standardized_runbook(
+    search_name: str,
+    saved_search: str = "",
+    schedule_context: str = "",
+    drilldown_search: str = "",
+) -> str:
+    """Render the standardized 6-section <slug>.txt runbook matching splunk-playbooks."""
+    banner = "=" * 78
+    iso_date = datetime.now().date().isoformat()
+    spl_block = (saved_search or "").strip() or "[none provided]"
+    drilldown_block = (drilldown_search or "").strip() or "[none configured]"
+    sched = (schedule_context or "").strip() or "Confirm from saved search metadata"
+    sections = [
+        (
+            "1. HEADER & METADATA",
+            f"Correlation Search Name: {search_name}\n"
+            f"Last Updated:            {iso_date}\n"
+            f"Schedule Context:        {sched}",
+        ),
+        (
+            "2. RULE INTENT",
+            "[TODO: Summarize detection intent in 2-3 sentences during initial triage.]",
+        ),
+        (
+            "3. CORRELATION SEARCH SPL (CURRENT)",
+            f"{spl_block}\n\nTuning Applied:\n"
+            "- [TODO: Document active exclusions, lookup filters, or threshold adjustments applied to this rule.]",
+        ),
+        (
+            "4. DRILL-DOWN SEARCH LOGIC",
+            f"{drilldown_block}\n\nHow to Read the Drill-Down Output (Analyst Checklist):\n"
+            "- [TODO: List the key fields to inspect first, what benign baselines look like, and what indicators escalate triage.]",
+        ),
+        (
+            "5. STANDARDIZED INVESTIGATION SPLS",
+            "[TODO: Add standardized investigation SPL queries after initial triage.]\n\n"
+            "Mandatory SPL Guardrails:\n"
+            "- Use parameterized placeholders only (e.g., <host>, <user>, <src_ip>, <earliest>, <latest>); "
+            "never embed real hostnames, IPs, or usernames from triage cases.\n"
+            "- Never use unbounded `index=*`; always scope explicit approved indexes or macros with tight time bounds.\n"
+            "- Never place nullable fields in `stats ... by` without `fillnull` / `coalesce` so matching rows are not silently dropped.\n"
+            "- Keep every query single-page aggregated (`stats` / `tstats` + `| head 20`).\n\n"
+            "Query Template:\n"
+            "### Query 1: <Short Descriptive Name>\n"
+            "```spl\n"
+            "<parameterized single-page stats/tstats SPL | head 20>\n"
+            "```\n"
+            "**Why This Query Was Chosen:** [TODO: Explain what evidence pillar this query verifies.]\n"
+            "**AI Decision Logic:** [TODO: Define exact signal-to-verdict branching for True Positive, Benign Positive, or escalation.]",
+        ),
+        (
+            "6. VERDICT MATRIX & KNOWN BENIGN PRECEDENTS",
+            "| Verdict | Splunk ES Status | Splunk ES Disposition | Tune Rule? | Criteria |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| True Positive | In Progress / Resolved | True Positive - Suspicious Activity | No | [TODO: Define corroborated malicious evidence criteria.] |\n"
+            "| Benign Positive | Resolved | Benign Positive - Suspicious But Expected | Optional | [TODO: Define authorized admin/automation activity criteria.] |\n"
+            "| False Positive (Logic) | Closed | False Positive - Incorrect Analytic Logic | Yes | [TODO: Define analytic bug, missing exclusion, or parsing flaw criteria.] |\n"
+            "| False Positive (Data) | Closed | False Positive - Inaccurate Data | Yes | [TODO: Define telemetry corruption, logging misfire, or upstream feed error criteria.] |\n\n"
+            "Known Benign / Misfire Precedents:\n"
+            "- [TODO: Record anonymized recurring benign patterns and tuning precedents (never real hostnames, IPs, or usernames).]",
+        ),
+    ]
+    return "\n".join(f"{banner}\n{title}\n{banner}\n{body}\n" for title, body in sections)
 
-    This writes only a local ``playbook.json`` beneath the configured .Playbooks
-    catalog.  It never alters Splunk.  Named indexes are extracted from the
-    correlation SPL; the generated evidence pack contains the original search
-    only after rejecting side-effect commands and wildcard indexes.
+
+def ensure_generated_playbook(
+    search_name: str,
+    saved_search: str = "",
+    schedule_context: str = "",
+    drilldown_search: str = "",
+) -> Path:
+    """Create a conservative local contract and <slug>.txt runbook for a correlation search.
+
+    This writes only local files beneath the configured playbook root.  It never
+    alters Splunk.  Named indexes are extracted from the correlation SPL; the
+    generated evidence pack contains the original search only after rejecting
+    side-effect commands and wildcard indexes.
     """
     name = (search_name or "New Correlation Search").strip()
     folder = _generated_contract_folder(name)
+    rule_slug = slugify_rule_title(name)
+    runbook_path = folder / f"{rule_slug}.txt"
     contract = folder / "playbook.json"
     if contract.is_file():
+        if not runbook_path.is_file():
+            runbook_path.write_text(
+                render_standardized_runbook(name, saved_search, schedule_context, drilldown_search),
+                encoding="utf-8",
+            )
         return contract
     source = (saved_search or "").strip()
     blocked = ("collect", "outputlookup", "outputcsv", "delete", "sendemail", "script", "run", "map")
@@ -861,6 +938,11 @@ def ensure_generated_playbook(search_name: str, saved_search: str = "", schedule
         "generation_source": "local saved-search metadata and selected notable; not a Splunk modification",
     }
     contract.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if not runbook_path.is_file():
+        runbook_path.write_text(
+            render_standardized_runbook(name, saved_search, schedule_context, drilldown_search),
+            encoding="utf-8",
+        )
     return contract
 
 
