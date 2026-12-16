@@ -97,6 +97,10 @@ def _build_work_env() -> str:
             "SPLUNK_ENV_A_VERIFY_TLS=false",
         ])
 
+    playbook_root = _prompt("SPLUNK_INVESTIGATOR_PLAYBOOK_ROOT (optional path to splunk-playbooks folder)")
+    if playbook_root:
+        lines.append(f"SPLUNK_INVESTIGATOR_PLAYBOOK_ROOT={playbook_root}")
+
     lines.extend([
         "SPLUNK_INVESTIGATOR_STORAGE=sqlite",
         "SPLUNK_INVESTIGATOR_SQLITE=",
