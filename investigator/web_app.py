@@ -636,7 +636,7 @@ class InvestigationWebApp:
                 "Incident Review notables require a Splunk environment. "
                 "Switch Target to Lab Lab or Enterprise Cloud ES (cloudes)."
             )
-        if not investigator.runner.first_value(notable, "event_id", "eventId", "_cd"):
+        if not investigator.runner.first_value(notable, "event_id", "eventId", "_cd", "sid", "rule_id"):
             raise ValueError("The selected notable has no event_id.")
         # A missing contract is not an error: the investigator creates a bounded,
         # local generated playbook from Turn-0 saved-search metadata at launch.
@@ -1734,11 +1734,13 @@ byId('refreshNotables').onclick = () => fetchNotables(true);
 byId('notables').onchange = showNotable;
 byId('stageNotable').onclick = () => {
   const row = rows[byId('notables').value];
-  if (row) stageJob('/api/notable-submissions', {...row, _model: byId('modelSelect').value}, false);
+  if (!row) { stageEl.textContent = 'Select a notable first (click Load notables).'; return; }
+  stageJob('/api/notable-submissions', {...row, _model: byId('modelSelect').value}, false);
 };
 byId('runNotable').onclick = () => {
   const row = rows[byId('notables').value];
-  if (row) stageJob('/api/notable-submissions', {...row, _model: byId('modelSelect').value}, true);
+  if (!row) { stageEl.textContent = 'Select a notable first (click Load notables).'; return; }
+  stageJob('/api/notable-submissions', {...row, _model: byId('modelSelect').value}, true);
 };
 
 if (byId('demoBtn')) {
