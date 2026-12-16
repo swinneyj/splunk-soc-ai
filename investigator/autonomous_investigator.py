@@ -659,10 +659,20 @@ def _run_autonomous_turns_inner(
     for turn in range(1, playbook.max_auto_queries + 1):
         timeline = service.investigation_timeline(investigation_id)
         print(f"[runner] Requesting Gemini decision for turn {turn}/{playbook.max_auto_queries} (model={model})...", flush=True)
+        from llm.query_policy import PolicyViolation
+
         t_plan = time.monotonic()
-        decision = service.request_autonomous_decision(
-            planner_context, timeline, playbook, model, budget_exhausted=False, foundation_prompt=foundation_prompt
-        )
+        try:
+            decision = service.request_autonomous_decision(
+                planner_context, timeline, playbook, model, budget_exhausted=False, foundation_prompt=foundation_prompt
+            )
+        except PolicyViolation as exc:
+            print(
+                f"[runner] Turn {turn}/{playbook.max_auto_queries} proposal rejected by policy ({exc}); continuing.",
+                flush=True,
+            )
+            planner_context.setdefault("policy_rejections", []).append(str(exc))
+            continue
         print(f"[runner] Gemini decision received in {time.monotonic() - t_plan:.1f}s: action={decision.action}", flush=True)
         if decision.action == "conclude":
             conclusion = decision.conclusion or {}

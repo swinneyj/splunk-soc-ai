@@ -921,6 +921,8 @@ def ensure_generated_playbook(
         re.search(rf"(?:^|\|)\s*{re.escape(command)}\b", source, re.I) for command in blocked
     )
     allowed_indexes = list(dict.fromkeys(["notable", *indexes]))
+    if not indexes:
+        allowed_indexes.append("Windows")
     initial_queries = [{
         "name": "generated_rule_history",
         "purpose": "Rule-health history for this selected correlation search",
