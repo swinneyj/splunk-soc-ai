@@ -30,6 +30,27 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 PACKAGE_ROOT = HERE.parent
+
+
+def _load_dotenv_into_environ(env_path: Path) -> None:
+    if not env_path.is_file():
+        return
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and val and key not in os.environ:
+            os.environ[key] = val
+
+
+_load_dotenv_into_environ(PACKAGE_ROOT / ".env")
 _helpers_subdir = PACKAGE_ROOT / "splunk_helpers"
 HELPERS_DIR = _helpers_subdir if _helpers_subdir.is_dir() else PACKAGE_ROOT
 PLAYBOOKS = PACKAGE_ROOT

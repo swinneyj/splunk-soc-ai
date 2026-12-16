@@ -47,16 +47,49 @@ def available_models() -> list[dict[str, str]]:
     from llm.api_gateway import api_gateway_configured
     from llm.gemini import api_key_configured
 
+    explicit = (os.environ.get("INVESTIGATOR_LLM_PROVIDER") or "").strip().lower()
+    use_gateway = api_gateway_configured() and explicit in {"", "api_gateway"}
+    use_gemini = api_key_configured() and explicit in {"", "gemini"}
+
     models: list[dict[str, str]] = []
-    if api_gateway_configured():
-        for model_id, label in investigator.runner.GATEWAY_MODELS.values():
+    seen: set[str] = set()
+
+    def _add(model_id: str, label: str) -> None:
+        if model_id and model_id not in seen:
+            seen.add(model_id)
             models.append({"id": model_id, "label": label})
-    if api_key_configured():
+
+    if use_gateway:
+        custom_gw = (os.environ.get("LLM_GATEWAY_MODEL") or "").strip()
+        if custom_gw:
+            _add(custom_gw, custom_gw)
+        for model_id, label in investigator.runner.GATEWAY_MODELS.values():
+            _add(model_id, label)
+    if use_gemini:
+        custom_gem = (os.environ.get("GEMINI_MODEL") or "").strip()
+        if custom_gem:
+            _add(custom_gem, custom_gem)
         for model_id, label in investigator.runner.GEMINI_MODELS.items():
             if model_id != "mock":
-                models.append({"id": model_id, "label": label})
-    models.append({"id": "mock", "label": investigator.runner.GEMINI_MODELS["mock"]})
+                _add(model_id, label)
+    _add("mock", investigator.runner.GEMINI_MODELS["mock"])
     return models
+
+
+def default_model_id(models: list[dict[str, str]] | None = None) -> str:
+    items = models if models is not None else available_models()
+    if items and items[0]["id"] != "mock":
+        return items[0]["id"]
+    return DEFAULT_MODEL
+
+
+def is_valid_model_id(model_id: str) -> bool:
+    if model_id in VALID_MODEL_IDS:
+        return True
+    return model_id in {
+        (os.environ.get("GEMINI_MODEL") or "").strip(),
+        (os.environ.get("LLM_GATEWAY_MODEL") or "").strip(),
+    } - {""}
 
 
 def _utc_iso() -> str:
@@ -475,8 +508,8 @@ class InvestigationWebApp:
                 "psql": psql_path,
             },
             "registered_contracts": contracts,
-            "models": available_models(),
-            "default_model": DEFAULT_MODEL,
+            "models": (models := available_models()),
+            "default_model": default_model_id(models),
             "notes": notes,
         }
 
@@ -495,7 +528,7 @@ class InvestigationWebApp:
     def stage_submission(self, payload: dict[str, Any]) -> str:
         submission = validate_submission(payload)
         model = str(payload.get("model") or DEFAULT_MODEL)
-        if model not in VALID_MODEL_IDS:
+        if not is_valid_model_id(model):
             raise ValueError(f"Unsupported Gateway model: {model}")
         raw_evidence = str(payload.get("evidence") or "")
         metadata = "\n".join(
@@ -603,13 +636,13 @@ class InvestigationWebApp:
                 "Incident Review notables require a Splunk environment. "
                 "Switch Target to Lab Lab or Enterprise Cloud ES (cloudes)."
             )
-        if not investigator.runner.first_value(notable, "event_id"):
+        if not investigator.runner.first_value(notable, "event_id", "eventId", "_cd"):
             raise ValueError("The selected notable has no event_id.")
         # A missing contract is not an error: the investigator creates a bounded,
         # local generated playbook from Turn-0 saved-search metadata at launch.
         # Existing contracts still route normally.
         model = str(notable.get("_model") or DEFAULT_MODEL)
-        if model not in VALID_MODEL_IDS:
+        if not is_valid_model_id(model):
             model = DEFAULT_MODEL
         # Preserve Splunk evidence fields such as _time and _raw. Only omit UI-only
         # metadata that this app added while rendering the selector.
@@ -665,7 +698,7 @@ class InvestigationWebApp:
             if running_count >= MAX_CONCURRENT_JOBS:
                 raise ValueError(f"Maximum of {MAX_CONCURRENT_JOBS} concurrent investigations reached; wait or cancel one first.")
             if model:
-                if model not in VALID_MODEL_IDS:
+                if not is_valid_model_id(model):
                     raise ValueError(f"Unsupported Gateway model: {model}")
                 job.model = model
             if live is not None:
@@ -1576,18 +1609,30 @@ async function pollOnce(id) {
 }
 
 async function stageJob(url, body, autoStart) {
-  const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  const data = await response.json();
-  if (!response.ok) { alert(data.error || 'Request failed'); return; }
-  closeStream();
-  clearTerminal();
-  jobId = data.id;
-  byId('details').textContent = JSON.stringify(data.submission, null, 2);
-  byId('reviewBox').hidden = false;
-  byId('confirmStartBtn').disabled = false;
-  renderStatus(data);
-  if (autoStart) {
-    await startCurrentJob();
+  try {
+    stageEl.textContent = 'Staging investigation...';
+    const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    const data = await response.json();
+    if (!response.ok) {
+      const msg = data.error || ('Request failed (' + response.status + ')');
+      stageEl.textContent = 'Error: ' + msg;
+      alert(msg);
+      return;
+    }
+    closeStream();
+    clearTerminal();
+    jobId = data.id;
+    byId('details').textContent = JSON.stringify(data.submission, null, 2);
+    byId('reviewBox').hidden = false;
+    byId('confirmStartBtn').disabled = false;
+    renderStatus(data);
+    if (autoStart) {
+      await startCurrentJob();
+    }
+  } catch (err) {
+    const msg = (err && err.message) ? err.message : 'Unable to stage investigation';
+    stageEl.textContent = 'Error: ' + msg;
+    alert(msg);
   }
 }
 

@@ -716,7 +716,7 @@ def main() -> int:
     evidence.add_argument("--paste", help="UTF-8 evidence copied directly on the command line.")
     evidence.add_argument("--earliest", help="Required with --input-file/--paste when evidence lacks ISO-8601 timestamps.")
     evidence.add_argument("--latest", help="Required with --input-file/--paste when evidence lacks ISO-8601 timestamps.")
-    parser.add_argument("--model", choices=list(runner.PLANNER_MODELS), default="mock", help="Gemini mock by default. Use gemini-2.5-flash with GEMINI_API_KEY for the live approved endpoint.")
+    parser.add_argument("--model", default="mock", help="Model ID (e.g. mock, gemini-2.5-flash, or configured GEMINI_MODEL / LLM_GATEWAY_MODEL).")
     parser.add_argument("--live", action="store_true", help="Show SPL, evidence delta, and ten-row samples for each turn.")
     args = parser.parse_args()
     ad_hoc = bool(args.input_file or args.paste)
