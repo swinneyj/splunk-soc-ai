@@ -708,8 +708,8 @@ class InvestigationWebApp:
             command = [
                 sys.executable, "-u", str(self.workspace / "autonomous_investigator.py"),
                 "--input-file", str(job.submission.stage_path),
-                "--earliest", job.submission.earliest,
-                "--latest", job.submission.latest,
+                f"--earliest={job.submission.earliest}",
+                f"--latest={job.submission.latest}",
                 "--model", job.model, "--environment", job.environment,
             ]
         if job.live_mode:
@@ -1215,17 +1215,14 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 <header>
   <div>
     <h1>Splunk Evidence Investigator</h1>
-    <p>Read-only autonomous triage with live PowerShell-style terminal streaming (SSE)</p>
+    <p>Read-only autonomous triage</p>
   </div>
   <div class="badges" id="envBadges">
     <label class="env-switch">
       <span>Target</span>
       <select id="envSelect" title="Switch between Local (no Splunk), Lab Splunk, and Enterprise Cloud ES without restarting"></select>
     </label>
-    <span class="badge ro">Read-Only ES</span>
-    <span class="badge" id="badgeRuntime">Checking environment…</span>
-    <span class="badge" id="badgeContracts">Playbooks: …</span>
-    <button class="secondary xs" id="demoBtn" title="Watch the live SSE terminal stream a realistic offline trace">Simulate Live Stream</button>
+    <span class="badge" id="badgeRuntime">Checking…</span>
   </div>
 </header>
 
@@ -1308,7 +1305,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 
   <section class="card">
     <h2>
-      <span>Live PowerShell Investigator Console</span>
+      <span>Investigation Console</span>
       <span style="display:flex;gap:.4rem;align-items:center">
         <span class="pill review" id="statePill">IDLE</span>
         <span class="muted" id="elapsedEl" style="font-family:Consolas,monospace">00:00</span>
@@ -1318,8 +1315,8 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 
     <div class="progress-wrap">
       <div class="progress-meta">
-        <span id="stage">Ready — stage an investigation or run the offline live-stream simulation.</span>
-        <span id="streamMode" class="muted">SSE idle</span>
+        <span id="stage">Ready — stage an investigation on the left.</span>
+        <span id="streamMode" class="muted">Idle</span>
       </div>
       <div class="progress"><div id="bar" style="width:0%"></div></div>
     </div>
@@ -1332,13 +1329,11 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         </div>
         <div class="term-controls">
           <input type="text" id="termFilter" placeholder="Filter lines…">
-          <button type="button" class="secondary xs" id="toggleTsBtn">Hide TS</button>
-          <button type="button" class="secondary xs" id="followBtn">Follow: ON</button>
           <button type="button" class="secondary xs" id="copyLogBtn">Copy</button>
           <button type="button" class="secondary xs" id="downloadLogBtn">Save .log</button>
         </div>
       </div>
-      <div class="terminal" id="activity"><div class="term-empty">Ready. Stage evidence on the left or click Simulate Live Stream to preview turns.</div></div>
+      <div class="terminal" id="activity"><div class="term-empty">Ready. Paste evidence or load a file on the left, then click Stage &amp; Run Live.</div></div>
     </div>
 
     <div class="assessment-card" id="assessmentCard">
@@ -1455,7 +1450,7 @@ function rerenderTerminal() {
   const filter = byId('termFilter').value.trim().toLowerCase();
   activityEl.innerHTML = '';
   if (!allEvents.length) {
-    activityEl.innerHTML = '<div class="term-empty">Ready. Stage evidence on the left or click Simulate Live Stream to preview turns.</div>';
+    activityEl.innerHTML = '<div class="term-empty">Ready. Paste evidence or load a file on the left, then click Stage &amp; Run Live.</div>';
     return;
   }
   const frag = document.createDocumentFragment();
@@ -1467,22 +1462,9 @@ function rerenderTerminal() {
 }
 
 byId('termFilter').oninput = rerenderTerminal;
-byId('toggleTsBtn').onclick = () => {
-  showTimestamps = !showTimestamps;
-  byId('toggleTsBtn').textContent = showTimestamps ? 'Hide TS' : 'Show TS';
-  rerenderTerminal();
-};
-byId('followBtn').onclick = () => {
-  autoFollow = !autoFollow;
-  byId('followBtn').textContent = 'Follow: ' + (autoFollow ? 'ON' : 'OFF');
-  if (autoFollow) activityEl.scrollTop = activityEl.scrollHeight;
-};
 activityEl.onscroll = () => {
   const nearBottom = activityEl.scrollHeight - activityEl.scrollTop - activityEl.clientHeight < 28;
-  if (!nearBottom && autoFollow) {
-    autoFollow = false;
-    byId('followBtn').textContent = 'Follow: OFF';
-  }
+  autoFollow = nearBottom;
 };
 byId('copyLogBtn').onclick = async () => {
   const text = allEvents.map(e => (showTimestamps ? '[' + e.ts + '] ' : '') + e.text).join('\n');
@@ -1714,9 +1696,11 @@ byId('runNotable').onclick = () => {
   if (row) stageJob('/api/notable-submissions', {...row, _model: byId('modelSelect').value}, true);
 };
 
-byId('demoBtn').onclick = async () => {
-  await stageJob('/api/demo-stream', {model: byId('modelSelect').value}, true);
-};
+if (byId('demoBtn')) {
+  byId('demoBtn').onclick = async () => {
+    await stageJob('/api/demo-stream', {model: byId('modelSelect').value}, true);
+  };
+}
 
 function escapeHtml(text) {
   return String(text ?? '').replace(/[&<>"']/g, ch => ({
@@ -1765,11 +1749,11 @@ async function loadHistory() {
         closeStream(); jobId = null; clearTerminal();
         byId('assessmentCard').style.display = 'none';
         byId('result').textContent = 'No active job.';
-        barEl.style.width = '0%'; barEl.textContent = '0%'; barEl.className = '';
+        barEl.style.width = '0%'; barEl.textContent = ''; barEl.className = '';
         statePill.textContent = 'IDLE'; statePill.className = 'pill review';
         cancelBtn.hidden = true; liveDot.className = 'dot';
         stopElapsedTicker(0);
-        stageEl.textContent = 'Ready — stage an investigation or run the offline live-stream simulation.';
+        stageEl.textContent = 'Ready — stage an investigation on the left.';
       }
       await loadHistory();
     };
@@ -1798,13 +1782,12 @@ function applyHealth(h) {
   const envName = (h.environment && h.environment.display_name) || 'Splunk';
   const connected = !!(h.environment && h.environment.splunk_connected);
   if (h.live_execution_ready) {
-    br.textContent = connected ? ('Live ' + envName + ' Ready') : (envName + ' — Gemini only');
+    br.textContent = connected ? (envName + ' Ready') : 'Local (Offline)';
     br.className = 'badge ok';
   } else {
-    br.textContent = 'Container Mode (PowerShell/CAC unavailable)';
+    br.textContent = 'Credentials Needed';
     br.className = 'badge warn';
   }
-  byId('badgeContracts').textContent = 'Playbooks: ' + (h.registered_contracts || []).length + ' registered';
   const hint = byId('notableHint');
   if (hint) {
     hint.textContent = connected

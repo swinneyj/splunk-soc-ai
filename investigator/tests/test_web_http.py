@@ -110,7 +110,7 @@ class WebHttpTests(unittest.TestCase):
                 page_resp = conn.getresponse()
                 html = page_resp.read().decode("utf-8")
                 self.assertEqual(page_resp.status, 200)
-                self.assertIn("Live PowerShell Investigator Console", html)
+                self.assertIn("Investigation Console", html)
                 self.assertIn("EventSource", html)
 
                 conn.request("GET", "/api/sop?rule=Endpoint%20-%20Suspicious%20LotL%20Process%20Outbound%20Connection%20-%20Rule")
