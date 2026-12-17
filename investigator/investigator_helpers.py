@@ -135,9 +135,10 @@ def validate_spl(spl: str, policy: Dict[str, Any]) -> Tuple[bool, str, List[str]
     found_lookups = [m.lower() for m in INPUTLOOKUP_RE.findall(cleaned)]
 
     if found_indexes:
-        for idx in found_indexes:
-            if idx not in allowed_indexes:
-                errors.append(f"Unapproved index: {idx}")
+        if allowed_indexes:
+            for idx in found_indexes:
+                if idx not in allowed_indexes:
+                    errors.append(f"Unapproved index: {idx}")
     elif found_lookups:
         for lk in found_lookups:
             if lk not in allowed_lookups:
