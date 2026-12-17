@@ -126,6 +126,14 @@ class RedactionTests(unittest.TestCase):
             self.assertNotIn("xyz88-12", decision.redacted_request["user"])
             session.close()
 
+    def test_ignores_empty_or_null_secret_assignments_in_audit_logs(self):
+        with TemporaryDirectory() as tmp:
+            session = InvestigationSession("inv-empty-secret", provider=MockGeminiProvider(), staging_root=Path(tmp))
+            timeline = [{"rows": [{"_raw": 'type=SYSCALL key=(null) token="" password=0 empty=""'}]}]
+            decision = session.request_decision({"note": "ok"}, timeline, _playbook())
+            self.assertEqual(decision.action, "query")
+            session.close()
+
 
 class QueryPolicyTests(unittest.TestCase):
     def test_blocks_writes_and_unbounded_index(self):

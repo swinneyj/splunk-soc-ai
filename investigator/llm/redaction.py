@@ -135,12 +135,29 @@ def _intern_host_and_short(value: str, vault: TokenVault) -> str:
     return token
 
 
+_NON_SECRET_VALUES = {"none", "null", "(null)", "n/a", "true", "false", "unknown", "empty", "redacted", "-", "0", "1"}
+
+
+def _is_redactable_secret(value: str) -> bool:
+    cleaned = value.strip().strip("\"'")
+    if len(cleaned) < 4 or _is_vault_token(cleaned):
+        return False
+    return cleaned.lower() not in _NON_SECRET_VALUES
+
+
 def redact_text(text: str, vault: TokenVault) -> str:
     if not text:
         return text
     redacted = text
     redacted = PEM_RE.sub(lambda m: vault.intern("SECRET", m.group(0)), redacted)
-    redacted = SECRET_ASSIGN_RE.sub(lambda m: f"{m.group(1)}={vault.intern('SECRET', m.group(2))}", redacted)
+
+    def _secret_assign(match: re.Match[str]) -> str:
+        raw_val = match.group(2)
+        if not _is_redactable_secret(raw_val):
+            return match.group(0)
+        return f"{match.group(1)}={vault.intern('SECRET', raw_val.strip('\"\' '))}"
+
+    redacted = SECRET_ASSIGN_RE.sub(_secret_assign, redacted)
     redacted = BEARER_RE.sub(lambda m: vault.intern("SECRET", m.group(0)), redacted)
 
     def _win_profile(match: re.Match[str]) -> str:
