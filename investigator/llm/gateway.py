@@ -196,12 +196,43 @@ class InvestigationSession:
             decision.conclusion = conclusion
         self.trace.append({
             "event": "decision",
+            "turn": sum(1 for item in self.trace if item.get("event") == "decision") + 1,
             "action": decision.action,
             "provider": decision.provider,
+            "model": getattr(getattr(self.provider, "config", None), "model", ""),
             "token_count": len(self.vault.tokens()),
+            "kinds": summarize_redaction(self.vault).kinds,
+            "usage": dict(usage) if isinstance(usage, dict) else None,
+            "redacted_request": {"system": SYSTEM_PROMPT, "user": user_prompt},
             "redacted_response": raw_response,
         })
         return decision
+
+    def wire_audit(self) -> dict[str, Any]:
+        """Return the exact redacted payloads sent to and received from the model."""
+        turns = [
+            {
+                "turn": item.get("turn"),
+                "action": item.get("action"),
+                "provider": item.get("provider"),
+                "model": item.get("model"),
+                "usage": item.get("usage"),
+                "redacted_request": item.get("redacted_request"),
+                "redacted_response": item.get("redacted_response"),
+            }
+            for item in self.trace
+            if item.get("event") == "decision"
+        ]
+        summary = summarize_redaction(self.vault)
+        return {
+            "investigation_id": self.investigation_id,
+            "redaction_summary": {
+                "token_count": len(self.vault.tokens()),
+                "kinds": summary.kinds,
+            },
+            "usage_totals": dict(self.usage_totals),
+            "wire_turns": turns,
+        }
 
     def suggest_queries(
         self,

@@ -65,7 +65,7 @@ def _discover_live_gemini_models() -> list[dict[str, str]]:
             endpoint_url=config.endpoint_url,
             style=config.style,
             auth=config.auth,
-            timeout_seconds=3,
+            timeout_seconds=5,
         )
         payload = GeminiProvider(short_config).list_models()
     except Exception:
@@ -1109,14 +1109,24 @@ class InvestigationWebApp:
                 elapsed = max(elapsed, job.finished_at - job.started_at)
             elapsed = round(max(0.0, elapsed), 1)
             assessment: dict[str, Any] | None = None
+            redacted_audit: dict[str, Any] | None = None
+            redacted_audit_path = ""
             report_path = job.report_path
             if report_path and job.state == "completed":
                 try:
                     report_file = Path(report_path)
                     if report_file.is_file():
-                        assessment = json.loads(report_file.read_text(encoding="utf-8")).get("assessment")
+                        report_data = json.loads(report_file.read_text(encoding="utf-8"))
+                        assessment = report_data.get("assessment")
+                        audit_candidate = Path(
+                            str(report_data.get("redacted_audit_path") or report_file.with_name(report_file.stem + ".gemini_redacted_audit.json"))
+                        )
+                        if audit_candidate.is_file():
+                            redacted_audit_path = str(audit_candidate)
+                            redacted_audit = json.loads(audit_candidate.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     assessment = None
+                    redacted_audit = None
             return {
                 "id": job_id,
                 "state": job.state,
@@ -1128,6 +1138,8 @@ class InvestigationWebApp:
                 "error": job.error,
                 "output": job.output,
                 "report_path": job.report_path,
+                "redacted_audit_path": redacted_audit_path,
+                "redacted_audit": redacted_audit,
                 "assessment": assessment,
                 "model": job.model,
                 "environment": job.environment,
@@ -1519,6 +1531,15 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       </div>
     </div>
 
+    <details id="redactedAuditDrawer" hidden style="margin-top:.75rem">
+      <summary>Redacted Gemini Wire Audit (Exact Payload Sent to Model) <span class="pill match" id="redactedAuditPill" style="margin-left:.4rem">0 tokens masked</span></summary>
+      <div class="muted" id="redactedAuditMeta" style="margin:.45rem 0"></div>
+      <div class="btn-row" style="margin:.35rem 0">
+        <button type="button" class="secondary xs" id="copyRedactedAuditBtn">Copy redacted audit JSON</button>
+      </div>
+      <pre class="box" id="redactedAuditContent" style="max-height:20rem"></pre>
+    </details>
+
     <details>
       <summary>Structured job JSON</summary>
       <pre class="box" id="result">No active job.</pre>
@@ -1656,6 +1677,11 @@ byId('copyClosureBtn').onclick = async () => {
   byId('copyClosureBtn').textContent = 'Copied';
   setTimeout(() => byId('copyClosureBtn').textContent = 'Copy closure note', 1200);
 };
+byId('copyRedactedAuditBtn').onclick = async () => {
+  await navigator.clipboard.writeText(byId('redactedAuditContent').textContent);
+  byId('copyRedactedAuditBtn').textContent = 'Copied';
+  setTimeout(() => byId('copyRedactedAuditBtn').textContent = 'Copy redacted audit JSON', 1200);
+};
 
 function closeStream() {
   if (eventSource) { eventSource.close(); eventSource = null; }
@@ -1703,6 +1729,21 @@ function renderStatus(data) {
     renderAssessment(data.assessment, data.report_path, data.submission);
   } else {
     byId('assessmentCard').style.display = 'none';
+  }
+  const auditDrawer = byId('redactedAuditDrawer');
+  if (data.redacted_audit && typeof data.redacted_audit === 'object') {
+    const audit = data.redacted_audit;
+    const summary = audit.redaction_summary || {};
+    const kinds = summary.kinds || {};
+    const kindText = Object.keys(kinds).map(k => k + ': ' + kinds[k]).join(', ') || 'none';
+    auditDrawer.hidden = false;
+    byId('redactedAuditPill').textContent = (summary.token_count || 0) + ' tokens masked';
+    byId('redactedAuditMeta').textContent =
+      'Masked kinds: ' + kindText +
+      (data.redacted_audit_path ? ' · File: ' + data.redacted_audit_path : '');
+    byId('redactedAuditContent').textContent = JSON.stringify(audit, null, 2);
+  } else {
+    auditDrawer.hidden = true;
   }
   resultEl.textContent = JSON.stringify(data, null, 2);
 }

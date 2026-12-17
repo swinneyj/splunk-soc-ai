@@ -479,6 +479,16 @@ def persist_final_conclusion(
         "completed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
     report["searches"] = _report_searches(initial_results, timeline)
+    from llm.gateway import current_session
+
+    session = current_session()
+    if session is not None:
+        audit_payload = session.wire_audit()
+        audit_payload["model"] = model
+        audit_path = report_path.with_name(report_path.stem + ".gemini_redacted_audit.json")
+        audit_path.write_text(json.dumps(audit_payload, indent=2), encoding="utf-8")
+        report["redacted_audit_path"] = str(audit_path)
+        print(f"[runner] Redacted Gemini wire audit saved: {audit_path}", flush=True)
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     assessment = json.dumps(report["assessment"])
     runner.psql_execute(

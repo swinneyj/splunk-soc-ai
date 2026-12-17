@@ -82,7 +82,13 @@ GATEWAY_MODELS = {
 }
 GEMINI_MODELS = {
     "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-4-argon": "Gemini 4 Argon",
     "gemini-4-neon-withtools": "Gemini 4 Neon (with tools)",
+    "gemini-4-hydrogen-withtools": "Gemini 4 Hydrogen (with tools)",
+    "gemini-4-carbon-withtools": "Gemini 4 Carbon (with tools)",
+    "gemini-4-argon-withtools": "Gemini 4 Argon (with tools)",
     "gemini-3.8-flash-withtools": "Gemini 3.8 Flash",
     "gemini-2.5-flash": "Gemini 2.5 Flash",
     "gemini-2.5-pro": "Gemini 2.5 Pro",
