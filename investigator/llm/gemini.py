@@ -240,6 +240,9 @@ class GeminiProvider:
 
     def __init__(self, config: GeminiConfig | None = None) -> None:
         self.config = config or GeminiConfig.from_env()
+        self.last_usage: dict[str, Any] | None = None
+        self.context_window: int | None = None
+        self._context_window_checked = False
 
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
         url = self.config.request_url()
@@ -252,11 +255,27 @@ class GeminiProvider:
             headers=_request_headers(self.config),
         )
         payload = _read_json(request, self.config)
+        self.last_usage = _extract_usage(payload)
         text = _extract_text(payload)
         try:
             return json.loads(text)
         except json.JSONDecodeError as exc:
             raise GeminiError("Gemini returned non-JSON planner output.") from exc
+
+    def fetch_context_window(self) -> int | None:
+        if self._context_window_checked:
+            return self.context_window
+        self._context_window_checked = True
+        for loader in (self.get_model, self.list_models):
+            try:
+                meta = loader()
+            except Exception:
+                continue
+            cw = _extract_context_window(meta, self.config.model)
+            if cw:
+                self.context_window = cw
+                return cw
+        return None
 
     def list_models(self) -> dict[str, Any]:
         request = urllib.request.Request(
@@ -379,6 +398,101 @@ def _http_error_message(config: GeminiConfig, exc: urllib.error.HTTPError) -> st
             f"{detail}"
         )
     return f"Gemini request failed with HTTP {exc.code}.{detail}"
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _extract_usage(payload: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        prompt = _int_or_none(usage.get("prompt_tokens"))
+        if prompt is None:
+            prompt = _int_or_none(usage.get("input_tokens"))
+        completion = _int_or_none(usage.get("completion_tokens"))
+        if completion is None:
+            completion = _int_or_none(usage.get("output_tokens"))
+        total = _int_or_none(usage.get("total_tokens"))
+        if total is None and prompt is not None and completion is not None:
+            total = prompt + completion
+        if prompt is not None or completion is not None or total is not None:
+            out: dict[str, Any] = {
+                "prompt_tokens": prompt or 0,
+                "completion_tokens": completion or 0,
+                "total_tokens": total if total is not None else ((prompt or 0) + (completion or 0)),
+                "source": "api",
+            }
+            comp_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+            if isinstance(comp_details, dict) and _int_or_none(comp_details.get("reasoning_tokens")) is not None:
+                out["reasoning_tokens"] = _int_or_none(comp_details.get("reasoning_tokens"))
+            prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+            if isinstance(prompt_details, dict) and _int_or_none(prompt_details.get("cached_tokens")) is not None:
+                out["cached_tokens"] = _int_or_none(prompt_details.get("cached_tokens"))
+            return out
+    meta = payload.get("usageMetadata")
+    if isinstance(meta, dict):
+        prompt = _int_or_none(meta.get("promptTokenCount"))
+        completion = _int_or_none(meta.get("candidatesTokenCount"))
+        total = _int_or_none(meta.get("totalTokenCount"))
+        if prompt is not None or completion is not None or total is not None:
+            out = {
+                "prompt_tokens": prompt or 0,
+                "completion_tokens": completion or 0,
+                "total_tokens": total if total is not None else ((prompt or 0) + (completion or 0)),
+                "source": "api",
+            }
+            thoughts = _int_or_none(meta.get("thoughtsTokenCount"))
+            if thoughts is not None:
+                out["reasoning_tokens"] = thoughts
+            cached = _int_or_none(meta.get("cachedContentTokenCount"))
+            if cached is not None:
+                out["cached_tokens"] = cached
+            return out
+    return None
+
+
+def _context_window_from_dict(entry: dict[str, Any]) -> int | None:
+    for key in (
+        "context_window",
+        "context_length",
+        "max_context_tokens",
+        "max_input_tokens",
+        "inputTokenLimit",
+        "input_token_limit",
+    ):
+        val = _int_or_none(entry.get(key))
+        if val and val > 0:
+            return val
+    return None
+
+
+def _extract_context_window(payload: dict[str, Any], model_id: str = "") -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    direct = _context_window_from_dict(payload)
+    if direct:
+        return direct
+    items = payload.get("data") if isinstance(payload.get("data"), list) else payload.get("models")
+    if isinstance(items, list):
+        target = model_id.strip().lower()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or item.get("name") or "").strip().lower()
+            if target and item_id and (item_id == target or item_id.endswith("/" + target)):
+                cw = _context_window_from_dict(item)
+                if cw:
+                    return cw
+    return None
 
 
 def _extract_text(payload: dict[str, Any]) -> str:

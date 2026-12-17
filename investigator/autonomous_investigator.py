@@ -705,6 +705,25 @@ def _run_autonomous_turns_inner(
             planner_context.setdefault("policy_rejections", []).append(str(exc))
             continue
         print(f"[runner] Gemini decision received in {time.monotonic() - t_plan:.1f}s: action={decision.action}", flush=True)
+        from llm.gateway import current_session
+
+        session = current_session()
+        if session and session.last_usage:
+            u = session.last_usage
+            tot = session.usage_totals
+            cw = tot.get("context_window")
+            print(
+                "[runner] Token usage (API): "
+                f"turn_in={u.get('prompt_tokens', 0)} "
+                f"turn_out={u.get('completion_tokens', 0)} "
+                f"turn_total={u.get('total_tokens', 0)} "
+                f"session_in={tot.get('prompt_tokens', 0)} "
+                f"session_out={tot.get('completion_tokens', 0)} "
+                f"session_total={tot.get('total_tokens', 0)} "
+                f"calls={tot.get('calls', 0)} "
+                f"context_window={cw if cw else 'unknown'}",
+                flush=True,
+            )
         if decision.action == "conclude":
             conclusion = decision.conclusion or {}
             report_path = persist_final_conclusion(investigation_id, initial_results, conclusion, model, "evidence-sufficient")

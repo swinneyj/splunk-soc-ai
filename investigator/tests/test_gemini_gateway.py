@@ -479,6 +479,30 @@ class GeminiProviderTests(unittest.TestCase):
             _raw_text({"choices": [{"finish_reason": "length", "message": {"content": None}}]})
         self.assertIn("finish_reason=length", str(diag_ctx.exception))
 
+    def test_extracts_actual_usage_and_context_window(self):
+        from llm.gemini import _extract_context_window, _extract_usage
+
+        openai_usage = _extract_usage({
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 85, "total_tokens": 1285}
+        })
+        self.assertEqual(openai_usage["prompt_tokens"], 1200)
+        self.assertEqual(openai_usage["completion_tokens"], 85)
+        self.assertEqual(openai_usage["total_tokens"], 1285)
+        self.assertEqual(openai_usage["source"], "api")
+
+        google_usage = _extract_usage({
+            "usageMetadata": {"promptTokenCount": 900, "candidatesTokenCount": 50, "totalTokenCount": 950}
+        })
+        self.assertEqual(google_usage["prompt_tokens"], 900)
+        self.assertEqual(google_usage["completion_tokens"], 50)
+        self.assertEqual(google_usage["total_tokens"], 950)
+
+        self.assertEqual(
+            _extract_context_window({"data": [{"id": "gemini-4-neon-withtools", "context_length": 1048576}]}, "gemini-4-neon-withtools"),
+            1048576,
+        )
+        self.assertEqual(_extract_context_window({"inputTokenLimit": 2000000}), 2000000)
+
 
 if __name__ == "__main__":
     unittest.main()

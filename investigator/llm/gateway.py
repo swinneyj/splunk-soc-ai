@@ -68,6 +68,7 @@ class GatewayDecision:
     redacted_request: dict[str, Any] | None = None
     redacted_response: dict[str, Any] | None = None
     provider: str = ""
+    usage: dict[str, Any] | None = None
 
 
 class InvestigationSession:
@@ -84,6 +85,17 @@ class InvestigationSession:
         self.staging = EncryptedStaging(self.investigation_id, root=staging_root)
         self.closed = False
         self.trace: list[dict[str, Any]] = []
+        self.last_usage: dict[str, Any] | None = None
+        self.usage_totals: dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "calls": 0,
+            "last_prompt_tokens": 0,
+            "last_completion_tokens": 0,
+            "last_total_tokens": 0,
+            "context_window": None,
+        }
 
     def ingest(self, name: str, payload: Any) -> Any:
         self._ensure_open()
@@ -137,6 +149,20 @@ class InvestigationSession:
             )
         else:
             raw_response = self.provider.complete_json(SYSTEM_PROMPT, user_prompt)
+        usage = getattr(self.provider, "last_usage", None)
+        if self.usage_totals["context_window"] is None and hasattr(self.provider, "fetch_context_window"):
+            cw = self.provider.fetch_context_window()
+            if cw:
+                self.usage_totals["context_window"] = cw
+        if isinstance(usage, dict):
+            self.last_usage = dict(usage)
+            self.usage_totals["calls"] += 1
+            self.usage_totals["last_prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
+            self.usage_totals["last_completion_tokens"] = int(usage.get("completion_tokens") or 0)
+            self.usage_totals["last_total_tokens"] = int(usage.get("total_tokens") or 0)
+            self.usage_totals["prompt_tokens"] += self.usage_totals["last_prompt_tokens"]
+            self.usage_totals["completion_tokens"] += self.usage_totals["last_completion_tokens"]
+            self.usage_totals["total_tokens"] += self.usage_totals["last_total_tokens"]
         self._assert_model_safe(json.dumps(raw_response, default=str))
         validate_decision_payload(raw_response, playbook)
         action = str(raw_response.get("action", "")).lower()
@@ -145,6 +171,7 @@ class InvestigationSession:
             redacted_request={"system": SYSTEM_PROMPT, "user": user_prompt},
             redacted_response=raw_response,
             provider=getattr(self.provider, "name", "unknown"),
+            usage=dict(usage) if isinstance(usage, dict) else None,
         )
         if action == "query":
             restored_spl = self.vault.restore(str(raw_response.get("spl", "")))

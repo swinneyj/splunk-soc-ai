@@ -465,6 +465,29 @@ class WebSubmissionTests(unittest.TestCase):
             finally:
                 app.cleanup()
 
+    def test_parses_api_token_usage_into_job_status(self):
+        with TemporaryDirectory() as tmp:
+            app = web.InvestigationWebApp(Path(tmp), environment="local")
+            try:
+                job_id = app.stage_submission({
+                    "evidence": "host=TEST01 alert=ok",
+                    "source_name": "evidence.log",
+                    "earliest": "-1h",
+                    "latest": "now",
+                })
+                app._emit_event(
+                    app.jobs[job_id],
+                    "[runner] Token usage (API): turn_in=4210 turn_out=312 turn_total=4522 session_in=8100 session_out=600 session_total=8700 calls=2 context_window=1048576",
+                )
+                usage = app.job_status(job_id)["token_usage"]
+                self.assertEqual(usage["turn_in"], 4210)
+                self.assertEqual(usage["turn_out"], 312)
+                self.assertEqual(usage["session_total"], 8700)
+                self.assertEqual(usage["calls"], 2)
+                self.assertEqual(usage["context_window"], 1048576)
+            finally:
+                app.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

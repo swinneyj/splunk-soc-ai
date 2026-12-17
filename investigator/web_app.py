@@ -157,6 +157,7 @@ class Job:
     persisted_elapsed_seconds: float = 0.0
     process: subprocess.Popen[str] | None = field(default=None, repr=False)
     cancel_requested: bool = False
+    token_usage: dict[str, Any] | None = None
     condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
 
 
@@ -410,6 +411,9 @@ class InvestigationWebApp:
                 job.activity = job.activity[-250:]
             if update_progress:
                 job.stage, job.progress_percent = progress_from_output(clean, job.progress_percent)
+            parsed_usage = _parse_token_usage_line(clean)
+            if parsed_usage is not None:
+                job.token_usage = parsed_usage
         with job.condition:
             job.condition.notify_all()
         if job.job_id:
@@ -1080,6 +1084,7 @@ class InvestigationWebApp:
                 "command_preview": job.command_preview,
                 "created_at": job.created_at,
                 "elapsed_seconds": elapsed,
+                "token_usage": job.token_usage,
                 "submission": (
                     {"type": "notable", "notable": job.notable}
                     if job.notable else {
@@ -1091,6 +1096,20 @@ class InvestigationWebApp:
                     }
                 ),
             }
+
+
+def _parse_token_usage_line(line: str) -> dict[str, Any] | None:
+    if not line.startswith("[runner] Token usage (API):"):
+        return None
+    data: dict[str, Any] = {"source": "api"}
+    for key, val in re.findall(r"\b(turn_in|turn_out|turn_total|session_in|session_out|session_total|calls|context_window)=([^\s]+)", line):
+        if val.isdigit():
+            data[key] = int(val)
+        elif val.lower() in {"unknown", "none", "n/a"}:
+            data[key] = None
+        else:
+            data[key] = val
+    return data if len(data) > 1 else None
 
 
 def progress_from_output(line: str, current: int) -> tuple[str, int]:
@@ -1223,6 +1242,8 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .progress-wrap{margin:.6rem 0}
 .progress-meta{display:flex;justify-content:space-between;align-items:center;font-size:.83rem;margin-bottom:.35rem;gap:.5rem}
 .progress{height:1rem;background:#0b1220;border:1px solid var(--border);border-radius:999px;overflow:hidden}
+.token-bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;margin:-.15rem 0 .65rem;padding:.35rem .6rem;background:#0b1220;border:1px solid var(--border);border-radius:6px;font-size:.76rem;color:var(--muted);font-family:Consolas,ui-monospace,monospace}
+.token-bar strong{color:#e2e8f0}
 .progress>div{height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8);color:#04121f;font-size:.73rem;font-weight:700;text-align:center;line-height:1rem;transition:width .25s ease}
 .progress>div.done{background:linear-gradient(90deg,#059669,#34d399)}
 .progress>div.fail{background:linear-gradient(90deg,#be123c,#fb7185);color:#fff}
@@ -1332,6 +1353,10 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <button id="refreshNotables" type="button" class="secondary">Refresh</button>
         </div>
       </div>
+      <div class="btn-row" style="margin-top:.2rem;margin-bottom:.6rem">
+        <button id="stageNotable" type="button" disabled>Stage notable for review</button>
+        <button id="runNotable" type="button" class="success" disabled>Stage &amp; Run Live</button>
+      </div>
       <label for="notableFamily">Alert family</label>
       <select id="notableFamily"><option value="">All alert families</option></select>
       <label>Select notable</label>
@@ -1343,10 +1368,6 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <summary>Matching Advisory SOP preview</summary>
         <pre class="box" id="sopPreview"></pre>
       </details>
-      <div class="btn-row">
-        <button id="stageNotable" type="button" disabled>Stage notable for review</button>
-        <button id="runNotable" type="button" class="success" disabled>Stage &amp; Run Live</button>
-      </div>
     </div>
 
     <div id="historyPanel" hidden>
@@ -1383,6 +1404,10 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <span id="streamMode" class="muted">Idle</span>
       </div>
       <div class="progress"><div id="bar" style="width:0%"></div></div>
+    </div>
+    <div class="token-bar" id="tokenUsageBar" hidden>
+      <span id="tokenUsageText">API tokens: —</span>
+      <span id="contextWindowText">Context: —</span>
     </div>
 
     <div class="term-shell">
@@ -1445,6 +1470,9 @@ const streamMode = byId('streamMode');
 const cancelBtn = byId('cancelBtn');
 const resultEl = byId('result');
 const elapsedEl = byId('elapsedEl');
+const tokenUsageBar = byId('tokenUsageBar');
+const tokenUsageText = byId('tokenUsageText');
+const contextWindowText = byId('contextWindowText');
 
 function setActiveTab(tab) {
   ['evidence', 'notable', 'history'].forEach(name => {
@@ -1575,6 +1603,21 @@ function renderStatus(data) {
 
   if (Array.isArray(data.events)) {
     for (const ev of data.events) appendTerminalEvent(ev);
+  }
+
+  if (data.token_usage && typeof data.token_usage === 'object') {
+    const u = data.token_usage;
+    const fmt = n => (typeof n === 'number' ? n.toLocaleString() : '—');
+    tokenUsageBar.hidden = false;
+    tokenUsageText.innerHTML = 'Actual API tokens: <strong>' + fmt(u.turn_in) + '</strong> in · <strong>' + fmt(u.turn_out) + '</strong> out · Session total: <strong>' + fmt(u.session_total) + '</strong> (' + (u.calls || 0) + ' calls)';
+    if (typeof u.context_window === 'number' && u.context_window > 0 && typeof u.turn_in === 'number') {
+      const pct = ((u.turn_in / u.context_window) * 100).toFixed(1);
+      contextWindowText.innerHTML = 'Context window: <strong>' + fmt(u.turn_in) + ' / ' + fmt(u.context_window) + '</strong> (' + pct + '%)';
+    } else {
+      contextWindowText.innerHTML = 'Context window: <strong>' + fmt(u.turn_in) + ' / unknown</strong> (not reported by gateway)';
+    }
+  } else {
+    tokenUsageBar.hidden = true;
   }
 
   if (data.assessment) {
