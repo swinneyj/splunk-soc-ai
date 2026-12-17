@@ -37,6 +37,13 @@ LOG_USER_ASSIGN_RE = re.compile(
 LOG_USER_PHRASE_RE = re.compile(
     r"(?i)\b(for(?:\s+invalid)?\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-)\s+([A-Za-z][A-Za-z0-9._-]{1,63})\b"
 )
+LOG_HOST_ASSIGN_RE = re.compile(
+    r'(?i)\b(host|hostname|src_host|dest_host|orig_host|dvc)\s*=\s*"?([A-Za-z0-9][A-Za-z0-9._-]{2,63})"?'
+)
+SYSLOG_HOST_RE = re.compile(
+    r"(?:^|\n)(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+([A-Za-z0-9][A-Za-z0-9._-]{2,63})\s+[A-Za-z0-9._/-]+(?:\[\d+\])?:"
+)
+_GENERIC_SHORT_HOST_PREFIXES = {"www", "api", "app", "mail", "smtp", "imap", "dns", "ntp", "localhost"}
 _SYSTEM_USER_ALLOWLIST = {
     "root", "nobody", "system", "unknown", "none", "null", "ldap",
     "nt authority\\system", "local service", "network service",
@@ -86,6 +93,16 @@ class RedactionResult:
     payload: Any
     token_count: int
     kinds: dict[str, int] = field(default_factory=dict)
+
+
+def _intern_host_and_short(value: str, vault: TokenVault) -> str:
+    cleaned = value.strip()
+    token = vault.intern("HOST", cleaned)
+    if "." in cleaned:
+        short = cleaned.split(".", 1)[0].strip()
+        if len(short) >= 3 and short.lower() not in _GENERIC_SHORT_HOST_PREFIXES and not short.isdigit():
+            vault.intern("HOST", short)
+    return token
 
 
 def redact_text(text: str, vault: TokenVault) -> str:
@@ -144,8 +161,10 @@ def redact_text(text: str, vault: TokenVault) -> str:
     redacted = IPV4_RE.sub(_ip, redacted)
     redacted = IPV6_RE.sub(_ip, redacted)
     redacted = MAC_RE.sub(lambda m: vault.intern("MAC", m.group(0)), redacted)
-    redacted = FQDN_RE.sub(lambda m: vault.intern("HOST", m.group(0)), redacted)
+    redacted = FQDN_RE.sub(lambda m: _intern_host_and_short(m.group(0), vault), redacted)
     redacted = HOSTNAME_RE.sub(lambda m: vault.intern("HOST", m.group(0)), redacted)
+    redacted = LOG_HOST_ASSIGN_RE.sub(lambda m: m.group(0).replace(m.group(2), _intern_host_and_short(m.group(2), vault)), redacted)
+    redacted = SYSLOG_HOST_RE.sub(lambda m: m.group(0).replace(m.group(1), _intern_host_and_short(m.group(1), vault), 1), redacted)
     redacted = EDIPI_RE.sub(lambda m: vault.intern("EDIPI", m.group(0)), redacted)
     return vault.mask(redacted)
 
@@ -189,7 +208,9 @@ def _preintern_structured_fields(payload: Any, vault: TokenVault) -> None:
                     ipaddress.ip_address(raw)
                     vault.intern("IP", raw)
                 except ValueError:
-                    vault.intern("HOST", raw)
+                    _intern_host_and_short(raw, vault)
+            elif kind == "HOST":
+                _intern_host_and_short(raw, vault)
             else:
                 if kind == "USER" and not _is_redactable_user(raw):
                     continue
@@ -220,8 +241,11 @@ def redact_payload(payload: Any, vault: TokenVault, *, path: str = "", _preinter
                         continue
                     except ValueError:
                         # Hostnames sometimes land in dest/src. Treat as host.
-                        redacted[key] = vault.intern("HOST", value.strip())
+                        redacted[key] = _intern_host_and_short(value.strip(), vault)
                         continue
+                if kind == "HOST":
+                    redacted[key] = _intern_host_and_short(value.strip(), vault)
+                    continue
                 if kind == "USER" and not _is_redactable_user(value):
                     redacted[key] = value
                     continue

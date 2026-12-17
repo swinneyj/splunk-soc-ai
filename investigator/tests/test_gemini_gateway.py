@@ -80,6 +80,17 @@ class RedactionTests(unittest.TestCase):
         self.assertIn("[HOST_", redacted["_raw"])
         self.assertIn("[USER_", redacted["_raw"])
 
+    def test_redacts_short_hostname_from_fqdn_and_syslog_header(self):
+        vault = TokenVault("inv-short-host")
+        payload = {
+            "_raw": "Dec 16 16:19:07 xyz99-01 sudo[123]: session on xyz12-34",
+            "host": "xyz12-34.test.box.com",
+        }
+        redacted = redact_payload(payload, vault)
+        blob = json.dumps(redacted)
+        for sensitive in ("xyz12-34.test.box.com", "xyz12-34", "xyz99-01"):
+            self.assertNotIn(sensitive, blob)
+
 
 class QueryPolicyTests(unittest.TestCase):
     def test_blocks_writes_and_unbounded_index(self):
