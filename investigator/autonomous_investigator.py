@@ -926,7 +926,7 @@ def main() -> int:
     else:
         foundation_prompt += (
             f"\n\n## Splunk availability\n"
-            f"Read-only Splunk target: {profile.display_name} ({profile.base_url}). "
+            f"Read-only Splunk target: {profile.display_name}. "
             "Issue bounded approved SPL only when it is needed to corroborate the alert.\n"
         )
     planner_context = {

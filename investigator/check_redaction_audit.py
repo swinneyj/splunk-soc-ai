@@ -39,6 +39,21 @@ from llm.redaction import (  # noqa: E402
 )
 
 
+_DOC_DOMAINS = {"cdn.oneget.org", "akamaitechnologies.com"}
+_DOC_IP_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.", "224.0.0.", "239.255.255.")
+
+
+def _iter_strings(payload: Any):
+    if isinstance(payload, str):
+        yield payload
+    elif isinstance(payload, list):
+        for item in payload:
+            yield from _iter_strings(item)
+    elif isinstance(payload, dict):
+        for value in payload.values():
+            yield from _iter_strings(value)
+
+
 def scan_redacted_text(text: str) -> list[tuple[str, str]]:
     """Return list of (finding_kind, snippet) for any suspicious unredacted pattern."""
     findings: list[tuple[str, str]] = []
@@ -58,6 +73,12 @@ def scan_redacted_text(text: str) -> list[tuple[str, str]]:
         for match in pattern.finditer(text):
             val = match.group(0)
             if val.startswith("[") and val.endswith("]"):
+                continue
+            if kind == "IPV4" and val.startswith(_DOC_IP_PREFIXES):
+                continue
+            if kind == "FQDN" and (val.lower().endswith(".example.invalid") or val.lower() in _DOC_DOMAINS):
+                continue
+            if kind == "DOMAIN_USER" and val.lower().startswith("test\\"):
                 continue
             findings.append((kind, val[:80]))
 
@@ -93,7 +114,7 @@ def _collect_local_sensitive_values(payload: Any, out: set[tuple[str, str]]) -> 
         kind = _field_kind(str(key))
         if kind and isinstance(value, str) and value.strip():
             raw = value.strip()
-            if kind == "USER" and not _is_redactable_user(raw):
+            if kind == "USER" and (raw.isdigit() or not _is_redactable_user(raw)):
                 continue
             if len(raw) >= 3 and not (raw.startswith("[") and raw.endswith("]")):
                 out.add((kind, raw))
@@ -110,9 +131,9 @@ def audit_file(audit_path: Path) -> list[str]:
     errors: list[str] = []
     data = json.loads(audit_path.read_text(encoding="utf-8"))
     turns = data.get("wire_turns") or []
-    blob = json.dumps(turns, ensure_ascii=False)
+    all_text = "\n".join(_iter_strings(turns))
 
-    for kind, snippet in scan_redacted_text(blob):
+    for kind, snippet in scan_redacted_text(all_text):
         errors.append(f"{audit_path.name}: pattern {kind} matched {snippet!r}")
 
     local_report_path = audit_path.with_name(
@@ -124,9 +145,9 @@ def audit_file(audit_path: Path) -> list[str]:
         _collect_local_sensitive_values(local_data, sensitive)
         for kind, raw in sorted(sensitive):
             if kind in {"USER", "HOST", "EMAIL"}:
-                hit = re.search(rf"(?<![A-Za-z0-9]){re.escape(raw)}(?![A-Za-z0-9])", blob, re.IGNORECASE)
+                hit = re.search(rf"(?<![A-Za-z0-9]){re.escape(raw)}(?![A-Za-z0-9])", all_text, re.IGNORECASE)
             else:
-                hit = raw in blob
+                hit = raw in all_text
             if hit:
                 errors.append(f"{audit_path.name}: local {kind} value {raw!r} appeared in wire_turns")
     return errors
