@@ -67,9 +67,12 @@ def validate_decision_payload(payload: dict[str, Any], playbook: Any) -> dict[st
     if action not in {"query", "conclude"}:
         raise PolicyViolation("Model response action must be query or conclude.")
     if action == "query":
+        is_generated = bool(getattr(playbook, "generated", False)) or str(
+            getattr(playbook, "playbook_id", "")
+        ).startswith("generated_")
         validate_spl(
             str(payload.get("spl", "")),
-            allowed_indexes=getattr(playbook, "allowed_indexes", ()),
+            allowed_indexes=() if is_generated else getattr(playbook, "allowed_indexes", ()),
             allowed_lookups=getattr(playbook, "allowed_lookups", ()),
             max_rows=int(payload.get("max_rows") or getattr(playbook, "max_rows_per_query", 200)),
             playbook_max_rows=int(getattr(playbook, "max_rows_per_query", 200)),

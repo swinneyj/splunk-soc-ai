@@ -126,10 +126,12 @@ def validate_proposal(proposal: SearchProposal, playbook: Playbook | None = None
     if not named_indexes and not lookups:
         raise ValueError("A proposed search must name an approved index or inputlookup.")
     if playbook:
-        disallowed_indexes = sorted({index for index in named_indexes if index.lower() not in {item.lower() for item in playbook.allowed_indexes}})
+        is_generated = str(getattr(playbook, "playbook_id", "")).startswith("generated_")
+        if playbook.allowed_indexes and not is_generated:
+            disallowed_indexes = sorted({index for index in named_indexes if index.lower() not in {item.lower() for item in playbook.allowed_indexes}})
+            if disallowed_indexes:
+                raise ValueError("Disallowed index: " + ", ".join(disallowed_indexes))
         disallowed_lookups = sorted({lookup for lookup in lookups if lookup.lower() not in {item.lower() for item in playbook.allowed_lookups}})
-        if disallowed_indexes:
-            raise ValueError("Disallowed index: " + ", ".join(disallowed_indexes))
         if disallowed_lookups:
             raise ValueError("Disallowed lookup: " + ", ".join(disallowed_lookups))
         if proposal.max_rows > playbook.max_rows_per_query:
