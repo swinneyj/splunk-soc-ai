@@ -114,6 +114,18 @@ class RedactionTests(unittest.TestCase):
             self.assertTrue(any("xyz12-34" in e for e in errs))
             self.assertTrue(any("gsullivan" in e for e in errs))
 
+    def test_syslog_host_discovered_in_timeline_is_masked_in_investigation(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            session = InvestigationSession("inv-syslog-cross", provider=MockGeminiProvider(), staging_root=Path(tmp))
+            investigation = {"note": "Alert mentioning xyz88-12 in summary"}
+            timeline = [{"rows": [{"_raw": "Dec 16 16:19:07 xyz88-12 sudo[123]: session opened"}]}]
+            decision = session.request_decision(investigation, timeline, _playbook())
+            self.assertIn("[HOST_", decision.redacted_request["user"])
+            self.assertNotIn("xyz88-12", decision.redacted_request["user"])
+            session.close()
+
 
 class QueryPolicyTests(unittest.TestCase):
     def test_blocks_writes_and_unbounded_index(self):

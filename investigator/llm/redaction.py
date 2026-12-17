@@ -44,6 +44,22 @@ SYSLOG_HOST_RE = re.compile(
     r"(?:^|\n)(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+([A-Za-z0-9][A-Za-z0-9._-]{2,63})\s+[A-Za-z0-9._/-]+(?:\[\d+\])?:"
 )
 _GENERIC_SHORT_HOST_PREFIXES = {"www", "api", "app", "mail", "smtp", "imap", "dns", "ntp", "localhost"}
+_NON_HOST_ALLOWLIST = {
+    "localhost", "unknown", "none", "null", "n/a", "-",
+    "info", "warn", "warning", "error", "debug", "notice",
+    "local", "host", "server", "client", "splunk", "linux", "windows",
+}
+
+
+def _is_vault_token(value: str) -> bool:
+    return bool(re.fullmatch(r"\[[A-Z]+_\d+\]", value.strip()))
+
+
+def _is_redactable_host(value: str) -> bool:
+    cleaned = value.strip()
+    if len(cleaned) < 3 or _is_vault_token(cleaned):
+        return False
+    return cleaned.lower() not in _NON_HOST_ALLOWLIST
 _SYSTEM_USER_ALLOWLIST = {
     "root", "nobody", "system", "unknown", "none", "null", "ldap",
     "nt authority\\system", "local service", "network service",
@@ -56,7 +72,7 @@ _SYSTEM_USER_ALLOWLIST = {
 
 def _is_redactable_user(value: str) -> bool:
     cleaned = value.strip()
-    if len(cleaned) < 3:
+    if len(cleaned) < 3 or _is_vault_token(cleaned):
         return False
     return cleaned.lower() not in _SYSTEM_USER_ALLOWLIST
 SECRET_ASSIGN_RE = re.compile(
@@ -97,10 +113,12 @@ class RedactionResult:
 
 def _intern_host_and_short(value: str, vault: TokenVault) -> str:
     cleaned = value.strip()
+    if not _is_redactable_host(cleaned):
+        return cleaned
     token = vault.intern("HOST", cleaned)
     if "." in cleaned:
         short = cleaned.split(".", 1)[0].strip()
-        if len(short) >= 3 and short.lower() not in _GENERIC_SHORT_HOST_PREFIXES and not short.isdigit():
+        if _is_redactable_host(short) and short.lower() not in _GENERIC_SHORT_HOST_PREFIXES and not short.isdigit():
             vault.intern("HOST", short)
     return token
 
@@ -201,7 +219,7 @@ def _preintern_structured_fields(payload: Any, vault: TokenVault) -> None:
         return
     for key, value in payload.items():
         kind = _field_kind(str(key))
-        if kind and isinstance(value, str) and value.strip():
+        if kind and isinstance(value, str) and value.strip() and not _is_vault_token(value):
             raw = value.strip()
             if kind == "IP":
                 try:
@@ -233,7 +251,7 @@ def redact_payload(payload: Any, vault: TokenVault, *, path: str = "", _preinter
         redacted: dict[str, Any] = {}
         for key, value in payload.items():
             kind = _field_kind(str(key))
-            if kind and isinstance(value, str) and value.strip():
+            if kind and isinstance(value, str) and value.strip() and not _is_vault_token(value):
                 if kind == "IP":
                     try:
                         ipaddress.ip_address(value.strip())

@@ -128,10 +128,8 @@ class InvestigationSession:
             "required_questions": list(getattr(playbook, "required_questions", ())),
             "conclusion_criteria": getattr(playbook, "conclusion_criteria", ""),
         }
-        redacted_bundle = redact_payload(
-            {"contract": contract, "investigation": investigation, "timeline": timeline},
-            self.vault,
-        )
+        raw_bundle = {"contract": contract, "investigation": investigation, "timeline": timeline}
+        redacted_bundle = redact_payload(redact_payload(raw_bundle, self.vault), self.vault)
         redacted_contract = redacted_bundle["contract"]
         redacted_investigation = redacted_bundle["investigation"]
         redacted_timeline = redacted_bundle["timeline"]
