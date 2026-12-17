@@ -846,8 +846,25 @@ def main() -> int:
     }
     initial_results = bootstrap_results[:]
     initial_queries = render_initial_queries(playbook, values)
+    target_event_id = str(
+        context.get("event_id")
+        or (context.get("notable") or {}).get("event_id")
+        or ""
+    ).strip()
     if splunk_is_connected:
         for idx, query in enumerate(initial_queries, start=1):
+            if target_event_id and 'status_label IN ("Resolved", "Closed")' in query.spl and "event_id!=" not in query.spl:
+                query = service.SearchProposal(
+                    query.rationale,
+                    query.spl.replace(
+                        '| where status_label IN ("Resolved", "Closed")',
+                        f'| where status_label IN ("Resolved", "Closed") | where event_id!={json.dumps(target_event_id)}',
+                        1,
+                    ),
+                    query.earliest,
+                    query.latest,
+                    query.max_rows,
+                )
             print(f"[runner] Running initial query {idx}/{len(initial_queries)}: {query.rationale}", flush=True)
             service.validate_proposal(query, playbook)
             result = client.search(query.rationale, query.spl, query.earliest, query.latest)
