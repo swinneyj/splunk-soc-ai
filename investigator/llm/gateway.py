@@ -143,14 +143,14 @@ class InvestigationSession:
 
         user_prompt = _build_prompt(redacted_bundle, safe_foundation)
         try:
-            self._assert_model_safe(user_prompt)
+            self._assert_bundle_safe(redacted_bundle, safe_foundation)
         except PolicyViolation:
             # Auto-heal non-secret identifier leaks (e.g. a newly discovered USER/HOST)
             # by masking all string values with the completed vault before re-checking.
             redacted_bundle = _mask_string_values(redacted_bundle, self.vault)
             safe_foundation = self.vault.mask(safe_foundation) if safe_foundation else ""
             user_prompt = _build_prompt(redacted_bundle, safe_foundation)
-            self._assert_model_safe(user_prompt)
+            self._assert_bundle_safe(redacted_bundle, safe_foundation)
         redacted_investigation = redacted_bundle["investigation"]
         redacted_timeline = redacted_bundle["timeline"]
         if hasattr(self.provider, "plan"):
@@ -280,12 +280,26 @@ class InvestigationSession:
         self.closed = True
         self.trace.append({"event": "closed", "staging_exists": self.staging.directory.exists()})
 
-    def _assert_model_safe(self, text: str) -> None:
-        import re as _re
+    def _assert_bundle_safe(self, bundle: Any, safe_foundation: str = "") -> None:
+        texts: list[str] = [safe_foundation] if safe_foundation else []
 
-        # Ignore any JSON structural keys (including keys with spaces/colons) when checking values.
-        values_only = _re.sub(r'"(?:[^"\\]|\\.)*"\s*:', ' :', text)
-        leaked_pairs = self.vault.leaked_tokens(values_only)
+        def _collect(node: Any) -> None:
+            if isinstance(node, str):
+                texts.append(node)
+            elif isinstance(node, (list, tuple, set)):
+                for item in node:
+                    _collect(item)
+            elif isinstance(node, dict):
+                for val in node.values():
+                    _collect(val)
+            elif node is not None and not isinstance(node, (int, float, bool)):
+                texts.append(str(node))
+
+        _collect(bundle)
+        self._assert_model_safe("\n".join(texts))
+
+    def _assert_model_safe(self, text: str) -> None:
+        leaked_pairs = self.vault.leaked_tokens(text)
         if leaked_pairs:
             leaked = list(dict.fromkeys(k for k, _ in leaked_pairs))
             tokens = [t for _, t in leaked_pairs[:5]]

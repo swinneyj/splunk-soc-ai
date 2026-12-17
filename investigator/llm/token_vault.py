@@ -109,19 +109,21 @@ class TokenVault:
         """Return (kind, opaque_token) pairs whose raw values appear in text. Raw values are never returned."""
         if not text:
             return ()
-        lowered = text.casefold()
+        # Never match inside already-redacted opaque tokens such as [USER_17] or [HOST_1].
+        scrubbed = re.sub(r"\[[A-Z]+_\d+\]", " ", text)
+        lowered = scrubbed.casefold()
         found: list[tuple[str, str]] = []
         with self._lock:
             for record in self._token_to_value.values():
                 if not record.value:
                     continue
                 if record.kind == "SECRET":
-                    hit = record.value in text
+                    hit = record.value in scrubbed
                 elif record.kind in {"USER", "HOST", "EMAIL"}:
                     hit = bool(
                         re.search(
                             rf"(?<![A-Za-z0-9]){re.escape(record.value)}(?![A-Za-z0-9])",
-                            text,
+                            scrubbed,
                             flags=re.IGNORECASE,
                         )
                     )
