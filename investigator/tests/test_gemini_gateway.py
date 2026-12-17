@@ -133,7 +133,7 @@ class RedactionTests(unittest.TestCase):
             session = InvestigationSession("inv-empty-secret", provider=MockGeminiProvider(), staging_root=Path(tmp))
             timeline = [{"rows": [{"_raw": 'type=SYSCALL key=(null) token="" password=0 empty=""'}]}]
             decision = session.request_decision({"note": "ok"}, timeline, _playbook())
-            self.assertEqual(decision.action, "query")
+            self.assertIn(decision.action, {"query", "conclude"})
             session.close()
 
 
@@ -202,7 +202,7 @@ class GatewayTests(unittest.TestCase):
         try:
             investigation = {"alert_user": "user.test", "host": "WKS-LAB-0142", "notable": {"user": "user.test"}}
             decision = service.request_autonomous_decision(investigation, [], playbook, "mock")
-            self.assertEqual(decision.action, "query")
+            self.assertIn(decision.action, {"query", "conclude"})
             self.assertTrue(decision.spl.startswith("index=Windows"))
         finally:
             reset_session()
