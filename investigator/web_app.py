@@ -207,6 +207,7 @@ class Job:
     process: subprocess.Popen[str] | None = field(default=None, repr=False)
     cancel_requested: bool = False
     auto_triaged: bool = False
+    archived: bool = False
     token_usage: dict[str, Any] | None = None
     condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
 
@@ -292,6 +293,8 @@ class InvestigationWebApp:
                 conn.execute("ALTER TABLE web_recent_runs ADD COLUMN elapsed_seconds REAL NOT NULL DEFAULT 0")
             if "auto_triaged" not in columns:
                 conn.execute("ALTER TABLE web_recent_runs ADD COLUMN auto_triaged INTEGER NOT NULL DEFAULT 0")
+            if "archived" not in columns:
+                conn.execute("ALTER TABLE web_recent_runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS auto_triage_seen (
                     event_id TEXT PRIMARY KEY,
@@ -329,7 +332,7 @@ class InvestigationWebApp:
                       job.started_at, job.finished_at, job.stage, job.progress_percent,
                       job.report_path, job.error, job.command_preview, job.output,
                       json.dumps(job.activity[-250:]), json.dumps(job.events[-MAX_EVENTS_PER_JOB:]), elapsed,
-                      int(job.auto_triaged), json.dumps(submission))
+                      int(job.auto_triaged), int(job.archived), json.dumps(submission))
         with self._db_lock:
             if self._closed or not self._history_db.exists():
                 return
@@ -339,8 +342,8 @@ class InvestigationWebApp:
                         INSERT INTO web_recent_runs
                         (id, environment, state, model, demo, created_at, started_at, finished_at,
                          stage, progress_percent, report_path, error, command_preview, output, activity, events,
-                         elapsed_seconds, auto_triaged, submission)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         elapsed_seconds, auto_triaged, archived, submission)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             environment = excluded.environment,
                             state = excluded.state,
@@ -359,6 +362,7 @@ class InvestigationWebApp:
                             events = excluded.events,
                             elapsed_seconds = excluded.elapsed_seconds,
                             auto_triaged = excluded.auto_triaged,
+                            archived = excluded.archived,
                             submission = excluded.submission
                     """, values)
                     conn.commit()
@@ -372,13 +376,13 @@ class InvestigationWebApp:
             rows = conn.execute("""
                 SELECT id, state, model, demo, created_at, started_at, finished_at, stage,
                        progress_percent, report_path, error, command_preview, output, activity, events,
-                       elapsed_seconds, auto_triaged, submission
+                       elapsed_seconds, auto_triaged, archived, submission
                 FROM web_recent_runs WHERE environment = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
             """, (self.environment, MAX_RETAINED_JOBS)).fetchall()
         for row in reversed(rows):
             (job_id, state, model, demo, created_at, started_at, finished_at, stage,
              progress, report_path, error, command_preview, output, activity, events_raw,
-             elapsed_seconds, auto_triaged_val, submission_raw) = row
+             elapsed_seconds, auto_triaged_val, archived_val, submission_raw) = row
             try:
                 submission = json.loads(submission_raw)
                 activity_list = json.loads(activity or "[]")
@@ -413,6 +417,7 @@ class InvestigationWebApp:
                 job = Job(job_id=job_id, submission=sub, model=model, environment=self.environment)
             job.demo = bool(demo)
             job.auto_triaged = bool(auto_triaged_val)
+            job.archived = bool(archived_val)
             job.state = state
             job.created_at = created_at
             # Monotonic timestamps are process-local; use persisted_elapsed_seconds across restarts.
@@ -442,6 +447,43 @@ class InvestigationWebApp:
                 with contextlib.closing(sqlite3.connect(self._history_db)) as conn, conn:
                     conn.execute("DELETE FROM web_recent_runs WHERE id = ? AND environment = ?", (job_id, self.environment))
                     conn.commit()
+
+    def set_job_archived(self, job_id: str, archived: bool = True) -> dict[str, Any]:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise KeyError("Submission was not found.")
+            job.archived = bool(archived)
+        self._persist_job(job_id)
+        return self.job_status(job_id)
+
+    def batch_jobs_action(self, job_ids: list[str], action: str) -> dict[str, Any]:
+        norm_action = str(action or "").strip().lower()
+        if norm_action not in {"archive", "unarchive", "delete"}:
+            raise ValueError("action must be archive, unarchive, or delete.")
+        if not isinstance(job_ids, list) or not job_ids:
+            raise ValueError("ids must be a non-empty list of run IDs.")
+        updated = 0
+        skipped_running: list[str] = []
+        for raw_id in job_ids:
+            jid = str(raw_id or "").strip()
+            if not jid:
+                continue
+            with self.lock:
+                job = self.jobs.get(jid)
+                if not job:
+                    continue
+                is_running = job.state == "running"
+            if norm_action == "delete":
+                if is_running:
+                    skipped_running.append(jid)
+                    continue
+                self.delete_job(jid)
+                updated += 1
+            else:
+                self.set_job_archived(jid, archived=(norm_action == "archive"))
+                updated += 1
+        return {"action": norm_action, "updated": updated, "skipped_running": skipped_running}
 
     def cleanup(self) -> None:
         self._closed = True
@@ -1114,10 +1156,19 @@ class InvestigationWebApp:
                 "model": status["model"],
                 "demo": status["demo"],
                 "auto_triaged": status["auto_triaged"],
+                "archived": status["archived"],
                 "created_at": status["created_at"],
                 "elapsed_seconds": status["elapsed_seconds"],
                 "type": status["submission"]["type"],
                 "environment": status["environment"],
+                "alert_family": (
+                    status["submission"]["notable"].get("search_name")
+                    or status["submission"]["notable"].get("rule_name")
+                    or status["submission"]["notable"].get("rule_title")
+                    or "Notable"
+                    if status["submission"]["type"] == "notable"
+                    else "Ad hoc evidence"
+                ),
                 "label": (
                     status["submission"]["notable"].get("rule_title")
                     or status["submission"]["notable"].get("search_name")
@@ -1177,6 +1228,7 @@ class InvestigationWebApp:
                 "live_mode": job.live_mode,
                 "demo": job.demo,
                 "auto_triaged": job.auto_triaged,
+                "archived": job.archived,
                 "command_preview": job.command_preview,
                 "created_at": job.created_at,
                 "elapsed_seconds": elapsed,
@@ -1729,13 +1781,30 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     </div>
 
     <div id="historyPanel" hidden>
-      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;align-items:center">
+      <div class="btn-row" style="margin-top:0;margin-bottom:.45rem;align-items:center">
         <button id="refreshHistory" type="button" class="secondary xs">Refresh list</button>
         <select id="historyFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
           <option value="all" selected>All runs</option>
           <option value="auto">Auto-triaged</option>
           <option value="manual">Manual</option>
         </select>
+        <select id="historyArchiveFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
+          <option value="active" selected>Active</option>
+          <option value="archived">Archived</option>
+          <option value="all">All</option>
+        </select>
+      </div>
+      <select id="historyFamilyFilter" style="margin-bottom:.45rem;padding:.3rem .45rem;font-size:.78rem">
+        <option value="">All alert types</option>
+      </select>
+      <div class="btn-row" style="margin-top:0;margin-bottom:.55rem;align-items:center">
+        <label class="check" style="margin:0;font-size:.78rem;color:#cbd5e1">
+          <input id="historySelectAll" type="checkbox">
+          <span>Select all</span>
+        </label>
+        <button id="batchArchiveBtn" type="button" class="secondary xs" disabled>Archive</button>
+        <button id="batchUnarchiveBtn" type="button" class="secondary xs" disabled>Unarchive</button>
+        <button id="batchDeleteBtn" type="button" class="danger xs" disabled>Delete selected</button>
       </div>
       <div class="history-list" id="historyList"><span class="muted">No saved investigations yet.</span></div>
     </div>
@@ -2350,28 +2419,78 @@ function escapeHtml(text) {
   }[ch]));
 }
 
+let selectedHistoryIds = new Set();
+
+function syncHistoryBatchButtons() {
+  const count = selectedHistoryIds.size;
+  byId('batchArchiveBtn').disabled = count === 0;
+  byId('batchUnarchiveBtn').disabled = count === 0;
+  byId('batchDeleteBtn').disabled = count === 0;
+  byId('batchArchiveBtn').textContent = count ? ('Archive (' + count + ')') : 'Archive';
+  byId('batchUnarchiveBtn').textContent = count ? ('Unarchive (' + count + ')') : 'Unarchive';
+  byId('batchDeleteBtn').textContent = count ? ('Delete (' + count + ')') : 'Delete selected';
+}
+
 async function loadHistory() {
   const res = await fetch('/api/submissions');
   if (!res.ok) return;
   const data = await res.json();
+  const allJobs = data.jobs || [];
+  const famSel = byId('historyFamilyFilter');
+  const prevFam = famSel.value || '';
+  const famCounts = {};
+  for (const j of allJobs) {
+    const fam = j.alert_family || 'Other';
+    famCounts[fam] = (famCounts[fam] || 0) + 1;
+  }
+  const famKeys = Object.keys(famCounts).sort();
+  famSel.innerHTML = '<option value="">All alert types (' + allJobs.length + ')</option>' +
+    famKeys.map(f => '<option value="' + escapeHtml(f) + '">' + escapeHtml(f) + ' (' + famCounts[f] + ')</option>').join('');
+  if (prevFam && famCounts[prevFam]) famSel.value = prevFam;
+
   const list = byId('historyList');
   const filterVal = (byId('historyFilter') && byId('historyFilter').value) || 'all';
-  const visibleJobs = data.jobs.filter(j => {
-    if (filterVal === 'auto') return !!j.auto_triaged;
-    if (filterVal === 'manual') return !j.auto_triaged;
+  const archiveVal = (byId('historyArchiveFilter') && byId('historyArchiveFilter').value) || 'active';
+  const familyVal = famSel.value || '';
+  const visibleJobs = allJobs.filter(j => {
+    if (filterVal === 'auto' && !j.auto_triaged) return false;
+    if (filterVal === 'manual' && j.auto_triaged) return false;
+    if (archiveVal === 'active' && j.archived) return false;
+    if (archiveVal === 'archived' && !j.archived) return false;
+    if (familyVal && (j.alert_family || 'Other') !== familyVal) return false;
     return true;
   });
+  const visibleSet = new Set(visibleJobs.map(j => j.id));
+  for (const id of Array.from(selectedHistoryIds)) {
+    if (!visibleSet.has(id)) selectedHistoryIds.delete(id);
+  }
+  byId('historySelectAll').checked = visibleJobs.length > 0 && visibleJobs.every(j => selectedHistoryIds.has(j.id));
+  syncHistoryBatchButtons();
+
   if (!visibleJobs.length) {
     list.innerHTML = '<span class="muted">No matching investigations.</span>';
     return;
   }
   list.innerHTML = visibleJobs.map(j =>
     '<div class="history-item' + (j.id === jobId ? ' active' : '') + '" data-id="' + escapeHtml(j.id) + '">' +
-    '<span><strong>' + (j.auto_triaged ? '[AUTO] ' : '') + (j.demo ? '[DEMO] ' : '') + escapeHtml(j.label || j.type) + '</strong><br><span class="muted">' + escapeHtml(j.model) + ' · ' + escapeHtml(j.elapsed_seconds) + 's</span></span>' +
+    '<span style="display:flex;align-items:flex-start;gap:.45rem">' +
+    '<input type="checkbox" class="history-check" data-id="' + escapeHtml(j.id) + '"' + (selectedHistoryIds.has(j.id) ? ' checked' : '') + ' style="margin-top:.2rem">' +
+    '<span><strong>' + (j.auto_triaged ? '[AUTO] ' : '') + (j.archived ? '[ARCHIVED] ' : '') + (j.demo ? '[DEMO] ' : '') + escapeHtml(j.label || j.type) + '</strong><br><span class="muted">' + escapeHtml(j.alert_family || j.type) + ' · ' + escapeHtml(j.model) + ' · ' + escapeHtml(j.elapsed_seconds) + 's</span></span>' +
+    '</span>' +
     '<span class="history-actions"><span class="pill ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
+    '<button class="secondary xs archive-run" type="button" data-id="' + escapeHtml(j.id) + '" data-archived="' + (j.archived ? '1' : '0') + '">' + (j.archived ? 'Unarchive' : 'Archive') + '</button>' +
     (j.state === 'running' ? '' : '<button class="danger xs delete-run" type="button" data-id="' + escapeHtml(j.id) + '">Delete</button>') +
     '</span></div>'
   ).join('');
+  list.querySelectorAll('.history-check').forEach(cb => {
+    cb.onclick = event => {
+      event.stopPropagation();
+      const id = cb.dataset.id;
+      if (cb.checked) selectedHistoryIds.add(id); else selectedHistoryIds.delete(id);
+      byId('historySelectAll').checked = visibleJobs.length > 0 && visibleJobs.every(j => selectedHistoryIds.has(j.id));
+      syncHistoryBatchButtons();
+    };
+  });
   list.querySelectorAll('.history-item').forEach(el => {
     el.onclick = async () => {
       const id = el.dataset.id;
@@ -2383,6 +2502,20 @@ async function loadHistory() {
       jobId = id;
       renderStatus(d);
       if (d.state === 'running') connectStream(id);
+    };
+  });
+  list.querySelectorAll('.archive-run').forEach(button => {
+    button.onclick = async event => {
+      event.stopPropagation();
+      const id = button.dataset.id;
+      const currentlyArchived = button.dataset.archived === '1';
+      const res = await fetch('/api/submissions/' + id + '/archive', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({archived: !currentlyArchived}),
+      });
+      if (!res.ok) { const d = await res.json().catch(() => ({})); alert(d.error || 'Unable to update archive state'); return; }
+      await loadHistory();
     };
   });
   list.querySelectorAll('.delete-run').forEach(button => {
@@ -2409,6 +2542,38 @@ async function loadHistory() {
 }
 byId('refreshHistory').onclick = loadHistory;
 byId('historyFilter').onchange = loadHistory;
+byId('historyArchiveFilter').onchange = loadHistory;
+byId('historyFamilyFilter').onchange = loadHistory;
+byId('historySelectAll').onchange = () => {
+  const checked = byId('historySelectAll').checked;
+  document.querySelectorAll('.history-check').forEach(cb => {
+    cb.checked = checked;
+    if (checked) selectedHistoryIds.add(cb.dataset.id); else selectedHistoryIds.delete(cb.dataset.id);
+  });
+  syncHistoryBatchButtons();
+};
+async function runBatchHistoryAction(action) {
+  const ids = Array.from(selectedHistoryIds);
+  if (!ids.length) return;
+  if (action === 'delete' && !confirm('Delete ' + ids.length + ' selected run(s)? This cannot be undone.')) return;
+  const res = await fetch('/api/submissions/batch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ids, action}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { alert(data.error || 'Batch action failed'); return; }
+  if (action === 'delete' && jobId && ids.includes(jobId)) {
+    closeStream(); jobId = null; clearTerminal();
+    byId('assessmentCard').style.display = 'none';
+    byId('result').textContent = 'No active job.';
+  }
+  selectedHistoryIds.clear();
+  await loadHistory();
+}
+byId('batchArchiveBtn').onclick = () => runBatchHistoryAction('archive');
+byId('batchUnarchiveBtn').onclick = () => runBatchHistoryAction('unarchive');
+byId('batchDeleteBtn').onclick = () => runBatchHistoryAction('delete');
 
 function renderAutoTriage(at) {
   if (!at) return;
@@ -2718,6 +2883,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/auto-triage":
                 body = self._read_optional_json_body() or {}
                 self.send_json(HTTPStatus.OK, self.app.configure_auto_triage(body))
+                return
+            if path == "/api/submissions/batch":
+                body = self._read_optional_json_body() or {}
+                self.send_json(HTTPStatus.OK, self.app.batch_jobs_action(body.get("ids") or [], body.get("action") or ""))
+                return
+            match_archive = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/archive", path)
+            if match_archive:
+                body = self._read_optional_json_body() or {}
+                archived = True if "archived" not in body else bool(body.get("archived"))
+                self.send_json(HTTPStatus.OK, self.app.set_job_archived(match_archive.group(1), archived=archived))
                 return
             match_start = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/start", path)
             if match_start:

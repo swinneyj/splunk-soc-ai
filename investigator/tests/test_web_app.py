@@ -535,6 +535,29 @@ class WebSubmissionTests(unittest.TestCase):
         other = web._friendly_splunk_error("Custom gateway error\n+ ~~~~~\n+ CategoryInfo : Foo")
         self.assertEqual(other, "Custom gateway error")
 
+    def test_recent_runs_archive_unarchive_and_batch_delete(self):
+        with TemporaryDirectory() as tmp:
+            app = web.InvestigationWebApp(Path(tmp), environment="local")
+            try:
+                j1 = app.stage_submission({"evidence": "e1", "source_name": "a.log", "earliest": "-1h", "latest": "now"})
+                j2 = app.stage_submission({"evidence": "e2", "source_name": "b.log", "earliest": "-1h", "latest": "now"})
+                j3 = app.stage_submission({"evidence": "e3", "source_name": "c.log", "earliest": "-1h", "latest": "now"})
+                app.jobs[j3].state = "running"
+
+                app.set_job_archived(j1, archived=True)
+                self.assertTrue(app.job_status(j1)["archived"])
+                res_batch = app.batch_jobs_action([j1, j2], "archive")
+                self.assertEqual(res_batch["updated"], 2)
+                self.assertTrue(app.job_status(j2)["archived"])
+
+                res_del = app.batch_jobs_action([j1, j2, j3], "delete")
+                self.assertEqual(res_del["updated"], 2)
+                self.assertEqual(res_del["skipped_running"], [j3])
+                self.assertNotIn(j1, app.jobs)
+                self.assertIn(j3, app.jobs)
+            finally:
+                app.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
