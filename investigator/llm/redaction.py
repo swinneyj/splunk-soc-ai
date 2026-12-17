@@ -16,7 +16,7 @@ MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}([-:])){5}[0-9A-Fa-f]{2}\b")
 COMPACT_MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{12})\b")
 EDIPI_RE = re.compile(r"\b\d{10}\b")
 FQDN_RE = re.compile(
-    r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:example\.invalid|local|internal|corp|lan)\b",
+    r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:example\.invalid|local|internal|corp|lan|com|net|org|gov|mil|edu|us|io)\b",
     re.IGNORECASE,
 )
 HOSTNAME_RE = re.compile(
@@ -28,6 +28,16 @@ DOMAIN_USER_RE = re.compile(
     r"(?<![\\:])\b[A-Za-z][A-Za-z0-9._-]{1,32}\\[A-Za-z][A-Za-z0-9._-]{1,64}\b"
 )
 UPN_USER_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9._-]{1,64}@[A-Za-z0-9.-]+\b")
+UNIX_HOME_RE = re.compile(
+    r"(?i)(/home/(?:ldap/)?|/Users/)([A-Za-z][A-Za-z0-9._-]{1,63})(?=/|$|[^A-Za-z0-9._-])"
+)
+LOG_USER_ASSIGN_RE = re.compile(
+    r'(?i)\b(acct|user|username|src_user|dest_user|target_user|ruser|luser|suser|duser)\s*=\s*"?([A-Za-z][A-Za-z0-9._-]{1,63})"?'
+)
+LOG_USER_PHRASE_RE = re.compile(
+    r"(?i)\b(for(?:\s+invalid)?\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-)\s+([A-Za-z][A-Za-z0-9._-]{1,63})\b"
+)
+_SYSTEM_USER_ALLOWLIST = {"root", "nobody", "system", "unknown", "none", "null", "ldap"}
 SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|bearer)\s*[:=]\s*([^\s,;]+)"
 )
@@ -83,6 +93,31 @@ def redact_text(text: str, vault: TokenVault) -> str:
     redacted = JSON_USER_FIELD_RE.sub(_json_user, redacted)
     redacted = EMAIL_RE.sub(lambda m: vault.intern("EMAIL", m.group(0)), redacted)
     redacted = DOMAIN_USER_RE.sub(lambda m: vault.intern("USER", m.group(0)), redacted)
+    redacted = UPN_USER_RE.sub(lambda m: vault.intern("USER", m.group(0)), redacted)
+
+    def _unix_home(match: re.Match[str]) -> str:
+        user_part = match.group(2)
+        if user_part.lower() in _SYSTEM_USER_ALLOWLIST:
+            return match.group(0)
+        return match.group(1) + vault.intern("USER", user_part)
+
+    redacted = UNIX_HOME_RE.sub(_unix_home, redacted)
+
+    def _log_user_assign(match: re.Match[str]) -> str:
+        user_part = match.group(2)
+        if user_part.lower() in _SYSTEM_USER_ALLOWLIST:
+            return match.group(0)
+        return match.group(0).replace(user_part, vault.intern("USER", user_part))
+
+    redacted = LOG_USER_ASSIGN_RE.sub(_log_user_assign, redacted)
+
+    def _log_user_phrase(match: re.Match[str]) -> str:
+        user_part = match.group(2)
+        if user_part.lower() in _SYSTEM_USER_ALLOWLIST:
+            return match.group(0)
+        return f"{match.group(1)} {vault.intern('USER', user_part)}"
+
+    redacted = LOG_USER_PHRASE_RE.sub(_log_user_phrase, redacted)
 
     def _ip(match: re.Match[str]) -> str:
         value = match.group(0)
@@ -104,9 +139,10 @@ def redact_text(text: str, vault: TokenVault) -> str:
 def _field_kind(name: str) -> str | None:
     lowered = re.sub(r"[^a-z0-9]", "", name.lower())
     if lowered in {"user", "srcuser", "destuser", "username", "accountname", "targetusername",
-                   "subjectusername", "userid", "srcuserid", "owner", "alertuser"}:
+                   "subjectusername", "userid", "srcuserid", "owner", "alertuser",
+                   "ruser", "luser", "suser", "duser", "acct"}:
         return "USER"
-    if lowered in {"host", "hostname", "srchost", "desthost", "orighost", "dvc", "computer"}:
+    if lowered in {"host", "hostname", "srchost", "desthost", "orighost", "dvc", "computer", "affectedhost"}:
         return "HOST"
     if lowered in {"src", "dest", "srcip", "destip", "destinationip", "destinationips",
                    "alertdestination", "clientip", "ip", "cip"}:
@@ -122,14 +158,40 @@ def _field_kind(name: str) -> str | None:
     return None
 
 
-def redact_payload(payload: Any, vault: TokenVault, *, path: str = "") -> Any:
+def _preintern_structured_fields(payload: Any, vault: TokenVault) -> None:
+    """Intern structured sensitive fields first so later/earlier raw text always masks them."""
+    if isinstance(payload, list):
+        for item in payload:
+            _preintern_structured_fields(item, vault)
+        return
+    if not isinstance(payload, dict):
+        return
+    for key, value in payload.items():
+        kind = _field_kind(str(key))
+        if kind and isinstance(value, str) and value.strip():
+            raw = value.strip()
+            if kind == "IP":
+                try:
+                    ipaddress.ip_address(raw)
+                    vault.intern("IP", raw)
+                except ValueError:
+                    vault.intern("HOST", raw)
+            else:
+                vault.intern(kind, raw)
+        else:
+            _preintern_structured_fields(value, vault)
+
+
+def redact_payload(payload: Any, vault: TokenVault, *, path: str = "", _preinterned: bool = False) -> Any:
     """Recursively redact a JSON-able payload using the investigation vault."""
+    if not _preinterned:
+        _preintern_structured_fields(payload, vault)
     if payload is None or isinstance(payload, (int, float, bool)):
         return payload
     if isinstance(payload, str):
         return redact_text(payload, vault)
     if isinstance(payload, list):
-        return [redact_payload(item, vault, path=f"{path}[]") for item in payload]
+        return [redact_payload(item, vault, path=f"{path}[]", _preinterned=True) for item in payload]
     if isinstance(payload, dict):
         redacted: dict[str, Any] = {}
         for key, value in payload.items():
@@ -146,7 +208,7 @@ def redact_payload(payload: Any, vault: TokenVault, *, path: str = "") -> Any:
                         continue
                 redacted[key] = vault.intern(kind, value.strip())
                 continue
-            redacted[key] = redact_payload(value, vault, path=f"{path}.{key}")
+            redacted[key] = redact_payload(value, vault, path=f"{path}.{key}", _preinterned=True)
         return redacted
     return redact_text(str(payload), vault)
 

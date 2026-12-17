@@ -62,6 +62,24 @@ class RedactionTests(unittest.TestCase):
         self.assertTrue(str(redacted["dest"]).startswith("[IP_"))
         self.assertTrue(str(redacted["edipi"]).startswith("[EDIPI_"))
 
+    def test_redacts_fqdns_unix_homes_and_bare_usernames_in_raw_logs(self):
+        vault = TokenVault("inv-tight")
+        payload = {
+            "_raw": (
+                "Host abc12.test.box.com sshd: Accepted for user jbob; "
+                "kinit smubine; ipa user-add gsullivan; "
+                "cp /home/ldap/gsullivan/.ssh/authorized_keys /tmp/out"
+            ),
+            "user": "smubine",
+            "host": "abc12.test.box.com",
+        }
+        redacted = redact_payload(payload, vault)
+        blob = json.dumps(redacted)
+        for sensitive in ("abc12.test.box.com", "jbob", "smubine", "gsullivan"):
+            self.assertNotIn(sensitive, blob)
+        self.assertIn("[HOST_", redacted["_raw"])
+        self.assertIn("[USER_", redacted["_raw"])
+
 
 class QueryPolicyTests(unittest.TestCase):
     def test_blocks_writes_and_unbounded_index(self):
