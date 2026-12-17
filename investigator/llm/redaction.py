@@ -155,7 +155,8 @@ def redact_text(text: str, vault: TokenVault) -> str:
         raw_val = match.group(2)
         if not _is_redactable_secret(raw_val):
             return match.group(0)
-        return f"{match.group(1)}={vault.intern('SECRET', raw_val.strip('\"\' '))}"
+        cleaned_val = raw_val.strip("\"' ")
+        return f"{match.group(1)}={vault.intern('SECRET', cleaned_val)}"
 
     redacted = SECRET_ASSIGN_RE.sub(_secret_assign, redacted)
     redacted = BEARER_RE.sub(lambda m: vault.intern("SECRET", m.group(0)), redacted)
