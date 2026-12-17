@@ -123,7 +123,7 @@ def validate_proposal(proposal: SearchProposal, playbook: Playbook | None = None
             raise ValueError(f"Blocked SPL command: {command}.")
     named_indexes = re.findall(r"\bindex\s*=\s*([\w.-]+)", spl, re.IGNORECASE)
     lookups = re.findall(r"\binputlookup\s+([^\s|]+)", spl, re.IGNORECASE)
-    if not named_indexes and not lookups:
+    if not named_indexes and not lookups and "`notable`" not in spl.lower():
         raise ValueError("A proposed search must name an approved index or inputlookup.")
     if playbook:
         is_generated = str(getattr(playbook, "playbook_id", "")).startswith("generated_")

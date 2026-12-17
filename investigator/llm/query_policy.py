@@ -43,7 +43,7 @@ def validate_spl(
             raise PolicyViolation(f"Blocked SPL command: {command}.")
     named_indexes = [item.lower() for item in re.findall(r"\bindex\s*=\s*([\w.-]+)", text, re.IGNORECASE)]
     lookups = re.findall(r"\binputlookup\s+([^\s|]+)", text, re.IGNORECASE)
-    if not named_indexes and not lookups:
+    if not named_indexes and not lookups and "`notable`" not in text.lower():
         raise PolicyViolation("A proposed search must name an approved index or inputlookup.")
     if allowed_indexes:
         allowed = {item.lower() for item in allowed_indexes}

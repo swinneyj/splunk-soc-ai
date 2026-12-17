@@ -965,7 +965,7 @@ def ensure_generated_playbook(
         "name": "generated_prior_closures",
         "purpose": "Recent closed/resolved notables and analyst closure comments for this rule",
         "spl": (
-            f'`notable` search_name={json.dumps(name)} '
+            f'index=notable search_name={json.dumps(name)} '
             '| where status_label IN ("Resolved", "Closed") '
             '| table _time status_label disposition_label comment owner dest src_host src_ip user '
             '| sort 0 - _time | head 10'
