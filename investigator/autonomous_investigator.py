@@ -880,8 +880,21 @@ def main() -> int:
                     query.max_rows,
                 )
             print(f"[runner] Running initial query {idx}/{len(initial_queries)}: {query.rationale}", flush=True)
-            service.validate_proposal(query, playbook)
-            result = client.search(query.rationale, query.spl, query.earliest, query.latest)
+            try:
+                service.validate_proposal(query, playbook)
+                result = client.search(query.rationale, query.spl, query.earliest, query.latest)
+            except (runner.SearchError, ValueError) as exc:
+                print(
+                    f"[runner] Initial query {idx}/{len(initial_queries)} skipped/failed ({exc}); continuing.",
+                    flush=True,
+                )
+                result = runner.SearchResult(
+                    name=query.rationale,
+                    spl=query.spl,
+                    earliest=query.earliest,
+                    latest=query.latest,
+                    rows=[],
+                )
             initial_results.append(result)
             if args.live:
                 display_delta(query.rationale, len(result.rows))
