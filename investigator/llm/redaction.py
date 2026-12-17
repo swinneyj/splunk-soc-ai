@@ -48,6 +48,10 @@ _NON_HOST_ALLOWLIST = {
     "localhost", "unknown", "none", "null", "n/a", "-",
     "info", "warn", "warning", "error", "debug", "notice",
     "local", "host", "server", "client", "splunk", "linux", "windows",
+    "source", "sourcetype", "status", "action", "query", "index", "fields",
+    "rows", "name", "title", "owner", "user", "users", "unix", "sshd",
+    "sudo", "kernel", "audit", "auditd", "system", "service", "account",
+    "accounts", "threat", "interactive", "logon", "gitlab", "github",
 }
 
 
@@ -118,7 +122,14 @@ def _intern_host_and_short(value: str, vault: TokenVault) -> str:
     token = vault.intern("HOST", cleaned)
     if "." in cleaned:
         short = cleaned.split(".", 1)[0].strip()
-        if _is_redactable_host(short) and short.lower() not in _GENERIC_SHORT_HOST_PREFIXES and not short.isdigit():
+        looks_like_host = any(ch.isdigit() for ch in short) or "-" in short or len(short) >= 6
+        if (
+            len(short) >= 4
+            and looks_like_host
+            and _is_redactable_host(short)
+            and short.lower() not in _GENERIC_SHORT_HOST_PREFIXES
+            and not short.isdigit()
+        ):
             vault.intern("HOST", short)
     return token
 

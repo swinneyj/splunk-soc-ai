@@ -274,7 +274,11 @@ class InvestigationSession:
         self.trace.append({"event": "closed", "staging_exists": self.staging.directory.exists()})
 
     def _assert_model_safe(self, text: str) -> None:
-        leaked = self.vault.leaked_kinds(text)
+        import re as _re
+
+        # Ignore JSON structural keys (e.g. "host":, "source":) when checking for leaked values.
+        values_only = _re.sub(r'"[A-Za-z0-9_.-]+"\s*:', ' :', text)
+        leaked = self.vault.leaked_kinds(values_only)
         if leaked:
             raise PolicyViolation(
                 "Refusing to send raw identifiers or secrets to the model "
