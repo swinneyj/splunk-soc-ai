@@ -2132,6 +2132,14 @@ async function pollOnce(id) {
   } catch (_) {}
 }
 
+function friendlyFetchError(err, fallback) {
+  const raw = (err && err.message) ? String(err.message) : '';
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+    return 'Cannot reach local server (' + location.origin + '). Start or restart the app with START.bat, then refresh this page.';
+  }
+  return raw || fallback || 'Request failed.';
+}
+
 async function stageJob(url, body, autoStart) {
   try {
     stageEl.textContent = 'Staging investigation...';
@@ -2154,7 +2162,7 @@ async function stageJob(url, body, autoStart) {
       await startCurrentJob();
     }
   } catch (err) {
-    const msg = (err && err.message) ? err.message : 'Unable to stage investigation';
+    const msg = friendlyFetchError(err, 'Unable to stage investigation');
     stageEl.textContent = 'Error: ' + msg;
     alert(msg);
   }
@@ -2163,20 +2171,27 @@ async function stageJob(url, body, autoStart) {
 async function startCurrentJob() {
   if (!jobId) return;
   byId('confirmStartBtn').disabled = true;
-  const started = await fetch('/api/submissions/' + jobId + '/start', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({model: byId('modelSelect').value, live: true}),
-  });
-  const data = await started.json();
-  if (!started.ok) {
-    alert(data.error || 'Unable to start');
+  try {
+    const started = await fetch('/api/submissions/' + jobId + '/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({model: byId('modelSelect').value, live: true}),
+    });
+    const data = await started.json();
+    if (!started.ok) {
+      alert(data.error || 'Unable to start');
+      byId('confirmStartBtn').disabled = false;
+      return;
+    }
+    byId('reviewBox').hidden = true;
+    renderStatus(data);
+    connectStream(jobId);
+  } catch (err) {
+    const msg = friendlyFetchError(err, 'Unable to start investigation');
+    stageEl.textContent = 'Error: ' + msg;
     byId('confirmStartBtn').disabled = false;
-    return;
+    alert(msg);
   }
-  byId('reviewBox').hidden = true;
-  renderStatus(data);
-  connectStream(jobId);
 }
 
 byId('confirmStartBtn').onclick = startCurrentJob;
@@ -2277,6 +2292,10 @@ async function fetchNotables(force) {
       '<option value="">All alert families (' + rows.length + ')</option>' +
       families.map(f => '<option value="' + escapeHtml(f) + '">' + escapeHtml(f) + ' (' + counts[f] + ')</option>').join('');
     renderNotableOptions();
+  } catch (err) {
+    const msg = friendlyFetchError(err, 'Failed to load notables');
+    byId('notablesList').innerHTML = '<span style="color:#fda4af">' + escapeHtml(msg) + '</span>';
+    byId('notableContractBadge').textContent = '';
   } finally {
     byId('loadNotables').disabled = false;
     byId('refreshNotables').disabled = false;
