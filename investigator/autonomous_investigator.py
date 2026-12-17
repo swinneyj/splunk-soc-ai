@@ -216,6 +216,32 @@ def generic_ad_hoc_playbook() -> service.Playbook:
     )
 
 
+def _extract_drilldown_search(definition: dict, notable: dict) -> str:
+    """Extract drilldown SPL from singular or plural (JSON array) ES saved-search fields."""
+    direct = runner.first_value(
+        definition,
+        "drilldown_search",
+        "action.notable.param.drilldown_search",
+    ) or runner.first_value(notable, "drilldown_search")
+    if direct:
+        return direct
+    raw_plural = (definition or {}).get("action.notable.param.drilldown_searches") or (notable or {}).get("drilldown_searches")
+    if not raw_plural:
+        return ""
+    parsed = raw_plural
+    if isinstance(raw_plural, str):
+        try:
+            parsed = json.loads(raw_plural)
+        except json.JSONDecodeError:
+            return raw_plural.strip()
+    if isinstance(parsed, list):
+        searches = [str(item.get("search") or "").strip() for item in parsed if isinstance(item, dict) and item.get("search")]
+        return searches[0] if len(searches) == 1 else "\n\n".join(searches)
+    if isinstance(parsed, dict) and parsed.get("search"):
+        return str(parsed["search"]).strip()
+    return ""
+
+
 def adaptive_response_drilldown_spl(notable: dict) -> str:
     """Build a finding-specific, read-only Cloud ES adaptive-response query.
 
@@ -312,7 +338,8 @@ def turn_zero_bootstrap(client: runner.SplunkClient, notable: dict, policy: dict
             "| rest /servicesNS/-/-/saved/searches splunk_server=local "
             f'| search title="{escape_spl_literal(search_name)}" '
             "| table title search cron_schedule dispatch.earliest_time dispatch.latest_time description "
-            "action.notable.param.drilldown_search action.notable.param.drilldown_earliest_offset "
+            "action.notable.param.drilldown_search action.notable.param.drilldown_searches "
+            "action.notable.param.drilldown_earliest_offset "
             "action.notable.param.drilldown_latest_offset drilldown_search drilldown_earliest drilldown_latest "
             "drilldown_url",
             "-24h",
@@ -329,11 +356,7 @@ def turn_zero_bootstrap(client: runner.SplunkClient, notable: dict, policy: dict
         # is deterministic and read-only: access_tracker keyed by the alert
         # user. Execute it before rule-health or Gateway planning so lastTime,
         # identity, and destination fields can drive the investigation.
-        drilldown = runner.first_value(
-            definition,
-            "drilldown_search",
-            "action.notable.param.drilldown_search",
-        )
+        drilldown = _extract_drilldown_search(definition, notable)
         drilldown_url = runner.first_value(definition, "drilldown_url")
         if not drilldown and drilldown_url:
             try:
@@ -527,9 +550,9 @@ def select_and_persist_investigation(
             f"dispatch earliest: {runner.first_value(definition, 'dispatch.earliest_time') or 'not reported'}; "
             f"dispatch latest: {runner.first_value(definition, 'dispatch.latest_time') or 'not reported'}."
         ),
-        drilldown_search=(
-            runner.first_value(definition, "action.notable.param.drilldown_search")
-            or runner.first_value(notable, "drilldown_search")
+        drilldown_search=str(
+            bootstrap_context.get("rule_metadata", {}).get("drilldown_hint")
+            or _extract_drilldown_search(definition, notable)
         ),
     )
     playbook = service.load_playbook(selected_contract)
