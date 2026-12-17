@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -206,6 +206,7 @@ class Job:
     persisted_elapsed_seconds: float = 0.0
     process: subprocess.Popen[str] | None = field(default=None, repr=False)
     cancel_requested: bool = False
+    auto_triaged: bool = False
     token_usage: dict[str, Any] | None = None
     condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
 
@@ -230,11 +231,24 @@ class InvestigationWebApp:
         self.lock = threading.Lock()
         self._db_lock = threading.Lock()
         self._closed = False
+        self._stop_event = threading.Event()
+        self._auto_triage_wake = threading.Event()
+        self._auto_triage_tick_lock = threading.Lock()
+        self.auto_triage_enabled = False
+        self.auto_triage_interval_seconds = 300
+        self.auto_triage_min_urgency = "medium"
+        self.auto_triage_cooldown_minutes = 30
+        self.auto_triage_max_per_hour = 10
+        self.auto_triage_model = "gemini-4-neon"
+        self.auto_triage_last_poll_at = ""
+        self.auto_triage_last_note = "Off"
+        self.auto_triage_active_job_id = ""
         self._notables_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._contracts_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._bind_history_db()
         self._init_history_db()
         self._load_persisted_jobs()
+        threading.Thread(target=self._auto_triage_loop, daemon=True).start()
         atexit.register(self.cleanup)
 
     def _bind_history_db(self) -> None:
@@ -276,6 +290,18 @@ class InvestigationWebApp:
                 conn.execute("ALTER TABLE web_recent_runs ADD COLUMN events TEXT NOT NULL DEFAULT '[]'")
             if "elapsed_seconds" not in columns:
                 conn.execute("ALTER TABLE web_recent_runs ADD COLUMN elapsed_seconds REAL NOT NULL DEFAULT 0")
+            if "auto_triaged" not in columns:
+                conn.execute("ALTER TABLE web_recent_runs ADD COLUMN auto_triaged INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS auto_triage_seen (
+                    event_id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL,
+                    search_name TEXT NOT NULL DEFAULT '',
+                    host TEXT NOT NULL DEFAULT '',
+                    job_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+            """)
             conn.commit()
 
     def _persist_job(self, job_id: str) -> None:
@@ -303,7 +329,7 @@ class InvestigationWebApp:
                       job.started_at, job.finished_at, job.stage, job.progress_percent,
                       job.report_path, job.error, job.command_preview, job.output,
                       json.dumps(job.activity[-250:]), json.dumps(job.events[-MAX_EVENTS_PER_JOB:]), elapsed,
-                      json.dumps(submission))
+                      int(job.auto_triaged), json.dumps(submission))
         with self._db_lock:
             if self._closed or not self._history_db.exists():
                 return
@@ -313,8 +339,8 @@ class InvestigationWebApp:
                         INSERT INTO web_recent_runs
                         (id, environment, state, model, demo, created_at, started_at, finished_at,
                          stage, progress_percent, report_path, error, command_preview, output, activity, events,
-                         elapsed_seconds, submission)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         elapsed_seconds, auto_triaged, submission)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             environment = excluded.environment,
                             state = excluded.state,
@@ -332,6 +358,7 @@ class InvestigationWebApp:
                             activity = excluded.activity,
                             events = excluded.events,
                             elapsed_seconds = excluded.elapsed_seconds,
+                            auto_triaged = excluded.auto_triaged,
                             submission = excluded.submission
                     """, values)
                     conn.commit()
@@ -345,13 +372,13 @@ class InvestigationWebApp:
             rows = conn.execute("""
                 SELECT id, state, model, demo, created_at, started_at, finished_at, stage,
                        progress_percent, report_path, error, command_preview, output, activity, events,
-                       elapsed_seconds, submission
+                       elapsed_seconds, auto_triaged, submission
                 FROM web_recent_runs WHERE environment = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
             """, (self.environment, MAX_RETAINED_JOBS)).fetchall()
         for row in reversed(rows):
             (job_id, state, model, demo, created_at, started_at, finished_at, stage,
              progress, report_path, error, command_preview, output, activity, events_raw,
-             elapsed_seconds, submission_raw) = row
+             elapsed_seconds, auto_triaged_val, submission_raw) = row
             try:
                 submission = json.loads(submission_raw)
                 activity_list = json.loads(activity or "[]")
@@ -385,6 +412,7 @@ class InvestigationWebApp:
                                  submission.get("host", ""), submission.get("user", ""))
                 job = Job(job_id=job_id, submission=sub, model=model, environment=self.environment)
             job.demo = bool(demo)
+            job.auto_triaged = bool(auto_triaged_val)
             job.state = state
             job.created_at = created_at
             # Monotonic timestamps are process-local; use persisted_elapsed_seconds across restarts.
@@ -417,6 +445,8 @@ class InvestigationWebApp:
 
     def cleanup(self) -> None:
         self._closed = True
+        self._stop_event.set()
+        self._auto_triage_wake.set()
         with self.lock:
             processes = [job.process for job in self.jobs.values() if job.process and job.process.poll() is None]
         for proc in processes:
@@ -1083,6 +1113,7 @@ class InvestigationWebApp:
                 "progress_percent": status["progress_percent"],
                 "model": status["model"],
                 "demo": status["demo"],
+                "auto_triaged": status["auto_triaged"],
                 "created_at": status["created_at"],
                 "elapsed_seconds": status["elapsed_seconds"],
                 "type": status["submission"]["type"],
@@ -1145,6 +1176,7 @@ class InvestigationWebApp:
                 "environment": job.environment,
                 "live_mode": job.live_mode,
                 "demo": job.demo,
+                "auto_triaged": job.auto_triaged,
                 "command_preview": job.command_preview,
                 "created_at": job.created_at,
                 "elapsed_seconds": elapsed,
@@ -1160,6 +1192,195 @@ class InvestigationWebApp:
                     }
                 ),
             }
+
+    def _auto_runs_last_hour(self) -> int:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+        with self._db_lock:
+            if self._closed or not self._history_db.exists():
+                return 0
+            with contextlib.closing(sqlite3.connect(self._history_db)) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM auto_triage_seen WHERE environment = ? AND created_at >= ?",
+                    (self.environment, cutoff),
+                ).fetchone()
+                return int(row[0]) if row else 0
+
+    def _is_notable_seen_or_cooled_down(self, event_id: str, search_name: str, host: str) -> bool:
+        with self.lock:
+            for j in self.jobs.values():
+                if j.notable and investigator.runner.first_value(j.notable, "event_id", "eventId") == event_id:
+                    return True
+        cooldown_cutoff = (
+            datetime.now(timezone.utc) - timedelta(minutes=max(0, self.auto_triage_cooldown_minutes))
+        ).isoformat(timespec="seconds")
+        with self._db_lock:
+            if self._closed or not self._history_db.exists():
+                return False
+            with contextlib.closing(sqlite3.connect(self._history_db)) as conn:
+                seen = conn.execute(
+                    "SELECT 1 FROM auto_triage_seen WHERE event_id = ?",
+                    (event_id,),
+                ).fetchone()
+                if seen:
+                    return True
+                if self.auto_triage_cooldown_minutes > 0 and search_name and host:
+                    recent = conn.execute(
+                        "SELECT 1 FROM auto_triage_seen WHERE environment = ? AND search_name = ? AND host = ? AND created_at >= ?",
+                        (self.environment, search_name, host, cooldown_cutoff),
+                    ).fetchone()
+                    if recent:
+                        return True
+        return False
+
+    def _record_auto_triage_seen(self, event_id: str, search_name: str, host: str, job_id: str) -> None:
+        with self._db_lock:
+            if self._closed or not self._history_db.exists():
+                return
+            with contextlib.closing(sqlite3.connect(self._history_db)) as conn, conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO auto_triage_seen (event_id, environment, search_name, host, job_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (event_id, self.environment, search_name, host, job_id, _utc_iso()),
+                )
+                conn.commit()
+
+    @staticmethod
+    def _urgency_meets_min(urgency: str, minimum: str) -> bool:
+        norm_min = (minimum or "medium").strip().lower()
+        if norm_min == "all":
+            return True
+        norm_u = (urgency or "").strip().lower()
+        if norm_min == "high":
+            return norm_u in {"high", "critical"}
+        # medium+
+        return norm_u in {"", "medium", "high", "critical"}
+
+    def auto_triage_status(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "enabled": self.auto_triage_enabled,
+                "interval_seconds": self.auto_triage_interval_seconds,
+                "min_urgency": self.auto_triage_min_urgency,
+                "cooldown_minutes": self.auto_triage_cooldown_minutes,
+                "max_per_hour": self.auto_triage_max_per_hour,
+                "model": self.auto_triage_model,
+                "last_poll_at": self.auto_triage_last_poll_at,
+                "last_note": self.auto_triage_last_note,
+                "active_job_id": self.auto_triage_active_job_id,
+                "runs_last_hour": self._auto_runs_last_hour(),
+            }
+
+    def configure_auto_triage(self, payload: dict[str, Any]) -> dict[str, Any]:
+        enabled = bool(payload.get("enabled"))
+        interval = int(payload.get("interval_seconds", self.auto_triage_interval_seconds))
+        if not 60 <= interval <= 3600:
+            raise ValueError("interval_seconds must be between 60 and 3600.")
+        min_urgency = str(payload.get("min_urgency", self.auto_triage_min_urgency)).strip().lower()
+        if min_urgency not in {"all", "medium", "high"}:
+            raise ValueError("min_urgency must be all, medium, or high.")
+        cooldown = int(payload.get("cooldown_minutes", self.auto_triage_cooldown_minutes))
+        if not 0 <= cooldown <= 1440:
+            raise ValueError("cooldown_minutes must be between 0 and 1440.")
+        max_per_hour = int(payload.get("max_per_hour", self.auto_triage_max_per_hour))
+        if not 1 <= max_per_hour <= 60:
+            raise ValueError("max_per_hour must be between 1 and 60.")
+        model = str(payload.get("model", self.auto_triage_model) or "").strip()
+        if model and not is_valid_model_id(model):
+            raise ValueError("Unsupported model for auto-triage.")
+        with self.lock:
+            was_enabled = self.auto_triage_enabled
+            self.auto_triage_enabled = enabled
+            self.auto_triage_interval_seconds = interval
+            self.auto_triage_min_urgency = min_urgency
+            self.auto_triage_cooldown_minutes = cooldown
+            self.auto_triage_max_per_hour = max_per_hour
+            if model:
+                self.auto_triage_model = model
+            self.auto_triage_last_note = "Enabled; waiting for next poll" if enabled else "Off"
+        if enabled and not was_enabled:
+            self._auto_triage_wake.set()
+        return self.auto_triage_status()
+
+    def run_auto_triage_tick(self) -> str | None:
+        if not self._auto_triage_tick_lock.acquire(blocking=False):
+            return None
+        try:
+            return self._run_auto_triage_tick_locked()
+        finally:
+            self._auto_triage_tick_lock.release()
+
+    def _run_auto_triage_tick_locked(self) -> str | None:
+        if self._closed or not self.auto_triage_enabled:
+            return None
+        if not investigator.runner.splunk_connected(self.environment):
+            with self.lock:
+                self.auto_triage_last_note = "Paused (local mode — no Splunk target)"
+            return None
+        with self.lock:
+            if any(j.state == "running" for j in self.jobs.values()):
+                self.auto_triage_last_note = "Waiting for active investigation to finish"
+                return None
+        if self._auto_runs_last_hour() >= self.auto_triage_max_per_hour:
+            with self.lock:
+                self.auto_triage_last_note = f"Hourly cap reached ({self.auto_triage_max_per_hour}/hr)"
+            return None
+        with self.lock:
+            self.auto_triage_last_poll_at = _local_clock()
+        try:
+            notables = self.list_notables(force_refresh=True, status="open")
+        except Exception as exc:
+            with self.lock:
+                self.auto_triage_last_note = f"Poll error: {str(exc)[:100]}"
+            return None
+        chosen: dict[str, Any] | None = None
+        for row in notables:
+            status_val = investigator.runner.first_value(row, "status_label", "status").strip().lower()
+            if status_val and status_val != "new":
+                continue
+            urgency = investigator.runner.first_value(row, "urgency")
+            if not self._urgency_meets_min(urgency, self.auto_triage_min_urgency):
+                continue
+            event_id = investigator.runner.first_value(row, "event_id", "eventId")
+            if not event_id:
+                continue
+            search_name = investigator.runner.first_value(row, "search_name", "rule_name", "rule_title")
+            host = investigator.runner.notable_host(row)
+            if self._is_notable_seen_or_cooled_down(event_id, search_name, host):
+                continue
+            chosen = row
+            break
+        if not chosen:
+            with self.lock:
+                self.auto_triage_last_note = f"Idle · No new eligible notables at {self.auto_triage_last_poll_at}"
+            return None
+        event_id = investigator.runner.first_value(chosen, "event_id", "eventId")
+        search_name = investigator.runner.first_value(chosen, "search_name", "rule_name", "rule_title")
+        host = investigator.runner.notable_host(chosen)
+        job_id = self.stage_notable(chosen)
+        with self.lock:
+            job = self.jobs[job_id]
+            job.auto_triaged = True
+            chosen_model = self.auto_triage_model if is_valid_model_id(self.auto_triage_model) else default_model_id()
+            self.auto_triage_active_job_id = job_id
+            self.auto_triage_last_note = f"Auto-triaging {search_name or event_id} ({chosen_model})"
+        self._record_auto_triage_seen(event_id, search_name, host, job_id)
+        self._persist_job(job_id)
+        self.start_job(job_id, model=chosen_model, live=True)
+        return job_id
+
+    def _auto_triage_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if self.auto_triage_enabled:
+                try:
+                    self.run_auto_triage_tick()
+                except Exception as exc:
+                    with self.lock:
+                        self.auto_triage_last_note = f"Auto-triage error: {str(exc)[:100]}"
+            wait_seconds = self.auto_triage_interval_seconds if self.auto_triage_enabled else 5
+            self._auto_triage_wake.wait(wait_seconds)
+            self._auto_triage_wake.clear()
 
 
 def _parse_token_usage_line(line: str) -> dict[str, Any] | None:
@@ -1317,6 +1538,10 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .pill.match{background:rgba(6,95,70,.35);color:#6ee7b7;border:1px solid #047857}
 .pill.diff{background:rgba(120,53,15,.35);color:#fde68a;border:1px solid #92400e}
 .pill.compare{background:rgba(7,89,133,.35);color:#7dd3fc;border:1px solid #0369a1}
+.auto-triage-box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padding:.55rem .65rem;margin:.4rem 0 .6rem}
+.auto-triage-grid{display:grid;grid-template-columns:1fr 1fr 70px;gap:.45rem;margin-top:.35rem}
+.auto-triage-grid label{margin:0 0 .15rem;font-size:.72rem}
+.auto-triage-grid select,.auto-triage-grid input{padding:.3rem .4rem;font-size:.78rem}
 .progress>div{height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8);color:#04121f;font-size:.73rem;font-weight:700;text-align:center;line-height:1rem;transition:width .25s ease}
 .progress>div.done{background:linear-gradient(90deg,#059669,#34d399)}
 .progress>div.fail{background:linear-gradient(90deg,#be123c,#fb7185);color:#fff}
@@ -1367,6 +1592,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <span>Target</span>
       <select id="envSelect" title="Switch between Splunk R and Splunk D without restarting"></select>
     </label>
+    <span class="badge ok" id="autoTriageHeaderPill" hidden>Auto-Triage ON</span>
     <span class="badge" id="badgeRuntime">Checking…</span>
   </div>
 </header>
@@ -1430,6 +1656,35 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <button id="stageNotable" type="button" disabled>Stage notable for review</button>
         <button id="runNotable" type="button" class="success" disabled>Stage &amp; Run Live</button>
       </div>
+      <div class="auto-triage-box">
+        <label class="check" style="margin:0;color:#e2e8f0;font-weight:600">
+          <input id="autoTriageToggle" type="checkbox">
+          <span>Auto-triage New notables</span>
+        </label>
+        <div class="auto-triage-grid">
+          <div>
+            <label for="autoTriageInterval">Poll</label>
+            <select id="autoTriageInterval">
+              <option value="300" selected>5 min</option>
+              <option value="600">10 min</option>
+              <option value="900">15 min</option>
+            </select>
+          </div>
+          <div>
+            <label for="autoTriageUrgency">Min urgency</label>
+            <select id="autoTriageUrgency">
+              <option value="medium" selected>Medium+</option>
+              <option value="all">All</option>
+              <option value="high">High+</option>
+            </select>
+          </div>
+          <div>
+            <label for="autoTriageMaxHr">Max/hr</label>
+            <input id="autoTriageMaxHr" type="text" value="10">
+          </div>
+        </div>
+        <div class="muted" id="autoTriageStatusText" style="margin-top:.35rem;font-size:.75rem">Off</div>
+      </div>
       <label for="notableFamily">Alert family</label>
       <select id="notableFamily"><option value="">All alert families</option></select>
       <label>Select notable</label>
@@ -1444,8 +1699,13 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     </div>
 
     <div id="historyPanel" hidden>
-      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem">
+      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;align-items:center">
         <button id="refreshHistory" type="button" class="secondary xs">Refresh list</button>
+        <select id="historyFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
+          <option value="all" selected>All runs</option>
+          <option value="auto">Auto-triaged</option>
+          <option value="manual">Manual</option>
+        </select>
       </div>
       <div class="history-list" id="historyList"><span class="muted">No saved investigations yet.</span></div>
     </div>
@@ -2041,13 +2301,19 @@ async function loadHistory() {
   if (!res.ok) return;
   const data = await res.json();
   const list = byId('historyList');
-  if (!data.jobs.length) {
-    list.innerHTML = '<span class="muted">No saved investigations yet.</span>';
+  const filterVal = (byId('historyFilter') && byId('historyFilter').value) || 'all';
+  const visibleJobs = data.jobs.filter(j => {
+    if (filterVal === 'auto') return !!j.auto_triaged;
+    if (filterVal === 'manual') return !j.auto_triaged;
+    return true;
+  });
+  if (!visibleJobs.length) {
+    list.innerHTML = '<span class="muted">No matching investigations.</span>';
     return;
   }
-  list.innerHTML = data.jobs.map(j =>
+  list.innerHTML = visibleJobs.map(j =>
     '<div class="history-item' + (j.id === jobId ? ' active' : '') + '" data-id="' + escapeHtml(j.id) + '">' +
-    '<span><strong>' + (j.demo ? '[DEMO] ' : '') + escapeHtml(j.label || j.type) + '</strong><br><span class="muted">' + escapeHtml(j.model) + ' · ' + escapeHtml(j.elapsed_seconds) + 's</span></span>' +
+    '<span><strong>' + (j.auto_triaged ? '[AUTO] ' : '') + (j.demo ? '[DEMO] ' : '') + escapeHtml(j.label || j.type) + '</strong><br><span class="muted">' + escapeHtml(j.model) + ' · ' + escapeHtml(j.elapsed_seconds) + 's</span></span>' +
     '<span class="history-actions"><span class="pill ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
     (j.state === 'running' ? '' : '<button class="danger xs delete-run" type="button" data-id="' + escapeHtml(j.id) + '">Delete</button>') +
     '</span></div>'
@@ -2088,6 +2354,51 @@ async function loadHistory() {
   });
 }
 byId('refreshHistory').onclick = loadHistory;
+byId('historyFilter').onchange = loadHistory;
+
+function renderAutoTriage(at) {
+  if (!at) return;
+  byId('autoTriageToggle').checked = !!at.enabled;
+  byId('autoTriageInterval').value = String(at.interval_seconds || 300);
+  byId('autoTriageUrgency').value = String(at.min_urgency || 'medium');
+  byId('autoTriageMaxHr').value = String(at.max_per_hour || 10);
+  byId('autoTriageHeaderPill').hidden = !at.enabled;
+  const runsTxt = at.enabled ? (' · ' + (at.runs_last_hour || 0) + '/' + (at.max_per_hour || 10) + ' this hr') : '';
+  byId('autoTriageStatusText').textContent = (at.last_note || (at.enabled ? 'Enabled' : 'Off')) + runsTxt;
+}
+
+async function loadAutoTriage() {
+  const res = await fetch('/api/auto-triage');
+  if (res.ok) renderAutoTriage(await res.json());
+}
+
+async function saveAutoTriage() {
+  const maxHr = parseInt(byId('autoTriageMaxHr').value, 10);
+  const res = await fetch('/api/auto-triage', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      enabled: byId('autoTriageToggle').checked,
+      interval_seconds: parseInt(byId('autoTriageInterval').value, 10) || 300,
+      min_urgency: byId('autoTriageUrgency').value || 'medium',
+      max_per_hour: Number.isFinite(maxHr) ? maxHr : 10,
+      model: byId('modelSelect').value || 'gemini-4-neon',
+    }),
+  });
+  if (res.ok) renderAutoTriage(await res.json());
+  else {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'Failed to update Auto-Triage settings');
+    await loadAutoTriage();
+  }
+}
+
+byId('autoTriageToggle').onchange = saveAutoTriage;
+byId('autoTriageInterval').onchange = saveAutoTriage;
+byId('autoTriageUrgency').onchange = saveAutoTriage;
+byId('autoTriageMaxHr').onchange = saveAutoTriage;
+loadAutoTriage();
+setInterval(() => { if (byId('autoTriageToggle').checked) loadAutoTriage(); }, 15000);
 
 function applyHealth(h) {
   const sel = byId('modelSelect');
@@ -2299,6 +2610,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/submissions":
                 self.send_json(HTTPStatus.OK, {"jobs": self.app.list_jobs()})
                 return
+            if path == "/api/auto-triage":
+                self.send_json(HTTPStatus.OK, self.app.auto_triage_status())
+                return
             match_events = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/events", path)
             if match_events:
                 since_raw = query.get("since", [self.headers.get("Last-Event-ID", "0")])[0]
@@ -2346,6 +2660,10 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_optional_json_body()
                 health = self.app.switch_environment(str((body or {}).get("environment") or ""))
                 self.send_json(HTTPStatus.OK, health)
+                return
+            if path == "/api/auto-triage":
+                body = self._read_json_body()
+                self.send_json(HTTPStatus.OK, self.app.configure_auto_triage(body))
                 return
             match_start = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/start", path)
             if match_start:

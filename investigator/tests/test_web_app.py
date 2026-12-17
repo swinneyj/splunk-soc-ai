@@ -488,6 +488,40 @@ class WebSubmissionTests(unittest.TestCase):
             finally:
                 app.cleanup()
 
+    def test_auto_triage_filters_new_urgency_and_dedupes_cooldown(self):
+        with TemporaryDirectory() as tmp:
+            app = web.InvestigationWebApp(Path(tmp), environment="lab")
+            try:
+                app._stop_event.set()
+                app._auto_triage_wake.set()
+                app.configure_auto_triage({
+                    "enabled": True,
+                    "interval_seconds": 300,
+                    "min_urgency": "medium",
+                    "cooldown_minutes": 30,
+                    "max_per_hour": 10,
+                    "model": "mock",
+                })
+                sample_notables = [
+                    {"event_id": "evt-low", "status_label": "New", "urgency": "low", "search_name": "Rule A", "src_host": "host-1"},
+                    {"event_id": "evt-closed", "status_label": "Closed", "urgency": "high", "search_name": "Rule A", "src_host": "host-1"},
+                    {"event_id": "evt-med", "status_label": "New", "urgency": "medium", "search_name": "Rule A", "src_host": "host-1"},
+                    {"event_id": "evt-dup", "status_label": "New", "urgency": "high", "search_name": "Rule A", "src_host": "host-1"},
+                ]
+                started_jobs = []
+                with patch.object(app, "list_notables", return_value=sample_notables), \
+                     patch.object(app, "start_job", side_effect=lambda jid, **kw: started_jobs.append((jid, kw))):
+                    first_jid = app.run_auto_triage_tick()
+                    self.assertIsNotNone(first_jid)
+                    self.assertTrue(app.jobs[first_jid].auto_triaged)
+                    self.assertEqual(len(started_jobs), 1)
+                    # Mark finished, next tick should skip evt-dup due to (Rule A, host-1) cooldown
+                    app.jobs[first_jid].state = "completed"
+                    second_jid = app.run_auto_triage_tick()
+                    self.assertIsNone(second_jid)
+            finally:
+                app.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
