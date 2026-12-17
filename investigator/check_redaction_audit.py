@@ -141,7 +141,7 @@ def main() -> int:
         targets = [Path(p) for p in args.files]
     else:
         reports_dir = HERE.parent / "reports"
-        targets = sorted(reports_dir.glob("*.gemini_redacted_audit.json")) if reports_dir.is_dir() else []
+        targets = sorted(reports_dir.rglob("*.gemini_redacted_audit.json")) if reports_dir.is_dir() else []
 
     if not targets:
         print("No .gemini_redacted_audit.json files found in reports/. Run an investigation first or pass a file path.")
