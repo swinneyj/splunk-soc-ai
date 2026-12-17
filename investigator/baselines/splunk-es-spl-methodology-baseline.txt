@@ -1,0 +1,81 @@
+# Splunk ES Investigation & Alert Design Baseline
+**Last Updated:** 2026-12-14  
+**Purpose:** Universal methodology explaining *why* specific SPL patterns are chosen during Splunk ES notable triage, how any analyst or AI model can apply this 4-stage funnel to *any* alert type, and baseline rules for designing/tuning high-signal Correlation Searches.
+
+---
+
+## 1. The 4-Stage Investigation Funnel (Universal Pattern)
+Regardless of what a Correlation Search detects, every triage should follow this exact 4-stage funnel to move from broadest context to deepest proof in under 4 queries:
+
+1. **Stage 1: Rule Health & 30-Day Firing Volume (`index=notable`)**
+   * **Goal:** Determine if the alert is a chronic noise source (tuning problem) or an isolated/rare event (investigation priority).
+   * **Safe Pattern (Zero Dropped Rows):**
+     ```spl
+     index=notable search_name="<Exact Rule Name>" earliest=-30d@d
+     | eval entity_key=coalesce(dest, orig_host, user, src, "unknown")
+     | stats count values(dest) as hosts values(user) as users values(src) as srcs earliest(_time) as first_seen latest(_time) as last_seen by search_name entity_key
+     | convert ctime(first_seen) ctime(last_seen)
+     | sort - count
+     | head 20
+     ```
+   * **Why:** Prevents wasting time deeply investigating a broken rule that has fired hundreds of times on the same service account, while also proving when a rule is healthy and should *not* be over-tuned. Grouping by `search_name` + a `coalesce()` key prevents `stats` from dropping rows when `rule_title`, `user`, or `dest` is null on custom rules.
+
+2. **Stage 2: Primary Datamodel / Index Precedent (7-30 Days)**
+   * **Goal:** Establish whether the target entity (user, host, IP, process) is brand new/anomalous or has long-lived, expected baseline activity.
+   * **Pattern:** Accelerated `| tstats count min(_time) max(_time) values(...) from datamodel=<Primary_DM> where ... earliest=-30d@d by <guaranteed_field>` (or exact known index when CIM doesn't cover the source, e.g., `index=f5_bigip` or `index=nix` `linux_audit`).
+   * **Why:** Immediately separates "short-lived/new" from "long-lived system undergoing routine maintenance" (e.g., proving `AMZNFSX*$` had 5,000+ events over 7 days). Always enrich hosts/IPs with `high_risk_hosts.csv` (`vpr_score, risk_tier, vuln_count`).
+
+3. **Stage 3: Attribution & Session Context (`Authentication` Datamodel / `linux_secure`)**
+   * **Goal:** Answer *who* initiated the activity, *where* they connected from (`src`), *how* they authenticated (`app`), and whether any target account was actually used.
+   * **Pattern:** Tight time window (+/- 20-30 minutes around the alert) using `| tstats ... from datamodel=Authentication.Authentication` (or `index=nix sourcetype="linux_secure"` on Linux).
+   * **Why:** Ties raw system changes back to a real human/service session and source IP without dumping thousands of raw `4624` or SSH events.
+
+4. **Stage 4: Execution / Impact Corroboration (`Endpoint.Processes` or `Network_Traffic`)**
+   * **Goal:** Prove *how* the action was performed (interactive GUI vs. script/malware) and whether any follow-on malicious activity occurred.
+   * **Pattern:** Tight time window using `| tstats ... from datamodel=Endpoint.Processes` (or `Network_Traffic` for network alerts), grouping by `user` + `process_name` and aggregating `values(Processes.process)`.
+   * **Why:** Gives definitive proof for Benign Positive vs. True Positive (e.g., seeing `compmgmt.msc` + smartcard agent vs. `net user` + encoded PowerShell).
+
+---
+
+## 2. SPL Engineering Guardrails (Why We Write Queries This Way)
+Any AI model or analyst writing investigation SPLs in this environment MUST follow these rules:
+
+1. **Never use `index=*`:**
+   * *Why:* Forces search heads to scan every index on disk, causing slow searches, timeouts, and unnecessary cluster load.
+   * *Fix:* Always default to accelerated `| tstats ... from datamodel=...` or the exact known production index (`windows`, `nix`, `f5_bigip`, `[REDACTED_HOST]`, `aws_cloudtrail`, `[REDACTED_HOST]`, `iis`, `tenable`).
+2. **Never put nullable fields in a `stats ... by` clause:**
+   * *Why:* In Splunk, if *any* field listed in `by` is null for an event, `stats` silently drops that event. (Proven live: `IpAddress`/`LogonType` on `4741`/`4743` and `rule_title` on custom `index=notable` events both returned 0 results when placed in `by`.)
+   * *Fix:* Group only by guaranteed-present fields (`search_name`, `host`, `EventCode`, `process_name`) or a `coalesce(..., "unknown")` key, and collect optional fields with `values(...)`.
+3. **Always aggregate for single-page output:**
+   * *Why:* Raw `| table` queries over multi-day windows produce pages of unreadable logs.
+   * *Fix:* Use `stats` / `tstats` with `count`, `min(_time)`, `max(_time)`, `values(...)`, `| convert ctime(...)`, and `| head 20`.
+4. **Verify datamodel field population before filtering or tuning:**
+   * *Why:* CIM mappings vary by sourcetype/TA. In this environment, `All_Changes.src_user` is null for Windows Security events in `Change.All_Changes`. Filtering on `src_user` in an investigation query or a Correlation Search exclusion will silently fail.
+   * *Fix:* Inspect `values()` output first, and scope exclusions on populated fields (e.g., `user` + `dest`) or extract the actor from raw XML drill-downs.
+5. **Respect timestamp resolution (`_time` vs. raw `SystemTime`):**
+   * *Why:* `tstats` stores `_time` at 1-second resolution. Events occurring milliseconds apart in the same second produce `delta = 0`, which can mask the true chronological order (e.g., Delete -> Create looking like Create -> Delete).
+   * *Fix:* Always check raw XML `SystemTime` when `delta = 0` or sub-second sequencing matters.
+6. **Coalesce modern and legacy drill-down fields in `| rest` exports:**
+   * *Why:* Modern Splunk ES stores drill-downs in the plural JSON array `action.notable.param.drilldown_searches`, while older OOTB rules use `action.notable.param.drilldown_search`.
+   * *Fix:* Always use `coalesce('action.notable.param.drilldown_searches', 'action.notable.param.drilldown_search', "none")`.
+
+---
+
+## 3. Applying This Baseline to ANY Alert Type
+
+| Security Domain | Stage 2: Primary Datamodel / Index | Stage 3: Attribution | Stage 4: Corroboration |
+|:---|:---|:---|:---|
+| **Identity / Access** | `Change.All_Changes` | `Authentication.Authentication` | `Endpoint.Processes` |
+| **Windows Endpoint** | `Endpoint.Processes` / `index=windows` | `Authentication.Authentication` | `Network_Traffic.All_Traffic` |
+| **Linux Endpoint / Auditd** | `index=nix` (`linux_audit` by `audit_id`) | `index=nix` (`linux_secure`) | `high_risk_hosts.csv` + `Network_Traffic` |
+| **F5 APM / Network** | `index=f5_bigip` / `Network_Traffic` | `session_id` / `src_ip` / `Authentication` | Raw failure reason / `Endpoint.Processes` |
+| **Cloud / AWS** | `index=aws_cloudtrail` | `userIdentity.arn` / `sourceIPAddress` | Target resource / `activity_origin` |
+
+---
+
+## 4. Baseline Principles for Building & Tuning Correlation Searches
+1. **Use `tstats` + `summariesonly` on CIM datamodels** wherever possible for speed and scalability.
+2. **Guard against 0-second / inverted-sequence edge cases:** Use `delta > 0` (not `delta >= 0`) unless sub-second pairs are explicitly desired and verified.
+3. **Keep exclusions narrow and multi-dimensional:** Combine at least two populated fields (e.g., `NOT (user="AMZNFSX*$" dest="*.[REDACTED_HOST]")`).
+4. **Never tune out high-signal benign positives:** If a rule fires accurately on a rare admin action (1-2 hits/month), close as *Benign Positive* and leave the rule intact. Only tune *False Positives* (logic bugs) or high-volume recurring noise.
+5. **Always backtest tuned SPL over 7-30 days ad-hoc before saving** — and never leave hardcoded `earliest`/`latest` epochs or single-host test filters in production SPL.

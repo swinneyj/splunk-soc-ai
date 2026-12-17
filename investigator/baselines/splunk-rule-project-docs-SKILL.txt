@@ -1,0 +1,52 @@
+---
+name: splunk-rule-project-docs
+description: Create or update standardized Gemini Enterprise Project documentation (runbooks) for a Splunk Enterprise Security Correlation Search after investigating and/or tuning its notables. Use when: the user asks to document a Correlation Search, its drill-down search logic, and the investigation SPLs used during triage; wants a reusable project runbook for future alerts of the same rule type; or asks to capture tuning changes and benign precedents into project docs.
+---
+
+# Splunk ES: Create Rule Project Documentation
+
+## When to Use
+- After completing a Splunk ES notable investigation (and any SPL tuning) when the user wants a persistent project runbook for future triage of the same Correlation Search.
+- When updating an existing rule runbook with newly discovered benign precedents, tuning changes, or refined SPLs.
+
+## Core Standards (Mandatory)
+1. **Targeted, Single-Page SPLs Only:**
+   - **Never** include `index=*` in documented SPLs.
+   - Prefer accelerated `| tstats ... from datamodel=...` queries (`Change`, `Authentication`, `Endpoint.Processes`, `Network_Traffic`) or exact known production indexes (`windows`, `nix`, `f5_bigip`, `[REDACTED_HOST]`, `aws_cloudtrail`, `[REDACTED_HOST]`).
+   - Always aggregate with `stats` / `tstats` (`count`, `min(_time)`, `max(_time)`, `values(...)`) and cap noisy outputs with `| head 20`.
+   - **Do not put nullable fields** (e.g., `IpAddress`, `LogonType`, `NewProcessName`, `rule_title`) in a `stats ... by` clause -- aggregate them with `values()` or wrap in `coalesce(..., "unknown")` so rows aren't silently dropped.
+   - Verify datamodel field population from the actual investigation (e.g., note when `All_Changes.src_user` is null for a given sourcetype so future exclusions don't fail silently).
+2. **Explicit "Why This Query" & AI Decision Logic:**
+   - Under every documented investigation SPL, include a **"Why This Query Was Chosen"** bullet and an **"AI Decision Logic"** bullet so another analyst or AI model can follow the exact same reasoning without guessing.
+3. **Data-Handling & Redaction:**
+   - Replace case-specific entities in reusable SPL templates with explicit `<placeholders>` (e.g., `<dest_host>`, `<target_user>`, `<actor_user>`, `<MM/DD/YYYY:HH:MM:SS>`).
+   - Keep benign precedents focused on durable patterns (service-account naming conventions, EventID sequences, process signatures) rather than unnecessary personal identifiers or raw IPs.
+
+## Required Runbook Structure
+Generate a single Markdown/text document named `<slugified-rule-name>.txt` (or `.md` if requested) containing these 6 sections in order:
+
+1. **Header & Metadata**
+   - Correlation Search name, last updated date, Security Domain, Severity/Risk Score, and MITRE/CIS/NIST annotations.
+2. **Rule Intent**
+   - 2-3 sentences explaining the threat behavior the rule detects.
+3. **Correlation Search SPL (Current / Tuned)**
+   - Full drop-in SPL block.
+   - Bullet summary of any tuning applied (what changed, *why* it misfired, and any datamodel gotchas).
+4. **Drill-Down Search Logic**
+   - Exact drill-down SPL from the Correlation Search (check both `action.notable.param.drilldown_searches` and `action.notable.param.drilldown_search`).
+   - Practical "How to Read" checklist: relevant EventIDs, timestamp/sequencing gotchas (e.g., sub-second `SystemTime` vs. 1-second `_time`), and key raw fields to extract for pivoting.
+5. **Standardized Investigation SPLs (With Rationale)**
+   - Numbered, copy-pasteable SPLs ordered from broadest context to deepest verification, each with **Why This Query Was Chosen** and **AI Decision Logic**:
+     1. 30-day rule health & firing volume (`index=notable`, grouped by `search_name` / `coalesce` key)
+     2. Historical precedent for the target entity (`tstats` on primary datamodel or exact index + `high_risk_hosts.csv`)
+     3. Authentication / session attribution (`Authentication` datamodel or `linux_secure`)
+     4. Endpoint / process / network corroboration (`Endpoint.Processes` or `Network_Traffic`)
+6. **Verdict Matrix & Known Benign Precedents**
+   - Decision table mapping observed patterns -> Splunk ES **Status**, **Disposition**, and **Tune? (Yes/No)**.
+   - Short list of confirmed benign patterns seen in this environment.
+
+## Execution Workflow
+1. **Gather inputs from the current investigation:** Correlation Search SPL, drill-down SPL, raw event quirks discovered, SPLs that actually returned clean signal (discard broken/empty drafts), tuning applied, and final verdicts.
+2. **Sanitize & parameterize:** Convert case-specific SPLs into `<placeholder>` templates while preserving exact datamodel/nodename/field names verified in the live environment.
+3. **Validate every SPL mentally before outputting:** Check for `index=*`, nullable `by` fields, unescaped quotes, and missing `earliest`/`latest` bounds.
+4. **Deliver as a downloadable `.txt` file** ready for upload into the Gemini Enterprise Project.

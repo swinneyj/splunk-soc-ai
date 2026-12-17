@@ -901,6 +901,18 @@ def render_standardized_runbook(
     return "\n".join(f"{banner}\n{title}\n{banner}\n{body}\n" for title, body in sections)
 
 
+BASELINES_DIR = HERE / "baselines"
+
+
+def _copy_baseline_docs(folder: Path) -> None:
+    if not BASELINES_DIR.is_dir():
+        return
+    for src in BASELINES_DIR.glob("*.txt"):
+        dst = folder / src.name
+        if not dst.is_file():
+            shutil.copy2(src, dst)
+
+
 def ensure_generated_playbook(
     search_name: str,
     saved_search: str = "",
@@ -920,6 +932,7 @@ def ensure_generated_playbook(
     runbook_path = folder / f"{rule_slug}.txt"
     contract = folder / "playbook.json"
     if contract.is_file():
+        _copy_baseline_docs(folder)
         if not runbook_path.is_file():
             runbook_path.write_text(
                 render_standardized_runbook(name, saved_search, schedule_context, drilldown_search),
@@ -984,6 +997,7 @@ def ensure_generated_playbook(
         "generation_source": "local saved-search metadata and selected notable; not a Splunk modification",
     }
     contract.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _copy_baseline_docs(folder)
     if not runbook_path.is_file():
         runbook_path.write_text(
             render_standardized_runbook(name, saved_search, schedule_context, drilldown_search),

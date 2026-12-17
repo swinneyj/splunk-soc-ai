@@ -470,6 +470,7 @@ def resolve_playbook_contract(
     *,
     saved_search: str = "",
     schedule_context: str = "",
+    drilldown_search: str = "",
 ) -> Path:
     """Route to a matching contract or create a local conservative contract for a new rule."""
     search_name = runner.first_value(notable, "search_name", "rule_name")
@@ -492,7 +493,10 @@ def resolve_playbook_contract(
     if len(matches) == 1:
         return matches[0]
     if not matches:
-        generated = runner.ensure_generated_playbook(search_name, saved_search, schedule_context)
+        kwargs = {"drilldown_search": drilldown_search} if drilldown_search else {}
+        generated = runner.ensure_generated_playbook(
+            search_name, saved_search, schedule_context, **kwargs
+        )
         print(f"[runner] Generated local playbook contract: {generated.parent}", flush=True)
         return generated
     raise RuntimeError(f"Multiple executable playbooks match '{search_name}'; refine their match_rules.")
@@ -522,6 +526,10 @@ def select_and_persist_investigation(
             f"Schedule: {runner.first_value(definition, 'cron_schedule') or 'not reported'}; "
             f"dispatch earliest: {runner.first_value(definition, 'dispatch.earliest_time') or 'not reported'}; "
             f"dispatch latest: {runner.first_value(definition, 'dispatch.latest_time') or 'not reported'}."
+        ),
+        drilldown_search=(
+            runner.first_value(definition, "action.notable.param.drilldown_search")
+            or runner.first_value(notable, "drilldown_search")
         ),
     )
     playbook = service.load_playbook(selected_contract)

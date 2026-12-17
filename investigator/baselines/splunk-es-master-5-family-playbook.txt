@@ -1,0 +1,186 @@
+# Splunk ES Master 5-Family Investigation Playbook
+**Last Updated:** 2026-12-14  
+**Scope:** All 70 Active Splunk ES Correlation Searches (`splunk_active_rules.csv`)  
+**Purpose:** Universal, AI-ready triage baseline mapping every active alert in this environment into 5 standardized investigation families with single-page, no-`index=*` SPL templates, `high_risk_hosts.csv` risk enrichment, and explicit decision logic.
+
+---
+
+## 1. Environment Inventory (Grounded in Active Ruleset)
+* **Total Active Rules:** 70 (`threat`: 35, `endpoint`: 15, `access`: 10, `network`: 7, `audit`: 1, `configuration`: 1, `identity`: 1)
+* **Known Production Indexes:**
+  * `index=windows` (also `wineventlog`, `msad`) -> `XmlWinEventLog`, `XmlWinEventLog:Security`, `XmlWinEventLog:Microsoft-Windows-Sysmon/Operational`
+  * `index=nix` -> `linux_audit`, `linux_secure`, `syslog`, `bash_history`, `microsoft_defender*`
+  * `index=f5_bigip` -> `f5:bigip:apm:syslog`, `f5:bigip:syslog`
+  * `index=[REDACTED_HOST]` -> `[REDACTED_HOST]:netscaler:syslog`, `[REDACTED_HOST]:netscaler:appfw`
+  * `index=aws_cloudtrail` -> `aws:cloudtrail` (and `index=aws_cnap_example` -> `aws:cw:route53`)
+  * `index=[REDACTED_HOST]` -> `pingfederate`
+  * `index=iis` -> `ms:iis:auto` | `index=tenable` -> `tenable:sc:vuln`
+* **Primary CIM Datamodels:** `Change.All_Changes`, `Authentication.Authentication`, `Endpoint.Processes`, `Network_Traffic.All_Traffic`
+* **Standard Asset Enrichment Lookup (used in 48/70 rules):**
+  * By Hostname: `| lookup high_risk_hosts.csv dnsName AS dest OUTPUT vpr_score, risk_tier, vuln_count`
+  * By IP: `| lookup high_risk_hosts.csv ip AS src OUTPUT vpr_score, risk_tier, vuln_count`
+* **Known CIM Gotcha:** `All_Changes.src_user` is unpopulated (null) for Windows Security events in `Change.All_Changes`. Never filter or exclude solely on `src_user` in `Change` queries; pivot to raw XML `SubjectUserName` or scope on `user` + `dest`.
+
+---
+
+## 2. Mandatory SPL Engineering Guardrails (For Analysts & AI)
+1. **No `index=*` scans:** Always use accelerated `| tstats ... from datamodel=...` or the exact index from Section 1.
+2. **Single-page aggregated output:** Always use `stats` / `tstats` (`count`, `min(_time)`, `max(_time)`, `values(...)`) + `| convert ctime(...)` + `| head 20`.
+3. **Never put nullable fields in `stats ... by`:** Put optional fields (`IpAddress`, `LogonType`, `CommandLine`, `GroupName`) inside `values(...)` so Splunk does not silently drop rows.
+4. **Always run Stage 1 (Rule Health) first:** Check 30-day `index=notable` volume before deep-diving to distinguish isolated alerts from systemic noise.
+5. **Check sub-second `SystemTime` when `delta = 0`:** `tstats` evaluates `_time` at 1-second resolution; verify raw XML `SystemTime` for same-second event pairs.
+
+---
+
+## 3. Universal Stage 1 Query (Run First for ANY Alert)
+```spl
+index=notable search_name="<Exact Rule Name>" earliest=-30d@d
+| stats count values(dest) as hosts values(src) as srcs earliest(_time) as first_seen latest(_time) as last_seen by user
+| convert ctime(first_seen) ctime(last_seen)
+| sort - count
+| head 20
+```
+* **Why Chosen:** Immediately establishes whether the alert is a one-off investigation or a recurring noise source requiring rule tuning.
+
+---
+
+## FAMILY 1: F5 APM Certificate & Policy Bursts (40.6% of Monthly Volume)
+* **Key Rules:** `Threat - F5 APM Individual Certificate or Policy Rejection Burst - Rule` (34/30d), `Threat - F5 APM Systemic Certificate or Policy Rejection Burst - Rule` (9/30d), `Threat - F5 VPN/APM repeated client-certificate denial abuse - Rule`
+* **Index / Sourcetype:** `index=f5_bigip sourcetype="f5:bigip:apm:syslog"`
+* **Primary Pivot Keys:** `src` (client IP), `session_id`, `access_profile`, `event_id` (`014902b8`, `01490146`, `01490500`, `01490102`)
+
+### Stage 2: 7-Day Source IP & Access Profile Precedent
+```spl
+index=f5_bigip sourcetype="f5:bigip:apm:syslog" "<src_ip>" earliest=-7d@d latest=now
+| rex field=_raw ":\s(?<event_id>01[0-9A-Fa-f]{6}):\d+:"
+| rex field=_raw ":\d+:\s+(?<access_profile>/Common/[^:]+):Common:(?<session_id>[0-9A-Fa-f]+):"
+| stats count dc(session_id) as sessions earliest(_time) as first_seen latest(_time) as last_seen values(event_id) as event_ids by access_profile
+| convert ctime(first_seen) ctime(last_seen)
+| sort - count
+| head 20
+```
+### Stage 3 & 4: Raw Rejection / OCSP Reason Breakdown (Tight Window)
+```spl
+index=f5_bigip sourcetype="f5:bigip:apm:syslog" "<src_ip>" (014902b8 OR 01490146 OR 01490102) earliest="<MM/DD/YYYY:HH:MM:SS>" latest="<MM/DD/YYYY:HH:MM:SS>"
+| rex field=_raw ":\d+:\s+(?<access_profile>/Common/[^:]+):Common:(?<session_id>[0-9A-Fa-f]+):(?:\s+(?<message>.*))?$"
+| stats count dc(session_id) as sessions earliest(_time) as first_seen latest(_time) as last_seen by access_profile message
+| convert ctime(first_seen) ctime(last_seen)
+| sort - count
+| head 20
+```
+* **AI Decision Logic:**
+  * `OCSP Validation Failure` / `affiliationChanged` across >=5 sources = **Systemic OCSP/PKI outage** (Benign/Operational).
+  * Single `src_ip` with `ocsp_only=1` or `Client Cert Inspection (fallback)` retry loop = **Expired/revoked CAC or misconfigured client** (Benign Positive).
+  * `keyCompromise` cert status or external non-DoD IP hammering multiple profiles = **Escalate / True Positive**.
+
+---
+
+## FAMILY 2: Windows Endpoint (37.7% of Monthly Volume)
+* **Key Rules:** `Endpoint - Suspicious LotL Process Outbound Connection - Rule` (25/30d), `Endpoint - Windows Service Created in Suspicious Path - Rule` (10/30d), `Endpoint - Windows LSASS Memory Credential Dumping - Rule` (2/30d), `Endpoint - Windows Volume Shadow Copy Deletion or Recovery Tampering - Rule` (2/30d), `Threat - Registry Hive Dump - Rule` (1/30d), `Endpoint - Git Unexpected Child Process - Rule` (1/30d), `Threat - PowerShell In-Memory Execution - Rule`
+* **Index / Datamodels:** `index=windows` (`XmlWinEventLog`, `*sysmon*`), `Endpoint.Processes`, `Authentication.Authentication`, `Network_Traffic.All_Traffic`
+* **Primary Pivot Keys:** `dest`, `user`, `ParentProcessName`, `CommandLine`, `EventCode` (`1, 3, 10, 4688, 4104, 7045, 4697`)
+
+### Stage 2: Host Risk & 7-Day Process Precedent (`tstats`)
+```spl
+| tstats count min(_time) as first_seen max(_time) as last_seen
+    values(Processes.parent_process_name) as parents
+    values(Processes.process) as cmds
+    from datamodel=Endpoint.Processes
+    where Processes.dest="<dest_host>*" Processes.process_name="<process_name>"
+    earliest=-7d@d latest=now
+    by Processes.dest Processes.user Processes.process_name
+| rename Processes.dest as dest
+| lookup high_risk_hosts.csv dnsName AS dest OUTPUT vpr_score, risk_tier, vuln_count
+| convert ctime(first_seen) ctime(last_seen)
+| head 20
+```
+### Stage 3: Actor Session Attribution (`Authentication` DM)
+```spl
+| tstats count min(_time) as first_seen max(_time) as last_seen
+    values(Authentication.src) as src_ips values(Authentication.action) as actions values(Authentication.app) as apps
+    from datamodel=Authentication.Authentication
+    where Authentication.dest="<dest_host>*" Authentication.user="*<actor_user>*"
+    earliest="<MM/DD/YYYY:HH:MM:SS>" latest="<MM/DD/YYYY:HH:MM:SS>"
+    by Authentication.dest Authentication.user
+| convert ctime(first_seen) ctime(last_seen)
+```
+### Stage 4: Outbound Network Corroboration (`Network_Traffic` DM)
+```spl
+| tstats count sum(All_Traffic.bytes_out) as bytes_out min(_time) as first_seen max(_time) as last_seen
+    values(All_Traffic.dest_port) as dest_ports values(All_Traffic.action) as actions
+    from datamodel=Network_Traffic.All_Traffic
+    where All_Traffic.src="<dest_host_or_ip>*"
+    earliest="<MM/DD/YYYY:HH:MM:SS>" latest="<MM/DD/YYYY:HH:MM:SS>"
+    by All_Traffic.src All_Traffic.dest
+| convert ctime(first_seen) ctime(last_seen)
+| sort - count
+| head 20
+```
+* **AI Decision Logic:**
+  * Known scheduled task (`svchost.exe -k netsvcs -p -s schedule`) running approved internal scripts (e.g., `d:\scripts\dirlist\dirlist.ps1` on `[REDACTED_HOST]`) or `.am`/`.da` admin from internal IP with no external C2 = **Benign Positive** (or scoped tuning if high-volume).
+  * **Never over-tune** rare critical rules (`LSASS Dump`, `VSS Deletion`, `Registry Hive Dump`, `DnsAdmins`).
+
+---
+
+## FAMILY 3: Linux Endpoint & Auditd (15.1% of Monthly Volume)
+* **Key Rules:** `Endpoint - Linux CI/CD Runner Memory Dumping - Rule` (12/30d), `Threat - Linux Auditd Find Ssh Private Keys - Rule` (3/30d), `Endpoint - Linux Possible ssh Key File Creation - Rule` (1/30d), `Threat - Alert - Linux Cron Modification & Persistence (T1053.003) - Rule`, `Endpoint - Linux NOPASSWD Entry In Sudoers File - Rule`
+* **Index / Sourcetypes:** `index=nix` (`linux_audit`, `linux_secure`, `microsoft_defender*`)
+* **Primary Pivot Keys:** `host`/`node`, `audit_id`, `auid`/`uid`, `exe`, `comm`, `file_path`
+
+### Stage 2: Reconstruct Full Auditd Event by `audit_id`
+```spl
+index=nix sourcetype="linux_audit" host="<dest_host>" "<audit_id>" earliest="<MM/DD/YYYY:HH:MM:SS>" latest="<MM/DD/YYYY:HH:MM:SS>"
+| stats count earliest(_time) as first_seen latest(_time) as last_seen
+    values(type) as record_types values(exe) as exes values(comm) as comms
+    values(name) as paths values(auid) as auids values(uid) as uids
+    values(a0) as a0 values(a1) as a1 values(a2) as a2 by host
+| lookup high_risk_hosts.csv dnsName AS host OUTPUT vpr_score, risk_tier, vuln_count
+| convert ctime(first_seen) ctime(last_seen)
+```
+### Stage 3 & 4: SSH Session Attribution (`linux_secure`)
+```spl
+index=nix sourcetype="linux_secure" host="<dest_host>" ("Accepted" OR "session opened") earliest="<MM/DD/YYYY:HH:MM:SS>" latest="<MM/DD/YYYY:HH:MM:SS>"
+| rex field=_raw "from (?<src_ip>\d{1,3}(?:\.\d{1,3}){3})"
+| stats count earliest(_time) as first_seen latest(_time) as last_seen values(src_ip) as src_ips values(process) as procs by host user
+| convert ctime(first_seen) ctime(last_seen)
+| head 20
+```
+* **AI Decision Logic:**
+  * Check if actor/context matches known automation (`patchadm`, `ansible_svc`, `puppet`, `gitlab-runner`, `cloud-init`, `sshd`) or known scanner IPs (`172.22.10.*`, `172.22.20.*`).
+  * Interactive non-automation user running `gcore`/`gdb`/`strace` on `/proc/*/mem` or searching `id_rsa` outside CI/CD = **True Positive / Escalate**.
+
+---
+
+## FAMILY 4: Identity & Access (5.7% of Monthly Volume)
+* **Key Rules:** `Access - Short-lived Account Detected - Rule` (6/30d - *Already Tuned & Documented*), `Access - Detected: Cleartext/Insecure Authentication - Rule`, `Access - SSO Brute Force Success - PingFederate - Rule`, `Access - SOC - Linux Scanuser detection - Rule`, `Access - DET - Kerberoasting - Anomalous TGS Requests - Rule`
+* **Datamodels / Indexes:** `Change.All_Changes`, `Authentication.Authentication`, `index=[REDACTED_HOST]` (`pingfederate`), `index=windows` (`EventCode=4769`)
+* **Standard Flow:** Follow `access-short-lived-account-detected.txt` (Stage 1: 30d `notable` -> Stage 2: 30d `Change` DM -> Stage 3: `Authentication` DM -> Stage 4: `Endpoint.Processes`).
+
+---
+
+## FAMILY 5: Network & Cloud (Baseline / 0% Last 30d)
+* **Key Rules:** `Access - DET - AWS IAM Persistence or Privilege Change - Rule`, `Audit Logging Disabled or Modified`, `Public Bucket / Storage Exposure`, `Security Tooling Disabled`, `Network - [REDACTED_HOST] NetScaler WAF Block Fired - Rule`, `Threat - [REDACTED_HOST] NetScaler DTLS Exploitation Corroboration (CVE-2026-88772) - Rule`
+* **Indexes / Sourcetypes:** `index=aws_cloudtrail` (`aws:cloudtrail`), `index=[REDACTED_HOST]` (`[REDACTED_HOST]:netscaler:appfw`, `[REDACTED_HOST]:netscaler:syslog`)
+
+### Stage 2: AWS CloudTrail Actor & Origin Summary
+```spl
+index=aws_cloudtrail sourcetype="aws:cloudtrail" "<actor_or_account>" earliest=-7d@d latest=now
+| stats count earliest(_time) as first_seen latest(_time) as last_seen
+    values(eventName) as actions values(sourceIPAddress) as src_ips values(userAgent) as user_agents values(errorCode) as errors
+    by recipientAccountId userIdentity.arn
+| convert ctime(first_seen) ctime(last_seen)
+| sort - count
+| head 20
+```
+* **AI Decision Logic:** Verify `activity_origin` (`cloudformation`, `terraform`, `nta-terrarunner`) vs. `interactive_browser` / `aws_cli` from unexpected IP; for [REDACTED_HOST] WAF, check if `src_ip` is an internal scanner (`172.22.10.*`, `[REDACTED_IP]`, `[REDACTED_IP]`).
+
+---
+
+## 4. Ruleset Audit Findings & Immediate Quick Wins
+1. **CRITICAL BUG FOUND — `Endpoint - Windows Service Created in Suspicious Path - Rule` (10 alerts / 30d):**
+   * The production SPL currently contains a **hardcoded epoch time range** (`earliest=1796378400 latest=1796464800`) AND a **hardcoded test filter** at the bottom (`| search dest="[REDACTED_HOST]"`).
+   * **Impact:** This rule is completely blind to all other Windows hosts and is re-alerting on the same historical window on `[REDACTED_HOST]`. Remove both lines immediately and backtest.
+2. **66 of 70 Active Rules Have Blank `drilldown_search` Fields:**
+   * Adding targeted, single-page drill-down searches to your top 5 firing rules (F5 APM Individual/Systemic, LotL Outbound, Linux CI/CD Memory Dumping, Windows Service Created) will immediately cut analyst triage time.
+3. **Zero `index=*` Violations:**
+   * All 70 active Correlation Searches properly target specific indexes or CIM datamodels.
