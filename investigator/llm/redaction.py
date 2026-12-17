@@ -71,7 +71,8 @@ _SYSTEM_USER_ALLOWLIST = {
     "mail", "operator", "games", "ftp", "sshd", "dbus", "polkitd",
     "chrony", "postfix", "rpc", "ntp", "systemd-network", "systemd-resolve",
     "tss", "cockpit-ws", "nobody4", "noaccess", "n/a", "-",
-    "user", "false", "true",
+    "user", "host", "hosts", "hostname", "ip", "edipi", "email", "secret", "mac", "other",
+    "false", "true", "local", "splunk", "server", "client",
 }
 
 

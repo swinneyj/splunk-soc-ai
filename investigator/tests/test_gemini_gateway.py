@@ -136,6 +136,14 @@ class RedactionTests(unittest.TestCase):
             self.assertIn(decision.action, {"query", "conclude"})
             session.close()
 
+    def test_does_not_intern_token_type_words_like_host_as_user(self):
+        vault = TokenVault("inv-no-host-as-user")
+        payload = {"host": "abc12.test.box.com", "user": "host", "_raw": "for user host on abc12.test.box.com"}
+        redacted = redact_payload(payload, vault)
+        blob = json.dumps(redacted)
+        self.assertIn("[HOST_1]", blob)
+        self.assertNotIn("USER_", blob)
+
 
 class QueryPolicyTests(unittest.TestCase):
     def test_blocks_writes_and_unbounded_index(self):
