@@ -892,6 +892,11 @@ def main() -> int:
         "splunk_connected": splunk_is_connected,
         "splunk_target": profile.display_name,
     }
+    if isinstance(planner_context.get("notable"), dict):
+        planner_context["notable"] = {
+            k: v for k, v in planner_context["notable"].items()
+            if k not in {"comment", "disposition_label"}
+        }
 
     run_autonomous_turns(
         investigation_id,

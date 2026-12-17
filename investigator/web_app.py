@@ -613,7 +613,7 @@ class InvestigationWebApp:
             '| eval _notable_status=coalesce(status_label, event_status, status) '
             + where_clause
             + '| table _time event_id rule_name rule_title title search_name description rule_description '
-            'status status_label owner urgency host orig_host src src_host dest dest_host dvc user '
+            'status status_label disposition_label comment owner urgency host orig_host src src_host dest dest_host dvc user '
             'process_name alert_destination destinationips orig_sid orig_rid sid rid drilldown_search '
             'drilldown_earliest drilldown_latest drilldown_url * '
             '| sort 0 - _time event_id | head 100',
@@ -1244,6 +1244,15 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .progress{height:1rem;background:#0b1220;border:1px solid var(--border);border-radius:999px;overflow:hidden}
 .token-bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;margin:-.15rem 0 .65rem;padding:.35rem .6rem;background:#0b1220;border:1px solid var(--border);border-radius:6px;font-size:.76rem;color:var(--muted);font-family:Consolas,ui-monospace,monospace}
 .token-bar strong{color:#e2e8f0}
+.compare-card{margin-top:.85rem;padding:.85rem;border-radius:8px;border:1px solid #1e3a5f;background:rgba(15,23,42,.75)}
+.compare-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.6rem}
+.compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:.75rem}
+@media(max-width:780px){.compare-grid{grid-template-columns:1fr}}
+.compare-col{background:#0b1220;border:1px solid var(--border);border-radius:6px;padding:.65rem}
+.compare-col h4{margin:0 0 .45rem;font-size:.82rem;color:#cbd5e1}
+.pill.match{background:rgba(6,95,70,.35);color:#6ee7b7;border:1px solid #047857}
+.pill.diff{background:rgba(120,53,15,.35);color:#fde68a;border:1px solid #92400e}
+.pill.compare{background:rgba(7,89,133,.35);color:#7dd3fc;border:1px solid #0369a1}
 .progress>div{height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8);color:#04121f;font-size:.73rem;font-weight:700;text-align:center;line-height:1rem;transition:width .25s ease}
 .progress>div.done{background:linear-gradient(90deg,#059669,#34d399)}
 .progress>div.fail{background:linear-gradient(90deg,#be123c,#fb7185);color:#fff}
@@ -1438,6 +1447,24 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       </div>
       <label>Tuning recommendation</label>
       <pre class="box" id="tuningRec"></pre>
+      <div class="compare-card" id="closureComparisonCard" hidden>
+        <div class="compare-head">
+          <h3 style="margin:0;color:#93c5fd">Prior Analyst Closure vs. Investigator</h3>
+          <span class="pill compare" id="compareMatchPill">COMPARE</span>
+        </div>
+        <div class="compare-grid">
+          <div class="compare-col">
+            <h4>Prior Analyst Closure (Splunk ES)</h4>
+            <div class="muted" id="priorClosureMeta" style="margin-bottom:.4rem"></div>
+            <pre class="box" id="priorClosureComment" style="max-height:10rem;margin:0"></pre>
+          </div>
+          <div class="compare-col">
+            <h4>Autonomous Investigator</h4>
+            <div class="muted" id="aiClosureMeta" style="margin-bottom:.4rem"></div>
+            <pre class="box" id="aiClosureNote" style="max-height:10rem;margin:0"></pre>
+          </div>
+        </div>
+      </div>
     </div>
 
     <details>
@@ -1621,14 +1648,14 @@ function renderStatus(data) {
   }
 
   if (data.assessment) {
-    renderAssessment(data.assessment, data.report_path);
+    renderAssessment(data.assessment, data.report_path, data.submission);
   } else {
     byId('assessmentCard').style.display = 'none';
   }
   resultEl.textContent = JSON.stringify(data, null, 2);
 }
 
-function renderAssessment(a, reportPath) {
+function renderAssessment(a, reportPath, submission) {
   byId('assessmentCard').style.display = 'block';
   const items = [
     ['Verdict', a.verdict || '-'],
@@ -1641,6 +1668,46 @@ function renderAssessment(a, reportPath) {
   byId('closureNote').textContent = a.closure_note || '-';
   byId('tuningRec').textContent = a.tuning_recommendation || '-';
   byId('reportPathText').textContent = reportPath ? 'Report: ' + reportPath : '';
+
+  const compCard = byId('closureComparisonCard');
+  const notable = (submission && submission.type === 'notable' && submission.notable) ? submission.notable : null;
+  const priorStatus = notable ? String(notable.status_label || notable.status || '').trim() : '';
+  const priorDisp = notable ? String(notable.disposition_label || '').trim() : '';
+  const priorOwner = notable ? String(notable.owner || '').trim() : '';
+  const priorComment = notable ? String(notable.comment || '').trim() : '';
+  const isClosed = /closed|resolved/i.test(priorStatus) || Boolean(priorDisp) || Boolean(priorComment);
+  if (notable && isClosed) {
+    compCard.hidden = false;
+    byId('priorClosureMeta').textContent =
+      'Status: ' + (priorStatus || '-') +
+      ' · Disposition: ' + (priorDisp || '-') +
+      ' · Owner: ' + (priorOwner || '-');
+    byId('priorClosureComment').textContent = priorComment || '(No analyst closure comment recorded on this notable.)';
+
+    const confPct = a.confidence != null ? Math.round(Number(a.confidence) * 100) + '%' : '-';
+    const aiDisp = String(a.recommended_disposition || '').trim();
+    byId('aiClosureMeta').textContent =
+      'Verdict: ' + (a.verdict || '-') + ' (' + confPct + ')' +
+      ' · Status: ' + (a.recommended_status || '-') +
+      ' · Disposition: ' + (aiDisp || '-');
+    byId('aiClosureNote').textContent = a.closure_note || '-';
+
+    const pill = byId('compareMatchPill');
+    const normPrior = priorDisp.toLowerCase();
+    const normAi = aiDisp.toLowerCase();
+    if (normPrior && normAi && normPrior === normAi) {
+      pill.textContent = 'DISPOSITION MATCH';
+      pill.className = 'pill match';
+    } else if (normPrior && normAi && normAi !== 'undetermined') {
+      pill.textContent = 'DISPOSITION DIFFERS';
+      pill.className = 'pill diff';
+    } else {
+      pill.textContent = 'COMPARE';
+      pill.className = 'pill compare';
+    }
+  } else {
+    compCard.hidden = true;
+  }
 }
 
 function connectStream(id) {
