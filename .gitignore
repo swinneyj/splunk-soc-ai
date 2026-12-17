@@ -6,6 +6,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+reports/
 reports/staging-tmp/
 reports/*.html
 reports/*.json
