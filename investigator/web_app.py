@@ -1250,9 +1250,9 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .kv{background:rgba(15,23,42,.7);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem}
 .kv small{display:block;color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.04em}
 .kv strong{font-size:.9rem;color:#f8fafc}
-.history-list{display:flex;flex-direction:column;gap:.4rem;max-height:14rem;overflow-y:auto}
-.history-item{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:#0b1220;cursor:pointer;font-size:.8rem}.history-actions{display:flex;align-items:center;gap:.4rem;flex-shrink:0}
-.history-item:hover,.history-item.active{border-color:var(--accent);background:#122038}
+.history-list,.notable-list{display:flex;flex-direction:column;gap:.4rem;max-height:12rem;overflow-y:auto}
+.history-item,.notable-item{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:#0b1220;cursor:pointer;font-size:.8rem;text-align:left;width:100%}.history-actions{display:flex;align-items:center;gap:.4rem;flex-shrink:0}
+.history-item:hover,.history-item.active,.notable-item:hover,.notable-item.active{border-color:var(--accent);background:#122038}
 .pill{font-size:.7rem;padding:.12rem .45rem;border-radius:999px;font-weight:700;text-transform:uppercase}
 .pill.running{background:#0369a1;color:#e0f2fe}
 .pill.completed{background:#065f46;color:#d1fae5}
@@ -1334,8 +1334,9 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       </div>
       <label for="notableFamily">Alert family</label>
       <select id="notableFamily"><option value="">All alert families</option></select>
-      <label for="notables">Select notable</label>
-      <select id="notables"><option value="">— click Load —</option></select>
+      <label>Select notable</label>
+      <input type="hidden" id="notables" value="">
+      <div class="notable-list" id="notablesList"><span class="muted">— click Load —</span></div>
       <div id="notableContractBadge" class="muted" style="margin:.4rem 0"></div>
       <pre class="box" id="notableDetails">No notable selected.</pre>
       <details id="sopPreviewWrap" hidden>
@@ -1723,11 +1724,39 @@ function renderNotableOptions() {
   const filtered = rows
     .map((row, i) => ({row, idx: i}))
     .filter(item => !family || (item.row._alert_family || '') === family);
-  byId('notables').innerHTML = filtered.length
-    ? filtered.map(item => '<option value="' + item.idx + '">' + (item.row._contract_registered ? '[READY] ' : '[NEW] ') + escapeHtml(item.row._display_label || item.row._time || '-') + '</option>').join('')
-    : '<option value="">No notables match filter</option>';
-  byId('stageNotable').disabled = !filtered.length;
-  byId('runNotable').disabled = !filtered.length;
+  const listEl = byId('notablesList');
+  if (!filtered.length) {
+    byId('notables').value = '';
+    listEl.innerHTML = '<span class="muted">No notables match filter.</span>';
+    byId('stageNotable').disabled = true;
+    byId('runNotable').disabled = true;
+    showNotable();
+    return;
+  }
+  const currentVal = byId('notables').value;
+  const selectedIdx = filtered.some(item => String(item.idx) === currentVal) ? currentVal : String(filtered[0].idx);
+  byId('notables').value = selectedIdx;
+  listEl.innerHTML = filtered.map(item => {
+    const r = item.row;
+    const active = String(item.idx) === selectedIdx ? ' active' : '';
+    const status = r.status_label || r.status || '';
+    const tag = (r._contract_registered ? '[READY]' : '[NEW]') + (status ? ' [' + escapeHtml(status) + ']' : '');
+    const title = escapeHtml(r._display_title || r.search_name || r.title || '-');
+    const meta = escapeHtml((r._time || '-') + ' · ' + (r._affected_host || r.user || r.dest || 'no entity'));
+    return '<div class="notable-item' + active + '" data-idx="' + item.idx + '">' +
+      '<span style="min-width:0;overflow-wrap:anywhere"><strong>' + tag + ' ' + title + '</strong><br><span class="muted">' + meta + '</span></span>' +
+      '</div>';
+  }).join('');
+  listEl.querySelectorAll('.notable-item').forEach(el => {
+    el.onclick = () => {
+      byId('notables').value = el.dataset.idx;
+      listEl.querySelectorAll('.notable-item').forEach(n => n.classList.remove('active'));
+      el.classList.add('active');
+      showNotable();
+    };
+  });
+  byId('stageNotable').disabled = false;
+  byId('runNotable').disabled = false;
   showNotable();
 }
 
@@ -1781,7 +1810,6 @@ byId('loadNotables').onclick = () => fetchNotables(false);
 byId('refreshNotables').onclick = () => fetchNotables(true);
 byId('notableStatus').onchange = () => fetchNotables(false);
 byId('notableFamily').onchange = renderNotableOptions;
-byId('notables').onchange = showNotable;
 byId('stageNotable').onclick = () => {
   const row = rows[byId('notables').value];
   if (!row) { stageEl.textContent = 'Select a notable first (click Load notables).'; return; }
