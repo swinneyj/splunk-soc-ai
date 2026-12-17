@@ -247,20 +247,42 @@ class GeminiProvider:
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
         url = self.config.request_url()
         style = self.config.resolved_style()
-        body = _request_body(style, self.config.model, system, user)
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            method="POST",
-            headers=_request_headers(self.config),
-        )
-        payload = _read_json(request, self.config)
-        self.last_usage = _extract_usage(payload)
-        text = _extract_text(payload)
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise GeminiError("Gemini returned non-JSON planner output.") from exc
+        current_user = user
+        last_exc: GeminiError | None = None
+        for attempt in range(2):
+            body = _request_body(style, self.config.model, system, current_user)
+            request = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                method="POST",
+                headers=_request_headers(self.config),
+            )
+            payload = _read_json(request, self.config)
+            self.last_usage = _extract_usage(payload)
+            try:
+                text = _extract_text(payload)
+            except GeminiError as exc:
+                last_exc = exc
+                if attempt == 0 and "malformed_function_call" in str(exc):
+                    current_user = (
+                        user
+                        + "\n\nIMPORTANT: Return ONLY a raw JSON object as plain text. "
+                        "Do not emit any function call or tool call."
+                    )
+                    continue
+                raise
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError as exc:
+                last_exc = GeminiError("Gemini returned non-JSON planner output.")
+                if attempt == 0:
+                    current_user = (
+                        user
+                        + "\n\nIMPORTANT: Return ONLY a valid raw JSON object as plain text."
+                    )
+                    continue
+                raise last_exc from exc
+        raise last_exc or GeminiError("Gemini request failed.")
 
     def fetch_context_window(self) -> int | None:
         if self._context_window_checked:

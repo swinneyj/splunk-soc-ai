@@ -503,6 +503,19 @@ class GeminiProviderTests(unittest.TestCase):
         )
         self.assertEqual(_extract_context_window({"inputTokenLimit": 2000000}), 2000000)
 
+    def test_retries_on_malformed_function_call(self):
+        from llm.gemini import GeminiConfig
+
+        responses = [
+            _FakeResponse({"choices": [{"finish_reason": "malformed_function_call", "message": {"content": None}}], "usage": {"prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100}}),
+            _FakeResponse({"choices": [{"finish_reason": "stop", "message": {"content": '{"action":"conclude"}'}}], "usage": {"prompt_tokens": 120, "completion_tokens": 10, "total_tokens": 130}}),
+        ]
+        provider = GeminiProvider(GeminiConfig(api_key="test-key", endpoint_url="https://genai.example.invalid/v1/chat/completions", model="gemini-4-neon-withtools"))
+        with patch("llm.gemini._urlopen", side_effect=responses):
+            out = provider.complete_json("sys", "usr")
+        self.assertEqual(out, {"action": "conclude"})
+        self.assertEqual(provider.last_usage["total_tokens"], 130)
+
 
 if __name__ == "__main__":
     unittest.main()
