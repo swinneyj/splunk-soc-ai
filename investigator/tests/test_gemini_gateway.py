@@ -127,6 +127,8 @@ class RedactionTests(unittest.TestCase):
             session.close()
 
     def test_ignores_empty_or_null_secret_assignments_in_audit_logs(self):
+        from tempfile import TemporaryDirectory
+
         with TemporaryDirectory() as tmp:
             session = InvestigationSession("inv-empty-secret", provider=MockGeminiProvider(), staging_root=Path(tmp))
             timeline = [{"rows": [{"_raw": 'type=SYSCALL key=(null) token="" password=0 empty=""'}]}]
