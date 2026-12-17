@@ -2662,7 +2662,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.OK, health)
                 return
             if path == "/api/auto-triage":
-                body = self._read_json_body()
+                body = self._read_optional_json_body() or {}
                 self.send_json(HTTPStatus.OK, self.app.configure_auto_triage(body))
                 return
             match_start = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/start", path)
