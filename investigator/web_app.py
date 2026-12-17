@@ -1332,7 +1332,7 @@ class InvestigationWebApp:
             notables = self.list_notables(force_refresh=True, status="open")
         except Exception as exc:
             with self.lock:
-                self.auto_triage_last_note = f"Poll error: {str(exc)[:100]}"
+                self.auto_triage_last_note = f"Poll error: {_friendly_splunk_error(str(exc))}"
             return None
         chosen: dict[str, Any] | None = None
         for row in notables:
@@ -1381,6 +1381,36 @@ class InvestigationWebApp:
             wait_seconds = self.auto_triage_interval_seconds if self.auto_triage_enabled else 5
             self._auto_triage_wake.wait(wait_seconds)
             self._auto_triage_wake.clear()
+
+
+def _friendly_splunk_error(raw: str) -> str:
+    """Turn noisy PowerShell/HTTP stack traces into concise, actionable messages."""
+    text = str(raw or "").strip()
+    lowered = text.lower()
+    if "trust relationship for the ssl/tls" in lowered or "secure channel" in lowered:
+        return (
+            "Splunk TLS handshake failed (transient F5/CAC/proxy reset). "
+            "Click Refresh to retry; if it persists, open Splunk Cloud ES once in Edge."
+        )
+    if "timed out" in lowered or "timeout" in lowered:
+        return "Splunk search timed out waiting on Cloud ES. Click Refresh to retry."
+    if "read-host" in lowered or "nonInteractive" in lowered or "noninteractive" in lowered:
+        return (
+            "Splunk username is missing for non-interactive PowerShell. "
+            "Set SPLUNK_CLOUD_USERNAME in .env and restart."
+        )
+    if "401" in lowered or "unauthorized" in lowered or "login failed" in lowered:
+        return "Splunk authentication failed. Check your CAC session or SPLUNK_CLOUD_USERNAME in .env, then retry."
+    if "certificate" in lowered or "cac" in lowered:
+        return "CAC smartcard certificate was not available or needs re-selection. Check your smartcard and click Refresh."
+    # Strip PowerShell CategoryInfo / FullyQualifiedErrorId / tilde lines.
+    cleaned_lines = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("+ ~") or s.startswith("+ CategoryInfo") or s.startswith("+ FullyQualifiedErrorId") or s.startswith("At C:\\"):
+            continue
+        cleaned_lines.append(s)
+    return " ".join(cleaned_lines[:2])[:260] or "Splunk request failed. Click Refresh to retry."
 
 
 def _parse_token_usage_line(line: str) -> dict[str, Any] | None:
@@ -2230,7 +2260,12 @@ async function fetchNotables(force) {
     const status = encodeURIComponent(byId('notableStatus').value || 'open');
     const res = await fetch('/api/notables?status=' + status + (force ? '&refresh=1' : ''));
     const data = await res.json();
-    if (!res.ok) { alert(data.error || 'Failed to load notables'); return; }
+    if (!res.ok) {
+      const msg = data.error || 'Failed to load notables';
+      byId('notablesList').innerHTML = '<span style="color:#fda4af">' + escapeHtml(msg) + '</span>';
+      byId('notableContractBadge').textContent = '';
+      return;
+    }
     rows = data.notables || [];
     const counts = {};
     for (const row of rows) {
@@ -2605,7 +2640,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     self.send_json(HTTPStatus.OK, {"notables": self.app.list_notables(force_refresh=refresh, status=status)})
                 except Exception as exc:
-                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
             if path == "/api/submissions":
                 self.send_json(HTTPStatus.OK, {"jobs": self.app.list_jobs()})

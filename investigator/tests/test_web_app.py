@@ -522,6 +522,19 @@ class WebSubmissionTests(unittest.TestCase):
             finally:
                 app.cleanup()
 
+    def test_friendly_splunk_error_translates_tls_and_strips_powershell_noise(self):
+        tls_err = (
+            "Invoke-WebRequest : The underlying connection was closed: Could not establish trust "
+            "relationship for the SSL/TLS secure channel.\nAt C:\\path\\Invoke-CloudEsSplunkRest.ps1:170\n"
+            "+ CategoryInfo : InvalidOperation\n+ FullyQualifiedErrorId : WebCmdletWebResponseException"
+        )
+        friendly = web._friendly_splunk_error(tls_err)
+        self.assertIn("Splunk TLS handshake failed", friendly)
+        self.assertNotIn("CategoryInfo", friendly)
+
+        other = web._friendly_splunk_error("Custom gateway error\n+ ~~~~~\n+ CategoryInfo : Foo")
+        self.assertEqual(other, "Custom gateway error")
+
 
 if __name__ == "__main__":
     unittest.main()
