@@ -84,7 +84,10 @@ def _build_work_env() -> str:
                 lines.append(f"SPLUNK_CLOUD_USERNAME={user}")
                 lines.append(f"SPLUNK_CLOUD_PASSWORD={pw}")
         else:
+            user = _prompt("SPLUNK_CLOUD_USERNAME (your Splunk ES username)")
             thumb = _prompt("SPLUNK_CLOUD_ES_CAC_THUMBPRINT (optional)")
+            if user:
+                lines.append(f"SPLUNK_CLOUD_USERNAME={user}")
             lines.append(f"SPLUNK_CLOUD_ES_CAC_THUMBPRINT={thumb}")
     elif env_name == "lab":
         url = _prompt("SPLUNK_ENV_A_URL")
