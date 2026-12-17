@@ -15,11 +15,7 @@
     "latest_time_pad_minutes": 5,
     "forbid_inline_iso_time_bounds": true
   },
-  "allowed_indexes": [
-    "notable",
-    "Windows",
-    "nix"
-  ],
+  "allowed_indexes": [],
   "allowed_lookups": [
     "dns_resolution_map_v2.csv",
     "high_risk_hosts.csv"
