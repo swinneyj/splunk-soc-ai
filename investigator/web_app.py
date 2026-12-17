@@ -180,7 +180,7 @@ class InvestigationWebApp:
         self.lock = threading.Lock()
         self._db_lock = threading.Lock()
         self._closed = False
-        self._notables_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._notables_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._contracts_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._bind_history_db()
         self._init_history_db()
@@ -567,7 +567,7 @@ class InvestigationWebApp:
         os.environ["SPLUNK_INVESTIGATOR_ENVIRONMENT"] = name
         self._bind_history_db()
         self._init_history_db()
-        self._notables_cache = None
+        self._notables_cache.clear()
         self._contracts_cache = None
         with self.lock:
             keep = {job_id: job for job_id, job in self.jobs.items() if job.state == "running"}
@@ -576,16 +576,26 @@ class InvestigationWebApp:
         self._load_persisted_jobs()
         return self.health_status()
 
-    def list_notables(self, force_refresh: bool = False) -> list[dict[str, Any]]:
-        """Return recent open Incident Review notables without selecting or changing one."""
+    def list_notables(self, force_refresh: bool = False, status: str = "open") -> list[dict[str, Any]]:
+        """Return recent Incident Review notables (open, closed, or all) without changing them."""
         if not investigator.runner.splunk_connected(self.environment):
             raise ValueError(
                 "Incident Review notables require a Splunk environment. "
-                "Switch Target to Lab Lab or Enterprise Cloud ES (cloudes)."
+                "Switch Target to Splunk R or Splunk D."
             )
+        status_key = (status or "open").strip().lower()
+        if status_key not in {"open", "closed", "all"}:
+            status_key = "open"
         now = time.monotonic()
-        if not force_refresh and self._notables_cache and (now - self._notables_cache[0]) < NOTABLES_CACHE_TTL_SECONDS:
-            return self._notables_cache[1]
+        cached = self._notables_cache.get(status_key)
+        if not force_refresh and cached and (now - cached[0]) < NOTABLES_CACHE_TTL_SECONDS:
+            return cached[1]
+        if status_key == "closed":
+            where_clause = '| where _notable_status IN ("Resolved", "Closed") '
+        elif status_key == "all":
+            where_clause = ""
+        else:
+            where_clause = '| where _notable_status IN ("New", "In Progress") '
         client = investigator.runner.create_splunk_client(
             self.environment, max_rows=investigator.GLOBAL_POLICY["execution_limits"]["max_rows_per_query"]
         )
@@ -597,8 +607,8 @@ class InvestigationWebApp:
             # rule-specific evidence available to the analyst.
             '`notable` | search NOT `suppression` '
             '| eval _notable_status=coalesce(status_label, event_status, status) '
-            '| where _notable_status IN ("New", "In Progress") '
-            '| table _time event_id rule_name rule_title title search_name description rule_description '
+            + where_clause
+            + '| table _time event_id rule_name rule_title title search_name description rule_description '
             'status status_label owner urgency host orig_host src src_host dest dest_host dvc user '
             'process_name alert_destination destinationips orig_sid orig_rid sid rid drilldown_search '
             'drilldown_earliest drilldown_latest drilldown_url * '
@@ -615,19 +625,26 @@ class InvestigationWebApp:
             title = investigator.runner.notable_display_title(row)
             host = investigator.runner.notable_host(row)
             event_id = investigator.runner.first_value(row, "event_id")
-            # Keep the complete event ID in the analyst-visible label: truncating the
-            # suffix can make otherwise distinct correlation-search events ambiguous.
-            identity = event_id if event_id else "no event ID"
+            if "@@notable@@" in event_id:
+                short_id = "#" + event_id.split("@@notable@@")[-1][:8]
+            else:
+                short_id = event_id if event_id else "no-id"
+            raw_time = str(row.get("_time") or "-")
+            short_time = re.sub(r"\.\d+(?:\s+[A-Z]{2,5})?$", "", raw_time).strip()
+            short_title = (title[:42] + "...") if len(title) > 45 else title
             entity = host or investigator.runner.first_value(row, "user", "dest", "src") or "no entity"
+            status_val = investigator.runner.first_value(row, "status_label", "status")
+            status_tag = f"[{status_val}] " if (status_key != "open" and status_val) else ""
             enriched.append({
                 **row,
                 "_display_title": title,
                 "_affected_host": host,
-                "_display_label": f"{row.get('_time') or '-'} — {title} — {entity} — ID {identity}",
+                "_alert_family": search_name or title or "Other",
+                "_display_label": f"{status_tag}{short_time} · {short_title} · {entity} · {short_id}",
                 "_contract_registered": contract is not None,
                 "_playbook_id": contract["playbook_id"] if contract else "",
             })
-        self._notables_cache = (now, enriched)
+        self._notables_cache[status_key] = (now, enriched)
         return enriched
 
     def stage_notable(self, notable: dict[str, Any]) -> str:
@@ -1180,7 +1197,8 @@ main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-c
 .tab{background:var(--panel);color:var(--muted);border:1px solid var(--border);padding:.45rem .5rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.82rem;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tab.active{background:var(--accent-strong);color:#fff;border-color:var(--accent)}
 label{display:block;font-size:.8rem;color:#cbd5e1;margin:.55rem 0 .2rem;font-weight:600}
-textarea,input[type=text],input[type=file],select{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem;font:inherit}
+textarea,input[type=text],input[type=file],select{width:100%;max-width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem;font:inherit}
+select{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 input[type=file]{padding:.35rem .5rem;font-size:.82rem;color:var(--muted)}
 input[type=file]::file-selector-button{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:.35rem .75rem;margin-right:.65rem;cursor:pointer;font-weight:600;font-size:.8rem;transition:background .15s}
 input[type=file]::file-selector-button:hover{background:#1e293b}
@@ -1299,13 +1317,25 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     </div>
 
     <div id="notablePanel" hidden>
-      <p class="muted" style="margin-top:0" id="notableHint">Load recent New / In Progress Incident Review notables from the selected Splunk environment (cached 30s).</p>
-      <div class="btn-row" style="margin-top:.2rem">
-        <button id="loadNotables" type="button">Load notables</button>
-        <button id="refreshNotables" type="button" class="secondary">Force refresh</button>
+      <p class="muted" style="margin-top:0" id="notableHint">Load recent Incident Review notables from the selected Splunk environment (cached 30s).</p>
+      <div class="row" style="margin-bottom:.5rem">
+        <div>
+          <label for="notableStatus" style="margin-top:0">Notable status</label>
+          <select id="notableStatus">
+            <option value="open" selected>Open (New / In Progress)</option>
+            <option value="closed">Closed / Resolved</option>
+            <option value="all">All (Open + Closed)</option>
+          </select>
+        </div>
+        <div style="display:flex;align-items:flex-end;gap:.4rem">
+          <button id="loadNotables" type="button">Load</button>
+          <button id="refreshNotables" type="button" class="secondary">Refresh</button>
+        </div>
       </div>
+      <label for="notableFamily">Alert family</label>
+      <select id="notableFamily"><option value="">All alert families</option></select>
       <label for="notables">Select notable</label>
-      <select id="notables"><option value="">— click Load notables —</option></select>
+      <select id="notables"><option value="">— click Load —</option></select>
       <div id="notableContractBadge" class="muted" style="margin:.4rem 0"></div>
       <pre class="box" id="notableDetails">No notable selected.</pre>
       <details id="sopPreviewWrap" hidden>
@@ -1688,20 +1718,38 @@ byId('stageAndRunBtn').onclick = async () => {
   await stageJob('/api/submissions', adHocPayload(), true);
 };
 
+function renderNotableOptions() {
+  const family = byId('notableFamily').value;
+  const filtered = rows
+    .map((row, i) => ({row, idx: i}))
+    .filter(item => !family || (item.row._alert_family || '') === family);
+  byId('notables').innerHTML = filtered.length
+    ? filtered.map(item => '<option value="' + item.idx + '">' + (item.row._contract_registered ? '[READY] ' : '[NEW] ') + escapeHtml(item.row._display_label || item.row._time || '-') + '</option>').join('')
+    : '<option value="">No notables match filter</option>';
+  byId('stageNotable').disabled = !filtered.length;
+  byId('runNotable').disabled = !filtered.length;
+  showNotable();
+}
+
 async function fetchNotables(force) {
   byId('loadNotables').disabled = true;
   byId('refreshNotables').disabled = true;
   try {
-    const res = await fetch('/api/notables' + (force ? '?refresh=1' : ''));
+    const status = encodeURIComponent(byId('notableStatus').value || 'open');
+    const res = await fetch('/api/notables?status=' + status + (force ? '&refresh=1' : ''));
     const data = await res.json();
     if (!res.ok) { alert(data.error || 'Failed to load notables'); return; }
     rows = data.notables || [];
-    byId('notables').innerHTML = rows.length
-      ? rows.map((row, i) => '<option value="' + i + '">' + (row._contract_registered ? '[READY] ' : '[GENERATE] ') + escapeHtml(row._display_label || row._time || '-') + '</option>').join('')
-      : '<option value="">No open notables returned</option>';
-    byId('stageNotable').disabled = !rows.length;
-    byId('runNotable').disabled = !rows.length;
-    showNotable();
+    const counts = {};
+    for (const row of rows) {
+      const fam = row._alert_family || 'Other';
+      counts[fam] = (counts[fam] || 0) + 1;
+    }
+    const families = Object.keys(counts).sort();
+    byId('notableFamily').innerHTML =
+      '<option value="">All alert families (' + rows.length + ')</option>' +
+      families.map(f => '<option value="' + escapeHtml(f) + '">' + escapeHtml(f) + ' (' + counts[f] + ')</option>').join('');
+    renderNotableOptions();
   } finally {
     byId('loadNotables').disabled = false;
     byId('refreshNotables').disabled = false;
@@ -1731,6 +1779,8 @@ async function showNotable() {
 }
 byId('loadNotables').onclick = () => fetchNotables(false);
 byId('refreshNotables').onclick = () => fetchNotables(true);
+byId('notableStatus').onchange = () => fetchNotables(false);
+byId('notableFamily').onchange = renderNotableOptions;
 byId('notables').onchange = showNotable;
 byId('stageNotable').onclick = () => {
   const row = rows[byId('notables').value];
@@ -2009,8 +2059,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/notables":
                 refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+                status = query.get("status", ["open"])[0]
                 try:
-                    self.send_json(HTTPStatus.OK, {"notables": self.app.list_notables(force_refresh=refresh)})
+                    self.send_json(HTTPStatus.OK, {"notables": self.app.list_notables(force_refresh=refresh, status=status)})
                 except Exception as exc:
                     self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                 return
