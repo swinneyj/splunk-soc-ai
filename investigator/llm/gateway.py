@@ -283,8 +283,8 @@ class InvestigationSession:
     def _assert_model_safe(self, text: str) -> None:
         import re as _re
 
-        # Ignore JSON structural keys (e.g. "host":, "source":) when checking for leaked values.
-        values_only = _re.sub(r'"[A-Za-z0-9_.-]+"\s*:', ' :', text)
+        # Ignore any JSON structural keys (including keys with spaces/colons) when checking values.
+        values_only = _re.sub(r'"(?:[^"\\]|\\.)*"\s*:', ' :', text)
         leaked = self.vault.leaked_kinds(values_only)
         if leaked:
             raise PolicyViolation(
@@ -303,11 +303,11 @@ class InvestigationSession:
 def _mask_string_values(payload: Any, vault: TokenVault) -> Any:
     if isinstance(payload, str):
         return vault.mask(payload)
-    if isinstance(payload, list):
+    if isinstance(payload, (list, tuple, set)):
         return [_mask_string_values(item, vault) for item in payload]
     if isinstance(payload, dict):
         return {key: _mask_string_values(value, vault) for key, value in payload.items()}
-    return payload
+    return vault.mask(str(payload)) if payload is not None and not isinstance(payload, (int, float, bool)) else payload
 
 
 def attach_session(session: InvestigationSession) -> InvestigationSession:
