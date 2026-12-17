@@ -145,10 +145,16 @@ def load_environment_profile(environment: str | None = None) -> EnvironmentProfi
     client_path = (CONFIG_DIR / rest_raw).resolve() if rest_raw else CONFIG_DIR
     report_name = data.get("reports_directory_name") or data.get("reports_subdirectory")
     report_dir = (DEFAULT_OUTPUT.parent / report_name) if report_name else DEFAULT_OUTPUT
+    env_id = str(data["environment_id"])
+    base_url = str(data["base_url"])
+    if env_id == "cloud-es":
+        base_url = os.environ.get("SPLUNK_CLOUD_ES_URL", "").strip() or base_url
+    elif env_id == "lab":
+        base_url = os.environ.get("SPLUNK_ENV_A_URL", "").strip() or base_url
     return EnvironmentProfile(
-        environment_id=str(data["environment_id"]),
+        environment_id=env_id,
         display_name=str(data["display_name"]),
-        base_url=str(data["base_url"]),
+        base_url=base_url,
         transport=str(data["transport"]),
         rest_client=client_path,
         database_name=str(data.get("database_name", DATABASE_NAME)),
@@ -461,6 +467,9 @@ class SplunkClient:
             "if (-not [string]::IsNullOrWhiteSpace($env:SPLUNK_INVESTIGATOR_USERNAME)) { "
             "$params['Username'] = $env:SPLUNK_INVESTIGATOR_USERNAME "
             "}; "
+            "if (-not [string]::IsNullOrWhiteSpace($env:SPLUNK_INVESTIGATOR_BASE_URL)) { "
+            "$params['BaseUrl'] = $env:SPLUNK_INVESTIGATOR_BASE_URL "
+            "}; "
             "$results = & $env:SPLUNK_INVESTIGATOR_SCRIPT @params; "
             "$json = $results | ConvertTo-Json -Depth 8 -Compress; "
             "if ($null -eq $json) { $json = '[]' }; "
@@ -479,6 +488,9 @@ class SplunkClient:
             environment["SPLUNK_INVESTIGATOR_USERNAME"] = self.username
         else:
             environment.pop("SPLUNK_INVESTIGATOR_USERNAME", None)
+        base_url = (self.profile.base_url if self.profile else "") or os.environ.get("SPLUNK_CLOUD_ES_URL", "").strip()
+        if base_url:
+            environment["SPLUNK_INVESTIGATOR_BASE_URL"] = base_url
         started_at = time.monotonic()
         if self.display_results:
             target = f"{self.profile.display_name} ({self.profile.base_url})" if self.profile else ""
