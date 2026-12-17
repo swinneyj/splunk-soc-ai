@@ -453,6 +453,32 @@ class GeminiProviderTests(unittest.TestCase):
                 with self.assertRaises(GeminiError):
                     GeminiProvider()
 
+    def test_extracts_tool_call_and_surfaces_error_or_schema_diag(self):
+        from llm.gemini import _raw_text
+
+        tool_payload = {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {"function": {"name": "decide", "arguments": '{"action":"conclude"}'}}
+                        ],
+                    },
+                }
+            ]
+        }
+        self.assertEqual(_raw_text(tool_payload), '{"action":"conclude"}')
+
+        with self.assertRaises(GeminiError) as err_ctx:
+            _raw_text({"error": {"message": "model overloaded"}})
+        self.assertIn("model overloaded", str(err_ctx.exception))
+
+        with self.assertRaises(GeminiError) as diag_ctx:
+            _raw_text({"choices": [{"finish_reason": "length", "message": {"content": None}}]})
+        self.assertIn("finish_reason=length", str(diag_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

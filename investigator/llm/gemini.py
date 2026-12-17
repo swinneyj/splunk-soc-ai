@@ -386,26 +386,87 @@ def _extract_text(payload: dict[str, Any]) -> str:
     return _strip_json_fence(text)
 
 
+def _part_text(part: Any) -> str:
+    if isinstance(part, str):
+        return part
+    if not isinstance(part, dict):
+        return ""
+    text_val = part.get("text")
+    if isinstance(text_val, dict):
+        return str(text_val.get("value") or "")
+    if text_val:
+        return str(text_val)
+    return str(part.get("output_text") or part.get("content") or "")
+
+
+def _schema_diagnostic(payload: dict[str, Any]) -> str:
+    keys = sorted(str(k) for k in payload.keys())[:10]
+    parts = [f"keys={keys}"]
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        c0 = choices[0]
+        if c0.get("finish_reason") is not None:
+            parts.append(f"finish_reason={c0.get('finish_reason')}")
+        msg = c0.get("message")
+        if isinstance(msg, dict):
+            parts.append(f"message_keys={sorted(str(k) for k in msg.keys())[:10]}")
+            if msg.get("refusal"):
+                parts.append(f"refusal={str(msg.get('refusal'))[:120]}")
+    candidates = payload.get("candidates")
+    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+        cand0 = candidates[0]
+        if cand0.get("finishReason") is not None:
+            parts.append(f"finishReason={cand0.get('finishReason')}")
+    return "; ".join(parts)
+
+
 def _raw_text(payload: dict[str, Any]) -> str:
     if not isinstance(payload, dict):
-        raise GeminiError("Unexpected Gemini response schema.")
+        raise GeminiError("Unexpected Gemini response schema (non-dict payload).")
+    err = payload.get("error")
+    if err:
+        if isinstance(err, dict):
+            err_msg = str(err.get("message") or err.get("error") or err.get("code") or err)
+        else:
+            err_msg = str(err)
+        lowered = err_msg.lower()
+        if "key" in lowered or "token" in lowered or "bearer" in lowered:
+            err_msg = "gateway returned an error payload (details scrubbed)"
+        raise GeminiError(f"Gemini gateway error: {err_msg[:240]}")
     try:
-        message = payload["choices"][0]["message"]
-        content = message.get("content")
-        if isinstance(content, list):
-            chunks = []
-            for part in content:
-                if isinstance(part, dict):
-                    chunks.append(str(part.get("text") or part.get("content") or ""))
-                else:
-                    chunks.append(str(part))
-            text = "".join(chunks).strip()
-            if text:
-                return text
-        if isinstance(content, str) and content.strip():
-            return content.strip()
+        choice = payload["choices"][0]
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, list):
+                text = "".join(_part_text(part) for part in content).strip()
+                if text:
+                    return text
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            parsed = message.get("parsed")
+            if isinstance(parsed, dict):
+                return json.dumps(parsed)
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls and isinstance(tool_calls[0], dict):
+                fn = tool_calls[0].get("function") or {}
+                args = fn.get("arguments")
+                if isinstance(args, str) and args.strip():
+                    return args.strip()
+                if isinstance(args, dict):
+                    return json.dumps(args)
+        if isinstance(choice, dict):
+            choice_text = choice.get("text")
+            if isinstance(choice_text, str) and choice_text.strip():
+                return choice_text.strip()
+            delta = choice.get("delta")
+            if isinstance(delta, dict) and isinstance(delta.get("content"), str) and delta["content"].strip():
+                return delta["content"].strip()
     except (KeyError, IndexError, TypeError):
         pass
+    output_text = payload.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text.strip()
     try:
         output = payload.get("output")
         if isinstance(output, list):
@@ -414,8 +475,9 @@ def _raw_text(payload: dict[str, Any]) -> str:
                 if not isinstance(item, dict):
                     continue
                 for part in item.get("content") or []:
-                    if isinstance(part, dict) and part.get("text"):
-                        chunks.append(str(part["text"]))
+                    piece = _part_text(part)
+                    if piece:
+                        chunks.append(piece)
             text = "".join(chunks).strip()
             if text:
                 return text
@@ -423,13 +485,19 @@ def _raw_text(payload: dict[str, Any]) -> str:
         pass
     try:
         parts = payload["candidates"][0]["content"]["parts"]
-        chunks = [str(part.get("text", "")) for part in parts]
+        non_thought = [p for p in parts if isinstance(p, dict) and not p.get("thought")]
+        target_parts = non_thought or parts
+        chunks = [str(part.get("text", "")) for part in target_parts if isinstance(part, dict)]
         text = "".join(chunks).strip()
         if text:
             return text
     except (KeyError, IndexError, TypeError):
         pass
-    raise GeminiError("Unexpected Gemini response schema.")
+    for key in ("text", "response", "content", "result"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    raise GeminiError(f"Unexpected Gemini response schema ({_schema_diagnostic(payload)}).")
 
 
 def _strip_json_fence(text: str) -> str:
