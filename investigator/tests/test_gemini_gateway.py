@@ -91,6 +91,29 @@ class RedactionTests(unittest.TestCase):
         for sensitive in ("xyz12-34.test.box.com", "xyz12-34", "xyz99-01"):
             self.assertNotIn(sensitive, blob)
 
+    def test_offline_redaction_audit_cross_checks_local_report(self):
+        from tempfile import TemporaryDirectory
+        from check_redaction_audit import audit_file
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_report = root / "case1.json"
+            audit_report = root / "case1.gemini_redacted_audit.json"
+            local_report.write_text(json.dumps({
+                "notable": {"host": "xyz12-34.test.box.com", "user": "gsullivan"}
+            }), encoding="utf-8")
+            audit_report.write_text(json.dumps({
+                "wire_turns": [{"redacted_request": {"user": "Check [HOST_1] for [USER_1]"}, "redacted_response": {"action": "conclude"}}]
+            }), encoding="utf-8")
+            self.assertEqual(audit_file(audit_report), [])
+
+            audit_report.write_text(json.dumps({
+                "wire_turns": [{"redacted_request": {"user": "Check xyz12-34 for gsullivan"}, "redacted_response": {"action": "conclude"}}]
+            }), encoding="utf-8")
+            errs = audit_file(audit_report)
+            self.assertTrue(any("xyz12-34" in e for e in errs))
+            self.assertTrue(any("gsullivan" in e for e in errs))
+
 
 class QueryPolicyTests(unittest.TestCase):
     def test_blocks_writes_and_unbounded_index(self):

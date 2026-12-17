@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Offline audit script to verify no raw identifiers leaked in Gemini wire audits.
+
+Usage:
+    python investigator/check_redaction_audit.py
+    python investigator/check_redaction_audit.py path/to/report.gemini_redacted_audit.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from llm.redaction import (  # noqa: E402
+    BEARER_RE,
+    DOMAIN_USER_RE,
+    EDIPI_RE,
+    EMAIL_RE,
+    FQDN_RE,
+    HOSTNAME_RE,
+    IPV4_RE,
+    LOG_HOST_ASSIGN_RE,
+    LOG_USER_ASSIGN_RE,
+    LOG_USER_PHRASE_RE,
+    PEM_RE,
+    SECRET_ASSIGN_RE,
+    SYSLOG_HOST_RE,
+    UNIX_HOME_RE,
+    WINDOWS_PROFILE_RE,
+    _field_kind,
+    _is_redactable_user,
+)
+
+
+def scan_redacted_text(text: str) -> list[tuple[str, str]]:
+    """Return list of (finding_kind, snippet) for any suspicious unredacted pattern."""
+    findings: list[tuple[str, str]] = []
+    checks = [
+        ("PEM", PEM_RE),
+        ("SECRET", SECRET_ASSIGN_RE),
+        ("BEARER", BEARER_RE),
+        ("EMAIL", EMAIL_RE),
+        ("IPV4", IPV4_RE),
+        ("FQDN", FQDN_RE),
+        ("HOSTNAME", HOSTNAME_RE),
+        ("DOMAIN_USER", DOMAIN_USER_RE),
+        ("WIN_PROFILE", WINDOWS_PROFILE_RE),
+        ("EDIPI", EDIPI_RE),
+    ]
+    for kind, pattern in checks:
+        for match in pattern.finditer(text):
+            val = match.group(0)
+            if val.startswith("[") and val.endswith("]"):
+                continue
+            findings.append((kind, val[:80]))
+
+    for match in UNIX_HOME_RE.finditer(text):
+        if _is_redactable_user(match.group(2)):
+            findings.append(("UNIX_HOME_USER", match.group(0)[:80]))
+
+    for match in LOG_USER_ASSIGN_RE.finditer(text):
+        if _is_redactable_user(match.group(2)):
+            findings.append(("LOG_USER", match.group(0)[:80]))
+
+    for match in LOG_USER_PHRASE_RE.finditer(text):
+        if _is_redactable_user(match.group(2)):
+            findings.append(("LOG_USER_PHRASE", match.group(0)[:80]))
+
+    for match in LOG_HOST_ASSIGN_RE.finditer(text):
+        findings.append(("LOG_HOST", match.group(0)[:80]))
+
+    for match in SYSLOG_HOST_RE.finditer(text):
+        findings.append(("SYSLOG_HOST", match.group(1)[:80]))
+
+    return findings
+
+
+def _collect_local_sensitive_values(payload: Any, out: set[tuple[str, str]]) -> None:
+    if isinstance(payload, list):
+        for item in payload:
+            _collect_local_sensitive_values(item, out)
+        return
+    if not isinstance(payload, dict):
+        return
+    for key, value in payload.items():
+        kind = _field_kind(str(key))
+        if kind and isinstance(value, str) and value.strip():
+            raw = value.strip()
+            if kind == "USER" and not _is_redactable_user(raw):
+                continue
+            if len(raw) >= 3 and not (raw.startswith("[") and raw.endswith("]")):
+                out.add((kind, raw))
+                if kind == "HOST" and "." in raw:
+                    short = raw.split(".", 1)[0].strip()
+                    if len(short) >= 3 and not short.isdigit():
+                        out.add(("HOST", short))
+        else:
+            _collect_local_sensitive_values(value, out)
+
+
+def audit_file(audit_path: Path) -> list[str]:
+    """Audit one .gemini_redacted_audit.json file and cross-check its local report."""
+    errors: list[str] = []
+    data = json.loads(audit_path.read_text(encoding="utf-8"))
+    turns = data.get("wire_turns") or []
+    blob = json.dumps(turns, ensure_ascii=False)
+
+    for kind, snippet in scan_redacted_text(blob):
+        errors.append(f"{audit_path.name}: pattern {kind} matched {snippet!r}")
+
+    local_report_path = audit_path.with_name(
+        audit_path.name.replace(".gemini_redacted_audit.json", ".json")
+    )
+    if local_report_path.is_file():
+        local_data = json.loads(local_report_path.read_text(encoding="utf-8"))
+        sensitive: set[tuple[str, str]] = set()
+        _collect_local_sensitive_values(local_data, sensitive)
+        for kind, raw in sorted(sensitive):
+            if kind in {"USER", "HOST", "EMAIL"}:
+                hit = re.search(rf"(?<![A-Za-z0-9]){re.escape(raw)}(?![A-Za-z0-9])", blob, re.IGNORECASE)
+            else:
+                hit = raw in blob
+            if hit:
+                errors.append(f"{audit_path.name}: local {kind} value {raw!r} appeared in wire_turns")
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Offline check for unredacted identifiers in Gemini wire audit files.")
+    parser.add_argument("files", nargs="*", help="Specific .gemini_redacted_audit.json files (default: reports/*.gemini_redacted_audit.json).")
+    args = parser.parse_args()
+
+    if args.files:
+        targets = [Path(p) for p in args.files]
+    else:
+        reports_dir = HERE.parent / "reports"
+        targets = sorted(reports_dir.glob("*.gemini_redacted_audit.json")) if reports_dir.is_dir() else []
+
+    if not targets:
+        print("No .gemini_redacted_audit.json files found in reports/. Run an investigation first or pass a file path.")
+        return 0
+
+    all_errors: list[str] = []
+    for path in targets:
+        if not path.is_file():
+            all_errors.append(f"Missing file: {path}")
+            continue
+        errs = audit_file(path)
+        if errs:
+            all_errors.extend(errs)
+        else:
+            print(f"PASS: {path.name} (0 leaks)")
+
+    if all_errors:
+        print("\nFAILURES DETECTED:")
+        for err in all_errors:
+            print(f"  - {err}")
+        return 1
+    print(f"\nALL CLEAN: {len(targets)} audit file(s) verified with 0 leaks.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
