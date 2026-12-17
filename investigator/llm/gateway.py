@@ -128,8 +128,13 @@ class InvestigationSession:
             "required_questions": list(getattr(playbook, "required_questions", ())),
             "conclusion_criteria": getattr(playbook, "conclusion_criteria", ""),
         }
-        redacted_investigation = redact_payload(investigation, self.vault)
-        redacted_timeline = redact_payload(timeline, self.vault)
+        redacted_bundle = redact_payload(
+            {"contract": contract, "investigation": investigation, "timeline": timeline},
+            self.vault,
+        )
+        redacted_contract = redacted_bundle["contract"]
+        redacted_investigation = redacted_bundle["investigation"]
+        redacted_timeline = redacted_bundle["timeline"]
         # Mask already-interned investigation identifiers (Windows profile
         # paths, usernames, IPs) that leaked into the Gateway foundation prompt.
         # Do not run full redact_text here: environment_context.md is meant to
@@ -137,7 +142,7 @@ class InvestigationSession:
         safe_foundation = self.vault.mask(foundation_prompt) if foundation_prompt else ""
         user_prompt = (
             (safe_foundation + "\n\n" if safe_foundation else "")
-            + f"Playbook contract: {json.dumps(contract)}\n"
+            + f"Playbook contract: {json.dumps(redacted_contract)}\n"
             + f"Budget exhausted: {json.dumps(budget_exhausted)}\n"
             + f"Investigation: {json.dumps(redacted_investigation, default=str)}\n"
             + f"Evidence timeline: {json.dumps(redacted_timeline, default=str)}"

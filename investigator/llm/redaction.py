@@ -37,7 +37,21 @@ LOG_USER_ASSIGN_RE = re.compile(
 LOG_USER_PHRASE_RE = re.compile(
     r"(?i)\b(for(?:\s+invalid)?\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-)\s+([A-Za-z][A-Za-z0-9._-]{1,63})\b"
 )
-_SYSTEM_USER_ALLOWLIST = {"root", "nobody", "system", "unknown", "none", "null", "ldap"}
+_SYSTEM_USER_ALLOWLIST = {
+    "root", "nobody", "system", "unknown", "none", "null", "ldap",
+    "nt authority\\system", "local service", "network service",
+    "sys", "bin", "adm", "daemon", "lp", "sync", "shutdown", "halt",
+    "mail", "operator", "games", "ftp", "sshd", "dbus", "polkitd",
+    "chrony", "postfix", "rpc", "ntp", "systemd-network", "systemd-resolve",
+    "tss", "cockpit-ws", "nobody4", "noaccess", "n/a", "-",
+}
+
+
+def _is_redactable_user(value: str) -> bool:
+    cleaned = value.strip()
+    if len(cleaned) < 3:
+        return False
+    return cleaned.lower() not in _SYSTEM_USER_ALLOWLIST
 SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|bearer)\s*[:=]\s*([^\s,;]+)"
 )
@@ -97,7 +111,7 @@ def redact_text(text: str, vault: TokenVault) -> str:
 
     def _unix_home(match: re.Match[str]) -> str:
         user_part = match.group(2)
-        if user_part.lower() in _SYSTEM_USER_ALLOWLIST:
+        if not _is_redactable_user(user_part):
             return match.group(0)
         return match.group(1) + vault.intern("USER", user_part)
 
@@ -105,7 +119,7 @@ def redact_text(text: str, vault: TokenVault) -> str:
 
     def _log_user_assign(match: re.Match[str]) -> str:
         user_part = match.group(2)
-        if user_part.lower() in _SYSTEM_USER_ALLOWLIST:
+        if not _is_redactable_user(user_part):
             return match.group(0)
         return match.group(0).replace(user_part, vault.intern("USER", user_part))
 
@@ -113,7 +127,7 @@ def redact_text(text: str, vault: TokenVault) -> str:
 
     def _log_user_phrase(match: re.Match[str]) -> str:
         user_part = match.group(2)
-        if user_part.lower() in _SYSTEM_USER_ALLOWLIST:
+        if not _is_redactable_user(user_part):
             return match.group(0)
         return f"{match.group(1)} {vault.intern('USER', user_part)}"
 
@@ -177,6 +191,8 @@ def _preintern_structured_fields(payload: Any, vault: TokenVault) -> None:
                 except ValueError:
                     vault.intern("HOST", raw)
             else:
+                if kind == "USER" and not _is_redactable_user(raw):
+                    continue
                 vault.intern(kind, raw)
         else:
             _preintern_structured_fields(value, vault)
@@ -206,6 +222,9 @@ def redact_payload(payload: Any, vault: TokenVault, *, path: str = "", _preinter
                         # Hostnames sometimes land in dest/src. Treat as host.
                         redacted[key] = vault.intern("HOST", value.strip())
                         continue
+                if kind == "USER" and not _is_redactable_user(value):
+                    redacted[key] = value
+                    continue
                 redacted[key] = vault.intern(kind, value.strip())
                 continue
             redacted[key] = redact_payload(value, vault, path=f"{path}.{key}", _preinterned=True)

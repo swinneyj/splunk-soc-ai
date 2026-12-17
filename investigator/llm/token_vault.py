@@ -5,6 +5,7 @@ requests. Tokens are opaque labels such as [USER_1].
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from threading import RLock
 from typing import Any
@@ -64,7 +65,12 @@ class TokenVault:
                 if not record.value:
                     continue
                 if record.kind in {"USER", "HOST", "EMAIL"}:
-                    masked = re.sub(re.escape(record.value), record.token, masked, flags=re.IGNORECASE)
+                    masked = re.sub(
+                        rf"(?<![A-Za-z0-9]){re.escape(record.value)}(?![A-Za-z0-9])",
+                        record.token,
+                        masked,
+                        flags=re.IGNORECASE,
+                    )
                 else:
                     masked = masked.replace(record.value, record.token)
             return masked
@@ -109,11 +115,18 @@ class TokenVault:
             for record in self._token_to_value.values():
                 if not record.value:
                     continue
-                hit = (
-                    record.value in text
-                    if record.kind == "SECRET"
-                    else record.value.casefold() in lowered
-                )
+                if record.kind == "SECRET":
+                    hit = record.value in text
+                elif record.kind in {"USER", "HOST", "EMAIL"}:
+                    hit = bool(
+                        re.search(
+                            rf"(?<![A-Za-z0-9]){re.escape(record.value)}(?![A-Za-z0-9])",
+                            text,
+                            flags=re.IGNORECASE,
+                        )
+                    )
+                else:
+                    hit = record.value.casefold() in lowered
                 if hit and record.kind not in found:
                     found.append(record.kind)
         return tuple(found)
