@@ -105,12 +105,12 @@ class TokenVault:
             self._ensure_open()
             return {token: record.kind for token, record in self._token_to_value.items()}
 
-    def leaked_kinds(self, text: str) -> tuple[str, ...]:
-        """Return token kinds whose raw values still appear in text. Values are not returned."""
+    def leaked_tokens(self, text: str) -> tuple[tuple[str, str], ...]:
+        """Return (kind, opaque_token) pairs whose raw values appear in text. Raw values are never returned."""
         if not text:
             return ()
         lowered = text.casefold()
-        found: list[str] = []
+        found: list[tuple[str, str]] = []
         with self._lock:
             for record in self._token_to_value.values():
                 if not record.value:
@@ -127,9 +127,17 @@ class TokenVault:
                     )
                 else:
                     hit = record.value.casefold() in lowered
-                if hit and record.kind not in found:
-                    found.append(record.kind)
+                if hit:
+                    found.append((record.kind, record.token))
         return tuple(found)
+
+    def leaked_kinds(self, text: str) -> tuple[str, ...]:
+        """Return token kinds whose raw values still appear in text. Values are not returned."""
+        kinds: list[str] = []
+        for kind, _token in self.leaked_tokens(text):
+            if kind not in kinds:
+                kinds.append(kind)
+        return tuple(kinds)
 
     def contains_raw_identifier(self, text: str) -> bool:
         return bool(self.leaked_kinds(text))

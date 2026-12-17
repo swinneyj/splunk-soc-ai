@@ -285,11 +285,13 @@ class InvestigationSession:
 
         # Ignore any JSON structural keys (including keys with spaces/colons) when checking values.
         values_only = _re.sub(r'"(?:[^"\\]|\\.)*"\s*:', ' :', text)
-        leaked = self.vault.leaked_kinds(values_only)
-        if leaked:
+        leaked_pairs = self.vault.leaked_tokens(values_only)
+        if leaked_pairs:
+            leaked = list(dict.fromkeys(k for k, _ in leaked_pairs))
+            tokens = [t for _, t in leaked_pairs[:5]]
             raise PolicyViolation(
                 "Refusing to send raw identifiers or secrets to the model "
-                f"(leaked kinds: {', '.join(leaked)})."
+                f"(leaked kinds: {', '.join(leaked)}; tokens: {', '.join(tokens)})."
             )
         # Token mapping values must never appear, and the map itself is not serialised.
         if '"token_to_value"' in text or "token_vault" in text.casefold():
