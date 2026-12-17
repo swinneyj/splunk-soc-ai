@@ -130,22 +130,29 @@ class InvestigationSession:
         }
         raw_bundle = {"contract": contract, "investigation": investigation, "timeline": timeline}
         redacted_bundle = redact_payload(redact_payload(raw_bundle, self.vault), self.vault)
-        redacted_contract = redacted_bundle["contract"]
+        safe_foundation = self.vault.mask(foundation_prompt) if foundation_prompt else ""
+
+        def _build_prompt(bundle: dict[str, Any], foundation: str) -> str:
+            return (
+                (foundation + "\n\n" if foundation else "")
+                + f"Playbook contract: {json.dumps(bundle['contract'])}\n"
+                + f"Budget exhausted: {json.dumps(budget_exhausted)}\n"
+                + f"Investigation: {json.dumps(bundle['investigation'], default=str)}\n"
+                + f"Evidence timeline: {json.dumps(bundle['timeline'], default=str)}"
+            )
+
+        user_prompt = _build_prompt(redacted_bundle, safe_foundation)
+        try:
+            self._assert_model_safe(user_prompt)
+        except PolicyViolation:
+            # Auto-heal non-secret identifier leaks (e.g. a newly discovered USER/HOST)
+            # by masking all string values with the completed vault before re-checking.
+            redacted_bundle = _mask_string_values(redacted_bundle, self.vault)
+            safe_foundation = self.vault.mask(safe_foundation) if safe_foundation else ""
+            user_prompt = _build_prompt(redacted_bundle, safe_foundation)
+            self._assert_model_safe(user_prompt)
         redacted_investigation = redacted_bundle["investigation"]
         redacted_timeline = redacted_bundle["timeline"]
-        # Mask already-interned investigation identifiers (Windows profile
-        # paths, usernames, IPs) that leaked into the Gateway foundation prompt.
-        # Do not run full redact_text here: environment_context.md is meant to
-        # keep authorized-infrastructure examples for the model.
-        safe_foundation = self.vault.mask(foundation_prompt) if foundation_prompt else ""
-        user_prompt = (
-            (safe_foundation + "\n\n" if safe_foundation else "")
-            + f"Playbook contract: {json.dumps(redacted_contract)}\n"
-            + f"Budget exhausted: {json.dumps(budget_exhausted)}\n"
-            + f"Investigation: {json.dumps(redacted_investigation, default=str)}\n"
-            + f"Evidence timeline: {json.dumps(redacted_timeline, default=str)}"
-        )
-        self._assert_model_safe(user_prompt)
         if hasattr(self.provider, "plan"):
             raw_response = self.provider.plan(
                 redacted_investigation, redacted_timeline, playbook, budget_exhausted
@@ -291,6 +298,16 @@ class InvestigationSession:
     def _ensure_open(self) -> None:
         if self.closed:
             raise RuntimeError("Investigation session is closed and staging was wiped.")
+
+
+def _mask_string_values(payload: Any, vault: TokenVault) -> Any:
+    if isinstance(payload, str):
+        return vault.mask(payload)
+    if isinstance(payload, list):
+        return [_mask_string_values(item, vault) for item in payload]
+    if isinstance(payload, dict):
+        return {key: _mask_string_values(value, vault) for key, value in payload.items()}
+    return payload
 
 
 def attach_session(session: InvestigationSession) -> InvestigationSession:
