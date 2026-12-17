@@ -90,8 +90,8 @@ def load_playbook(path: str | os.PathLike[str]) -> Playbook:
     missing = sorted(required - data.keys())
     if missing:
         raise ValueError("playbook.json is missing: " + ", ".join(missing))
-    if not 1 <= int(data["max_auto_queries"]) <= 5:
-        raise ValueError("max_auto_queries must be between 1 and 5.")
+    if not 1 <= int(data["max_auto_queries"]) <= 10:
+        raise ValueError("max_auto_queries must be between 1 and 10.")
     if not 1 <= int(data["max_rows_per_query"]) <= MAX_ROWS:
         raise ValueError(f"max_rows_per_query must be between 1 and {MAX_ROWS}.")
     return Playbook(

@@ -9,7 +9,7 @@
     "temperature": 0.0
   },
   "execution_limits": {
-    "max_auto_queries": 5,
+    "max_auto_queries": 8,
     "max_rows_per_query": 200,
     "max_lookback_days": 30,
     "latest_time_pad_minutes": 5,
@@ -17,7 +17,8 @@
   },
   "allowed_indexes": [
     "notable",
-    "Windows"
+    "Windows",
+    "nix"
   ],
   "allowed_lookups": [
     "dns_resolution_map_v2.csv",

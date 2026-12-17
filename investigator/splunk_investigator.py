@@ -934,7 +934,7 @@ def ensure_generated_playbook(
     )
     allowed_indexes = list(dict.fromkeys(["notable", *indexes]))
     if not indexes:
-        allowed_indexes.append("Windows")
+        allowed_indexes.extend(["Windows", "nix"])
     initial_queries = [{
         "name": "generated_rule_history",
         "purpose": "Rule-health history for this selected correlation search",
@@ -948,6 +948,17 @@ def ensure_generated_playbook(
             "spl": source,
             "earliest": "-24h", "latest": "now",
         })
+    initial_queries.append({
+        "name": "generated_prior_closures",
+        "purpose": "Recent closed/resolved notables and analyst closure comments for this rule",
+        "spl": (
+            f'`notable` search_name={json.dumps(name)} '
+            '| where status_label IN ("Resolved", "Closed") '
+            '| table _time status_label disposition_label comment owner dest src_host src_ip user '
+            '| sort 0 - _time | head 10'
+        ),
+        "earliest": "-30d", "latest": "now",
+    })
     folder.mkdir(parents=True, exist_ok=True)
     data = {
         "playbook_id": f"generated_{_contract_slug(name).replace('-', '_')}",
@@ -959,7 +970,7 @@ def ensure_generated_playbook(
         "allowed_indexes": allowed_indexes,
         "allowed_lookups": ["dns_resolution_map_v2.csv", "high_risk_hosts.csv"],
         "rule_schedule_context": schedule_context or "Generated locally from the selected Splunk correlation search. Confirm schedule and entity mappings from Turn-0 metadata.",
-        "max_auto_queries": 5,
+        "max_auto_queries": 8,
         "max_rows_per_query": 200,
         "initial_queries": initial_queries,
         "required_questions": [
@@ -1009,7 +1020,7 @@ def ensure_lab_starter_playbook(search_name: str) -> Path:
         "allowed_indexes": ["notable", "Windows"],
         "allowed_lookups": [],
         "rule_schedule_context": "Lab starter contract generated locally. Confirm the correlation search schedule, triggering window, data model, and field mappings with the Lab analytic owner.",
-        "max_auto_queries": 5,
+        "max_auto_queries": 8,
         "max_rows_per_query": 200,
         "initial_queries": [
             {
