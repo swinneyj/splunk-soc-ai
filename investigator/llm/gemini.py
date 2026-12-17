@@ -42,7 +42,7 @@ DEFAULT_GEMINI_URL = (
 DEFAULT_Gateway_MODEL = "gemini-3.8-flash-withtools"
 DEFAULT_GOOGLE_MODEL = "gemini-2.5-flash"
 DEFAULT_MODEL = DEFAULT_GOOGLE_MODEL
-DEFAULT_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", "60"))
+DEFAULT_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", "120"))
 API_KEY_ENV_VARS = (
     "GEMINI_API_KEY",
     "GENAI_API_KEY",
@@ -257,7 +257,13 @@ class GeminiProvider:
                 method="POST",
                 headers=_request_headers(self.config),
             )
-            payload = _read_json(request, self.config)
+            try:
+                payload = _read_json(request, self.config)
+            except GeminiError as exc:
+                last_exc = exc
+                if attempt == 0 and "timed out" in str(exc).lower():
+                    continue
+                raise
             self.last_usage = _extract_usage(payload)
             try:
                 text = _extract_text(payload)
@@ -322,6 +328,8 @@ def _read_json(request: urllib.request.Request, config: GeminiConfig) -> dict[st
             raw = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         raise GeminiError(_http_error_message(config, exc)) from exc
+    except TimeoutError as exc:
+        raise GeminiError(f"Gemini request timed out after {config.timeout_seconds}s.") from exc
     except urllib.error.URLError as exc:
         raise GeminiError(f"Gemini endpoint is unreachable: {exc.reason}.") from exc
     try:
