@@ -42,6 +42,51 @@ VALID_MODEL_IDS = {item["id"] for item in SUPPORTED_MODELS}
 DEFAULT_MODEL = "mock"
 
 
+_LIVE_MODELS_CACHE: tuple[float, str, list[dict[str, str]]] | None = None
+
+
+def _discover_live_gemini_models() -> list[dict[str, str]]:
+    """Best-effort query of /v1/models on the configured Gemini gateway (cached 60s)."""
+    global _LIVE_MODELS_CACHE
+    from llm.gemini import GeminiConfig, GeminiProvider
+
+    try:
+        config = GeminiConfig.from_env()
+    except Exception:
+        return []
+    cache_key = f"{config.models_url()}|{config.key_fingerprint()}"
+    now = time.monotonic()
+    if _LIVE_MODELS_CACHE and (now - _LIVE_MODELS_CACHE[0]) < 60.0 and _LIVE_MODELS_CACHE[1] == cache_key:
+        return list(_LIVE_MODELS_CACHE[2])
+    try:
+        short_config = GeminiConfig(
+            api_key=config.api_key,
+            model=config.model,
+            endpoint_url=config.endpoint_url,
+            style=config.style,
+            auth=config.auth,
+            timeout_seconds=3,
+        )
+        payload = GeminiProvider(short_config).list_models()
+    except Exception:
+        return []
+    items = payload.get("data") if isinstance(payload.get("data"), list) else payload.get("models")
+    discovered: list[dict[str, str]] = []
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_id = str(item.get("id") or item.get("name") or "").strip()
+            if raw_id.startswith("models/"):
+                raw_id = raw_id[len("models/"):]
+            if not raw_id:
+                continue
+            label = str(item.get("displayName") or item.get("display_name") or raw_id).strip()
+            discovered.append({"id": raw_id, "label": label})
+    _LIVE_MODELS_CACHE = (now, cache_key, discovered)
+    return list(discovered)
+
+
 def available_models() -> list[dict[str, str]]:
     """Return only models whose provider credentials are configured, plus offline mock."""
     from llm.api_gateway import api_gateway_configured
@@ -69,6 +114,8 @@ def available_models() -> list[dict[str, str]]:
         custom_gem = (os.environ.get("GEMINI_MODEL") or "").strip()
         if custom_gem:
             _add(custom_gem, custom_gem)
+        for item in _discover_live_gemini_models():
+            _add(item["id"], item["label"])
         for model_id, label in investigator.runner.GEMINI_MODELS.items():
             if model_id != "mock":
                 _add(model_id, label)
@@ -85,6 +132,8 @@ def default_model_id(models: list[dict[str, str]] | None = None) -> str:
 
 def is_valid_model_id(model_id: str) -> bool:
     if model_id in VALID_MODEL_IDS:
+        return True
+    if model_id in {item["id"] for item in available_models()}:
         return True
     return model_id in {
         (os.environ.get("GEMINI_MODEL") or "").strip(),
@@ -776,6 +825,9 @@ class InvestigationWebApp:
         environment = os.environ.copy()
         environment["PYTHONUNBUFFERED"] = "1"
         environment["PYTHONIOENCODING"] = "utf-8"
+        if job.model and job.model not in {"mock", "offline", "deterministic"}:
+            environment["GEMINI_MODEL"] = job.model
+            environment["LLM_GATEWAY_MODEL"] = job.model
         try:
             job.process = subprocess.Popen(
                 command,

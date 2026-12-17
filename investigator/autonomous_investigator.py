@@ -6,6 +6,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
 import time
 import urllib.parse
@@ -664,6 +665,9 @@ def run_autonomous_turns(
     from llm.gateway import InvestigationSession, attach_session, build_provider, reset_session
 
     provider_name = "mock" if str(model).lower() in {"mock", "offline", "deterministic"} else None
+    if provider_name is None and str(model).strip():
+        os.environ["GEMINI_MODEL"] = str(model).strip()
+        os.environ["LLM_GATEWAY_MODEL"] = str(model).strip()
     session = attach_session(InvestigationSession(investigation_id, provider=build_provider(provider_name)))
     session.ingest("planner_context", planner_context)
     try:

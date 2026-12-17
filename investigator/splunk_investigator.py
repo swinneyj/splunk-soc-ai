@@ -81,6 +81,8 @@ GATEWAY_MODELS = {
     "4": ("claude-sonnet-5", "Claude Sonnet 5"),
 }
 GEMINI_MODELS = {
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-neon-withtools": "Gemini 4 Neon (with tools)",
     "gemini-3.8-flash-withtools": "Gemini 3.8 Flash",
     "gemini-2.5-flash": "Gemini 2.5 Flash",
     "gemini-2.5-pro": "Gemini 2.5 Pro",
