@@ -174,6 +174,14 @@ class InvestigationSession:
             self.usage_totals["prompt_tokens"] += self.usage_totals["last_prompt_tokens"]
             self.usage_totals["completion_tokens"] += self.usage_totals["last_completion_tokens"]
             self.usage_totals["total_tokens"] += self.usage_totals["last_total_tokens"]
+        prompt_breakdown = _prompt_size_breakdown(
+            safe_foundation,
+            redacted_bundle["contract"],
+            redacted_investigation,
+            redacted_timeline,
+        )
+        if isinstance(self.last_usage, dict):
+            self.last_usage["prompt_breakdown"] = prompt_breakdown
         self._assert_model_safe(json.dumps(raw_response, default=str))
         validate_decision_payload(raw_response, playbook)
         action = str(raw_response.get("action", "")).lower()
@@ -317,6 +325,15 @@ class InvestigationSession:
             raise RuntimeError("Investigation session is closed and staging was wiped.")
 
 
+_NOISY_SPLUNK_FIELDS = {
+    "_bkt", "_cd", "_indextime", "_serial", "_si", "_subsecond", "_kv",
+    "punct", "linecount", "splunk_server", "splunk_server_group",
+    "eventtype", "tag", "timestartpos", "timeendpos", "event_hash",
+    "date_hour", "date_mday", "date_minute", "date_month", "date_second",
+    "date_wday", "date_year", "date_zone",
+}
+
+
 def _compact_rows(rows: list[Any], *, max_rows: int = 35, max_raw_len: int = 800) -> list[Any]:
     """Collapse repetitive log rows by signature and trim oversized _raw strings."""
     compacted: list[dict[str, Any]] = []
@@ -338,7 +355,8 @@ def _compact_rows(rows: list[Any], *, max_rows: int = 35, max_raw_len: int = 800
             continue
         cleaned: dict[str, Any] = {}
         for k, v in row.items():
-            if v is None or v == "" or str(k).startswith("tag::"):
+            ks = str(k)
+            if v is None or v == "" or ks in _NOISY_SPLUNK_FIELDS or ks.startswith("tag::"):
                 continue
             if k == "_raw" and isinstance(v, str) and len(v) > max_raw_len:
                 cleaned[k] = v[:max_raw_len] + "...(truncated)"
@@ -352,8 +370,24 @@ def _compact_rows(rows: list[Any], *, max_rows: int = 35, max_raw_len: int = 800
     return compacted
 
 
+def _prompt_size_breakdown(foundation: str, contract: Any, investigation: Any, timeline: Any) -> dict[str, Any]:
+    f_len = len(foundation or "")
+    c_len = len(json.dumps(contract, default=str))
+    i_len = len(json.dumps(investigation, default=str))
+    t_len = len(json.dumps(timeline, default=str))
+    total = max(1, f_len + c_len + i_len + t_len)
+    return {
+        "foundation_pct": round(f_len * 100 / total),
+        "contract_pct": round(c_len * 100 / total),
+        "investigation_pct": round(i_len * 100 / total),
+        "timeline_pct": round(t_len * 100 / total),
+        "total_chars": f_len + c_len + i_len + t_len,
+    }
+
+
 def _compact_for_prompt(investigation: Any, timeline: list[Any]) -> tuple[Any, list[Any]]:
     """Reduce prompt token growth across turns without altering local/report data."""
+    init_max = 5 if len(timeline) > 0 else 25
     if isinstance(investigation, dict) and isinstance(investigation.get("initial_evidence"), list):
         compact_init = []
         for item in investigation["initial_evidence"]:
@@ -370,7 +404,7 @@ def _compact_for_prompt(investigation: Any, timeline: list[Any]) -> tuple[Any, l
                 rows = item.get("rows") or []
                 compact_init.append({
                     **item,
-                    "rows": _compact_rows(rows, max_rows=25),
+                    "rows": _compact_rows(rows, max_rows=init_max),
                 })
         investigation = {**investigation, "initial_evidence": compact_init}
 

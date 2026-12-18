@@ -729,6 +729,11 @@ def _run_autonomous_turns_inner(
             u = session.last_usage
             tot = session.usage_totals
             cw = tot.get("context_window")
+            bd = u.get("prompt_breakdown") or {}
+            bd_str = (
+                f" mix=foundation:{bd.get('foundation_pct', 0)}%/init:{bd.get('investigation_pct', 0)}%/timeline:{bd.get('timeline_pct', 0)}%"
+                if bd else ""
+            )
             print(
                 "[runner] Token usage (API): "
                 f"turn_in={u.get('prompt_tokens', 0)} "
@@ -738,7 +743,7 @@ def _run_autonomous_turns_inner(
                 f"session_out={tot.get('completion_tokens', 0)} "
                 f"session_total={tot.get('total_tokens', 0)} "
                 f"calls={tot.get('calls', 0)} "
-                f"context_window={cw if cw else 'unknown'}",
+                f"context_window={cw if cw else 'unknown'}{bd_str}",
                 flush=True,
             )
         if decision.action == "conclude":
