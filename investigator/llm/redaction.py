@@ -20,12 +20,13 @@ FQDN_RE = re.compile(
     re.IGNORECASE,
 )
 HOSTNAME_RE = re.compile(
-    r"\b(?:WKS|NDC|Lab|HOST|SRV|WKSTN|LAPTOP|DESKTOP|VM)-[A-Za-z0-9-]+\b",
+    r"\b(?:(?:WKS|NDC|Lab|HOST|SRV|WKSTN|LAPTOP|DESKTOP|VM)-[A-Za-z0-9-]+|"
+    r"(?!(?:utf|sha|tls|ssl|http|https|x86|win|rhel|ios|arm|amd)-)(?=[A-Za-z0-9-]*\d)[A-Za-z][A-Za-z0-9]{1,15}-[A-Za-z0-9-]{2,20})\b",
     re.IGNORECASE,
 )
 # Negative lookbehind so C:\Users\<ANALYST_USERNAME> is not treated as DOMAIN\user.
 DOMAIN_USER_RE = re.compile(
-    r"(?<![\\:])\b[A-Za-z][A-Za-z0-9._-]{1,32}\\[A-Za-z][A-Za-z0-9._-]{1,64}\b"
+    r"(?<![\\:])\b[A-Za-z][A-Za-z0-9._-]{1,32}\\{1,2}[A-Za-z][A-Za-z0-9._-]{1,64}\b"
 )
 UPN_USER_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9._-]{1,64}@[A-Za-z0-9.-]+\b")
 UNIX_HOME_RE = re.compile(

@@ -674,6 +674,18 @@ class GeminiProviderTests(unittest.TestCase):
             self.assertNotIn(secret, serialized)
         self.assertEqual(redacted["Purpose"], "Web API")
 
+    def test_redacts_double_backslash_domain_and_alnum_short_hostnames(self):
+        from llm.redaction import redact_payload
+        from llm.token_vault import TokenVault
+
+        vault = TokenVault("escaped-test")
+        text = "Txxxx\\\\nCitrix, abc1-xxxa\\\\nnotable, host=abc1-xxxa, read-only, utf-8"
+        redacted = redact_payload(text, vault)
+        for secret in ("Txxxx", "Citrix", "abc1-xxxa"):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("read-only", redacted)
+        self.assertIn("utf-8", redacted)
+
 
 if __name__ == "__main__":
     unittest.main()
