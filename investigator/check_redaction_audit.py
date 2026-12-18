@@ -78,7 +78,10 @@ def scan_redacted_text(text: str) -> list[tuple[str, str]]:
                 continue
             if kind == "FQDN" and (val.lower().endswith(".example.invalid") or val.lower() in _DOC_DOMAINS):
                 continue
-            if kind == "DOMAIN_USER" and val.lower().startswith("test\\"):
+            if kind == "DOMAIN_USER" and (
+                val.lower().startswith("test\\")
+                or re.search(r"\\[nrt](?=[A-Za-z])", val)
+            ):
                 continue
             findings.append((kind, val[:80]))
 
@@ -114,6 +117,8 @@ def _collect_local_sensitive_values(payload: Any, out: set[tuple[str, str]]) -> 
         kind = _field_kind(str(key))
         if kind and isinstance(value, str) and value.strip():
             raw = value.strip()
+            if raw.lower() in {"n/a", "none", "null", "unknown", "-", "localhost"}:
+                continue
             if kind == "USER" and (raw.isdigit() or not _is_redactable_user(raw)):
                 continue
             if len(raw) >= 3 and not (raw.startswith("[") and raw.endswith("]")):

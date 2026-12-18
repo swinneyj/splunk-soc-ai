@@ -36,7 +36,7 @@ LOG_USER_ASSIGN_RE = re.compile(
     r'(?i)\b(acct|user|username|src_user|dest_user|target_user|ruser|luser|suser|duser)\s*=\s*"?([A-Za-z][A-Za-z0-9._-]{1,63})"?'
 )
 LOG_USER_PHRASE_RE = re.compile(
-    r"(?i)\b(for(?:\s+invalid)?\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-|session\s+(?:opened|closed)\s+for\s+user(?:\s+\S+\s+by)?|by)\s+([A-Za-z][A-Za-z0-9._-]{2,63})(?=\(|$|[\s,;])"
+    r"(?i)\b(for(?:\s+invalid)?\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-|session\s+(?:opened|closed)\s+for\s+user(?:\s+\S+\s+by)?)\s+([A-Za-z][A-Za-z0-9._-]{2,63})(?=\(|$|[\s,;])"
 )
 LOG_HOST_ASSIGN_RE = re.compile(
     r'(?i)\b(host|hostname|src_host|dest_host|orig_host|dvc)\s*=\s*"?([A-Za-z0-9][A-Za-z0-9._-]{2,63})"?'
@@ -74,6 +74,7 @@ _SYSTEM_USER_ALLOWLIST = {
     "tss", "cockpit-ws", "nobody4", "noaccess", "n/a", "-",
     "user", "host", "hosts", "hostname", "ip", "edipi", "email", "secret", "mac", "other",
     "false", "true", "local", "splunk", "server", "client",
+    "the", "this", "that", "sourcetype", "index", "default", "search", "query", "rule", "alert",
 }
 
 
