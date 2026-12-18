@@ -334,24 +334,12 @@ _NOISY_SPLUNK_FIELDS = {
 }
 
 
-def _compact_rows(rows: list[Any], *, max_rows: int = 35, max_raw_len: int = 800) -> list[Any]:
-    """Collapse repetitive log rows by signature and trim oversized _raw strings."""
+def _compact_rows(rows: list[Any], *, max_rows: int = 35, max_raw_len: int = 2000) -> list[Any]:
+    """Collapse truly identical log rows (ignoring _time/noisy metadata) and trim oversized _raw."""
     compacted: list[dict[str, Any]] = []
-    seen_sig: dict[tuple[Any, ...], int] = {}
+    seen_sig: dict[tuple[tuple[str, Any], ...], int] = {}
     for row in rows:
         if not isinstance(row, dict):
-            continue
-        sig = (
-            row.get("host") or row.get("src_host") or row.get("orig_host"),
-            row.get("user") or row.get("src_user") or row.get("dest_user"),
-            row.get("process_name") or row.get("process"),
-            row.get("dest") or row.get("dest_ip"),
-            row.get("action") or row.get("signature") or row.get("type"),
-            row.get("command") or row.get("cmdline") or row.get("exe"),
-        )
-        if any(sig) and sig in seen_sig:
-            idx = seen_sig[sig]
-            compacted[idx]["_repeat_count"] = compacted[idx].get("_repeat_count", 1) + 1
             continue
         cleaned: dict[str, Any] = {}
         for k, v in row.items():
@@ -362,7 +350,21 @@ def _compact_rows(rows: list[Any], *, max_rows: int = 35, max_raw_len: int = 800
                 cleaned[k] = v[:max_raw_len] + "...(truncated)"
             else:
                 cleaned[k] = v
-        if any(sig):
+        sig = tuple(
+            sorted(
+                (
+                    k,
+                    json.dumps(v, sort_keys=True, default=str) if isinstance(v, (dict, list)) else v,
+                )
+                for k, v in cleaned.items()
+                if k != "_time"
+            )
+        )
+        if sig and sig in seen_sig:
+            idx = seen_sig[sig]
+            compacted[idx]["_repeat_count"] = compacted[idx].get("_repeat_count", 1) + 1
+            continue
+        if sig:
             seen_sig[sig] = len(compacted)
         compacted.append(cleaned)
         if len(compacted) >= max_rows:
@@ -386,8 +388,8 @@ def _prompt_size_breakdown(foundation: str, contract: Any, investigation: Any, t
 
 
 def _compact_for_prompt(investigation: Any, timeline: list[Any]) -> tuple[Any, list[Any]]:
-    """Reduce prompt token growth across turns without altering local/report data."""
-    init_max = 5 if len(timeline) > 0 else 25
+    """Reduce prompt token growth across turns without dropping distinct forensic evidence."""
+    init_max = 25 if len(timeline) < 3 else 15
     if isinstance(investigation, dict) and isinstance(investigation.get("initial_evidence"), list):
         compact_init = []
         for item in investigation["initial_evidence"]:
@@ -396,10 +398,14 @@ def _compact_for_prompt(investigation: Any, timeline: list[Any]) -> tuple[Any, l
                 continue
             rc = int(item.get("result_count") or 0)
             if rc == 0:
-                compact_init.append({
+                empty_entry: dict[str, Any] = {
                     "name": item.get("name"),
                     "result_count": 0,
-                })
+                }
+                for meta_key in ("spl", "earliest", "latest"):
+                    if item.get(meta_key):
+                        empty_entry[meta_key] = item[meta_key]
+                compact_init.append(empty_entry)
             else:
                 rows = item.get("rows") or []
                 compact_init.append({
@@ -415,16 +421,19 @@ def _compact_for_prompt(investigation: Any, timeline: list[Any]) -> tuple[Any, l
             compact_tl.append(entry)
             continue
         is_recent = idx >= max(0, total_turns - 2)
-        rows = entry.get("rows")
-        if isinstance(rows, list):
+        rows_key = "results" if isinstance(entry.get("results"), list) else (
+            "rows" if isinstance(entry.get("rows"), list) else None
+        )
+        if rows_key is not None:
+            rows = entry[rows_key]
             if len(rows) == 0:
-                trimmed = {k: v for k, v in entry.items() if k not in {"rows", "fields"}}
+                trimmed = {k: v for k, v in entry.items() if k not in {"rows", "results", "fields"}}
             elif is_recent:
-                trimmed = {**entry, "rows": _compact_rows(rows, max_rows=35)}
+                trimmed = {**entry, rows_key: _compact_rows(rows, max_rows=35)}
             else:
                 trimmed = {
                     **entry,
-                    "rows": _compact_rows(rows, max_rows=5),
+                    rows_key: _compact_rows(rows, max_rows=15),
                     "older_turn_compacted": True,
                 }
             compact_tl.append(trimmed)

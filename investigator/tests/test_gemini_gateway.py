@@ -623,32 +623,36 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertEqual(sent_bodies[0].get("reasoning_effort"), "high")
         self.assertNotIn("reasoning_effort", sent_bodies[1])
 
-    def test_compact_for_prompt_dedupes_rows_and_compacts_older_turns(self):
+    def test_compact_for_prompt_dedupes_identical_rows_and_compacts_results_timeline(self):
         from llm.gateway import _compact_for_prompt
 
         inv = {
             "initial_evidence": [
-                {"name": "empty_q", "result_count": 0, "rows": [], "fields": []},
-                {"name": "dup_q", "result_count": 3, "rows": [
-                    {"host": "h1", "user": "u1", "process": "sudo", "_raw": "line1"},
-                    {"host": "h1", "user": "u1", "process": "sudo", "_raw": "line2"},
-                    {"host": "h2", "user": "u2", "process": "bash", "_raw": "line3"},
+                {"name": "empty_q", "spl": "index=auth user=nobody", "earliest": "-24h", "latest": "now", "result_count": 0, "rows": [], "fields": []},
+                {"name": "dup_q", "result_count": 4, "rows": [
+                    {"_time": "2026-01-01T00:00:00Z", "_cd": "1:1", "host": "h1", "user": "u1", "process": "sudo", "_raw": "same"},
+                    {"_time": "2026-01-01T00:00:05Z", "_cd": "1:2", "host": "h1", "user": "u1", "process": "sudo", "_raw": "same"},
+                    {"_time": "2026-01-01T00:00:10Z", "host": "h1", "user": "u1", "process": "sudo", "src_ip": "10.0.0.5", "_raw": "different"},
+                    {"_time": "2026-01-01T00:00:15Z", "host": "h2", "user": "u2", "process": "bash", "_raw": "line3"},
                 ]},
             ]
         }
         tl = [
-            {"turn": 1, "rows": [{"host": "h1", "user": f"u{i}"} for i in range(10)]},
-            {"turn": 2, "rows": [{"host": "h1", "user": f"u{i}"} for i in range(10)]},
-            {"turn": 3, "rows": [{"host": "h1", "user": f"u{i}"} for i in range(10)]},
+            {"turn_number": 1, "results": [{"host": "h1", "user": f"u{i}"} for i in range(20)]},
+            {"turn_number": 2, "results": [{"host": "h1", "user": f"u{i}"} for i in range(20)]},
+            {"turn_number": 3, "results": [{"host": "h1", "user": f"u{i}"} for i in range(20)]},
         ]
         c_inv, c_tl = _compact_for_prompt(inv, tl)
-        self.assertEqual(c_inv["initial_evidence"][0], {"name": "empty_q", "result_count": 0})
-        self.assertEqual(len(c_inv["initial_evidence"][1]["rows"]), 2)
+        self.assertEqual(
+            c_inv["initial_evidence"][0],
+            {"name": "empty_q", "result_count": 0, "spl": "index=auth user=nobody", "earliest": "-24h", "latest": "now"},
+        )
+        self.assertEqual(len(c_inv["initial_evidence"][1]["rows"]), 3)
         self.assertEqual(c_inv["initial_evidence"][1]["rows"][0]["_repeat_count"], 2)
         self.assertTrue(c_tl[0]["older_turn_compacted"])
-        self.assertEqual(len(c_tl[0]["rows"]), 5)
+        self.assertEqual(len(c_tl[0]["results"]), 15)
         self.assertNotIn("older_turn_compacted", c_tl[1])
-        self.assertEqual(len(c_tl[1]["rows"]), 10)
+        self.assertEqual(len(c_tl[1]["results"]), 20)
 
 
 if __name__ == "__main__":
