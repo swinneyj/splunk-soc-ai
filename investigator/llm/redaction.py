@@ -222,12 +222,12 @@ def _field_kind(name: str) -> str | None:
     lowered = re.sub(r"[^a-z0-9]", "", name.lower())
     if lowered in {"user", "srcuser", "destuser", "username", "accountname", "targetusername",
                    "subjectusername", "userid", "srcuserid", "owner", "alertuser",
-                   "ruser", "luser", "suser", "duser", "acct"}:
+                   "ruser", "luser", "suser", "duser", "acct", "funcpoc", "techpoc", "govpoc"}:
         return "USER"
-    if lowered in {"host", "hostname", "srchost", "desthost", "orighost", "dvc", "computer", "affectedhost"}:
+    if lowered in {"host", "hostname", "srchost", "desthost", "orighost", "dvc", "computer", "affectedhost", "domainname"}:
         return "HOST"
     if lowered in {"src", "dest", "srcip", "destip", "destinationip", "destinationips",
-                   "alertdestination", "clientip", "ip", "cip"}:
+                   "alertdestination", "clientip", "ip", "cip", "privateipaddress"}:
         return "IP"
     if lowered in {"edipi", "test-orgid", "cacedipi"}:
         return "EDIPI"

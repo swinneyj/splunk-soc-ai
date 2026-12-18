@@ -113,6 +113,89 @@ def escape_spl_literal(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _is_ipv4_literal(value: str) -> bool:
+    parts = value.split(".")
+    if len(parts) != 4:
+        return False
+    return all(part.isdigit() and 0 <= int(part) <= 255 for part in parts)
+
+
+def build_cmdb_enrichment_spl(context: dict, initial_results: list[runner.SearchResult] | None = None) -> str | None:
+    """Build a bounded AWS EC2 CMDB lookup SPL for candidate hosts/IPs in the investigation."""
+    skip_values = {"", "unknown", "none", "null", "n/a", "-", "*", "localhost"}
+    raw_candidates: list[str] = []
+    for key in ("host", "destination_ip"):
+        val = str(context.get(key) or "").strip()
+        if val and val.lower() not in skip_values:
+            raw_candidates.append(val)
+    notable = context.get("notable")
+    if isinstance(notable, dict):
+        for key in ("host", "src_host", "dest_host", "orig_host", "dvc", "src", "dest", "src_ip", "dest_ip"):
+            val = str(notable.get(key) or "").strip()
+            if val and val.lower() not in skip_values:
+                raw_candidates.append(val)
+    for result in initial_results or ():
+        for row in (result.rows or ())[:25]:
+            if not isinstance(row, dict):
+                continue
+            for key in ("host", "src_host", "dest_host", "orig_host", "dvc", "src", "dest", "src_ip", "dest_ip"):
+                val = str(row.get(key) or "").strip()
+                if val and val.lower() not in skip_values:
+                    raw_candidates.append(val)
+
+    ips: list[str] = []
+    hosts: list[str] = []
+    for val in raw_candidates:
+        if val.startswith("[") and val.endswith("]"):
+            continue
+        if _is_ipv4_literal(val):
+            if val not in ips and len(ips) < 10:
+                ips.append(val)
+        else:
+            if val not in hosts and len(hosts) < 10:
+                hosts.append(val)
+            if "." in val:
+                short = val.split(".", 1)[0].strip()
+                if short and short.lower() not in skip_values and short not in hosts and len(hosts) < 10:
+                    hosts.append(short)
+
+    clauses: list[str] = []
+    if ips:
+        clauses.append("PrivateIpAddress IN (" + ", ".join(f'"{escape_spl_literal(ip)}"' for ip in ips) + ")")
+    if hosts:
+        clauses.append("Hostname IN (" + ", ".join(f'"{escape_spl_literal(h)}"' for h in hosts) + ")")
+    if not clauses:
+        return None
+    filter_expr = " OR ".join(clauses)
+    return (
+        'index="aws_description" sourcetype="aws:metadata" source="*:ec2_instances" '
+        f"({filter_expr}) "
+        "| dedup InstanceId "
+        "| table OwnerId, Hostname, InstanceId, PlatformDetails, OSVersion, InstanceType, "
+        "State.Name, PrivateIpAddress, Purpose, ServerFunction, Environment, PatchCycle, "
+        "AppTier, Project, Customer, Managed, DomainName, ChangeRequest, NHDSM, BuildDate, "
+        "FuncPOC, TechPOC, GovPOC "
+        "| lookup AWSmos.csv MOnumber as OwnerId OUTPUT MOname as OwnerId"
+    )
+
+
+def collect_cmdb_enrichment(
+    client: object,
+    context: dict,
+    initial_results: list[runner.SearchResult] | None = None,
+) -> runner.SearchResult | None:
+    """Query Splunk D AWS CMDB for host/IP owner, purpose, platform, and POC context."""
+    spl = build_cmdb_enrichment_spl(context, initial_results)
+    if not spl:
+        return None
+    print("[runner] Running Turn-0 CMDB enrichment (aws_description / ec2_instances)...", flush=True)
+    try:
+        return client.search("cmdb_ec2_enrichment", spl, "-24h@h", "now")
+    except (runner.SearchError, ValueError) as exc:
+        print(f"[runner] Turn-0 CMDB enrichment skipped/failed ({exc}); continuing.", flush=True)
+        return None
+
+
 def redact_ad_hoc_text(text: str) -> str:
     """Mask common secret assignments before local reporting or model planning."""
     return AD_HOC_SECRET_PATTERN.sub(lambda match: f"{match.group(1)}=<REDACTED>", text)
@@ -919,6 +1002,12 @@ def main() -> int:
             initial_results.append(result)
             if args.live:
                 display_delta(query.rationale, len(result.rows))
+        if profile.environment_id == "cloud-es":
+            cmdb_result = collect_cmdb_enrichment(client, context, initial_results)
+            if cmdb_result is not None:
+                initial_results.append(cmdb_result)
+                if args.live:
+                    display_delta(cmdb_result.name, len(cmdb_result.rows))
     elif initial_queries:
         print("[runner] Skipping initial Splunk queries (local mode / no Splunk target).", flush=True)
     print(f"[runner] Persisting {len(initial_results)} initial search(es) to local investigation storage", flush=True)
@@ -950,6 +1039,13 @@ def main() -> int:
             f"Read-only Splunk target: {profile.display_name}. "
             "Issue bounded approved SPL only when it is needed to corroborate the alert.\n"
         )
+        if profile.environment_id == "cloud-es":
+            foundation_prompt += (
+                "CMDB enrichment source available on Splunk D: "
+                "`index=\"aws_description\" sourcetype=\"aws:metadata\" source=\"*:ec2_instances\"` "
+                "(with `| lookup AWSmos.csv MOnumber as OwnerId OUTPUT MOname as OwnerId`) for "
+                "Hostname, PrivateIpAddress, InstanceId, OwnerId (Mission Owner), Purpose, ServerFunction, Environment, PlatformDetails, State.Name, and POCs.\n"
+            )
     planner_context = {
         **context,
         "turn_zero": bootstrap_context,

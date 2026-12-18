@@ -654,6 +654,26 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertNotIn("older_turn_compacted", c_tl[1])
         self.assertEqual(len(c_tl[1]["results"]), 20)
 
+    def test_redacts_cmdb_ip_domain_and_poc_fields(self):
+        from llm.redaction import redact_payload
+        from llm.token_vault import TokenVault
+
+        vault = TokenVault("cmdb-test")
+        row = {
+            "Hostname": "app-srv-01",
+            "PrivateIpAddress": "10.44.55.66",
+            "DomainName": "app-srv-01.prod.example.com",
+            "FuncPOC": "jane.doe",
+            "TechPOC": "john.smith",
+            "GovPOC": "alex.jones",
+            "Purpose": "Web API",
+        }
+        redacted = redact_payload(row, vault)
+        serialized = str(redacted)
+        for secret in ("app-srv-01", "10.44.55.66", "prod.example.com", "jane.doe", "john.smith", "alex.jones"):
+            self.assertNotIn(secret, serialized)
+        self.assertEqual(redacted["Purpose"], "Web API")
+
 
 if __name__ == "__main__":
     unittest.main()

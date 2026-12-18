@@ -235,6 +235,26 @@ class InitialEvidenceTests(unittest.TestCase):
         persist.assert_called_once()
         self.assertEqual(persist.call_args.args[4], "evidence-sufficient")
 
+    def test_build_and_collect_cmdb_enrichment_handles_ips_hosts_and_errors(self):
+        spl = auto.build_cmdb_enrichment_spl(
+            {"host": "srv01-app.corp.example.com", "destination_ip": "10.20.30.40"},
+            [runner.SearchResult("initial", "index=auth", "-24h", "now", [{"src_ip": "10.20.30.41"}])],
+        )
+        self.assertIsNotNone(spl)
+        self.assertIn('index="aws_description"', spl)
+        self.assertIn("PrivateIpAddress IN", spl)
+        self.assertIn("10.20.30.40", spl)
+        self.assertIn("10.20.30.41", spl)
+        self.assertIn("Hostname IN", spl)
+        self.assertIn("srv01-app", spl)
+        self.assertIn("lookup AWSmos.csv", spl)
+
+        class FailingClient:
+            def search(self, *_args, **_kwargs):
+                raise runner.SearchError("CMDB unavailable")
+
+        self.assertIsNone(auto.collect_cmdb_enrichment(FailingClient(), {"host": "srv01-app"}))
+
 
 if __name__ == "__main__":
     unittest.main()

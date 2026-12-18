@@ -989,7 +989,7 @@ def ensure_generated_playbook(
             "destination_fields": ["alert_destination", "destinationips", "dest_ip", "dest", "title"],
         },
         "allowed_indexes": allowed_indexes,
-        "allowed_lookups": ["dns_resolution_map_v2.csv", "high_risk_hosts.csv"],
+        "allowed_lookups": ["dns_resolution_map_v2.csv", "high_risk_hosts.csv", "AWSmos.csv"],
         "rule_schedule_context": schedule_context or "Generated locally from the selected Splunk correlation search. Confirm schedule and entity mappings from Turn-0 metadata.",
         "max_auto_queries": 8,
         "max_rows_per_query": 200,
