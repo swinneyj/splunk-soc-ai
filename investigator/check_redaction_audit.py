@@ -80,6 +80,7 @@ def scan_redacted_text(text: str) -> list[tuple[str, str]]:
                 continue
             if kind == "DOMAIN_USER" and (
                 val.lower().startswith("test\\")
+                or val.lower() in {"authority\\system", "authority\\\\system"}
                 or re.search(r"\\[nrt](?=[A-Za-z])", val)
             ):
                 continue
