@@ -92,6 +92,7 @@ class GeminiConfig:
     timeout_seconds: int = DEFAULT_TIMEOUT
     api_style: str = "auto"
     auth_mode: str = "auto"
+    thinking_effort: str = ""
 
     @classmethod
     def from_env(cls) -> "GeminiConfig":
@@ -109,6 +110,9 @@ class GeminiConfig:
             endpoint = DEFAULT_GENAI_MIL_URL
         if not model:
             model = DEFAULT_Gateway_MODEL if gatewayish or "genai-gateway.example.invalid" in endpoint.lower() else DEFAULT_GOOGLE_MODEL
+        effort = _env_stripped("GEMINI_THINKING_EFFORT").lower()
+        if effort not in {"low", "medium", "high"}:
+            effort = ""
         return cls(
             api_key=api_key,
             model=model,
@@ -116,6 +120,7 @@ class GeminiConfig:
             timeout_seconds=int(os.environ.get("GEMINI_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT))),
             api_style=(_env_stripped("GEMINI_API_STYLE") or "auto").lower() or "auto",
             auth_mode=(_env_stripped("GEMINI_AUTH_MODE") or "auto").lower() or "auto",
+            thinking_effort=effort,
         )
 
     def request_url(self) -> str:
@@ -248,9 +253,10 @@ class GeminiProvider:
         url = self.config.request_url()
         style = self.config.resolved_style()
         current_user = user
+        effort = self.config.thinking_effort if self.config.thinking_effort in {"low", "medium", "high"} else ""
         last_exc: GeminiError | None = None
         for attempt in range(2):
-            body = _request_body(style, self.config.model, system, current_user)
+            body = _request_body(style, self.config.model, system, current_user, thinking_effort=effort)
             request = urllib.request.Request(
                 url,
                 data=json.dumps(body).encode("utf-8"),
@@ -261,7 +267,11 @@ class GeminiProvider:
                 payload = _read_json(request, self.config)
             except GeminiError as exc:
                 last_exc = exc
-                if attempt == 0 and "timed out" in str(exc).lower():
+                msg_low = str(exc).lower()
+                if attempt == 0 and effort and ("http 400" in msg_low or "http 422" in msg_low):
+                    effort = ""
+                    continue
+                if attempt == 0 and "timed out" in msg_low:
                     continue
                 raise
             self.last_usage = _extract_usage(payload)
@@ -377,7 +387,14 @@ def _wants_json_response_format(style: str) -> bool:
     return style != "openai"
 
 
-def _request_body(style: str, model: str, system: str, user: str) -> dict[str, Any]:
+def _request_body(
+    style: str,
+    model: str,
+    system: str,
+    user: str,
+    *,
+    thinking_effort: str = "",
+) -> dict[str, Any]:
     if style == "openai":
         body: dict[str, Any] = {
             "model": model,
@@ -387,19 +404,26 @@ def _request_body(style: str, model: str, system: str, user: str) -> dict[str, A
                 {"role": "user", "content": user},
             ],
         }
+        if thinking_effort in {"low", "medium", "high"}:
+            body["reasoning_effort"] = thinking_effort
         if _wants_json_response_format(style):
             body["response_format"] = {"type": "json_object"}
         max_tokens = os.environ.get("GEMINI_MAX_TOKENS", "").strip()
         if max_tokens.isdigit():
             body["max_tokens"] = int(max_tokens)
         return body
+    gen_cfg: dict[str, Any] = {
+        "temperature": 0,
+        "responseMimeType": "application/json",
+    }
+    if thinking_effort in {"low", "medium", "high"}:
+        gen_cfg["thinkingConfig"] = {
+            "thinkingBudget": {"low": 1024, "medium": 4096, "high": 16384}[thinking_effort]
+        }
     return {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
-        "generationConfig": {
-            "temperature": 0,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": gen_cfg,
     }
 
 

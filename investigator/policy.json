@@ -18,7 +18,8 @@
   "allowed_indexes": [],
   "allowed_lookups": [
     "dns_resolution_map_v2.csv",
-    "high_risk_hosts.csv"
+    "high_risk_hosts.csv",
+    "AWSmos.csv"
   ],
   "allowed_rest_endpoints": [
     "/servicesNS/-/-/saved/searches"

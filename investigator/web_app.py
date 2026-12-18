@@ -190,6 +190,8 @@ class Job:
     model: str = DEFAULT_MODEL
     environment: str = "cloud-es"
     live_mode: bool = True
+    thinking_effort: str = "default"
+    conclusion_model: str = ""
     state: str = "review"
     stage: str = "Awaiting analyst approval"
     progress_percent: int = 0
@@ -829,7 +831,14 @@ class InvestigationWebApp:
         self._persist_job(job_id)
         return job_id
 
-    def start_job(self, job_id: str, model: str | None = None, live: bool | None = None) -> Job:
+    def start_job(
+        self,
+        job_id: str,
+        model: str | None = None,
+        live: bool | None = None,
+        thinking_effort: str | None = None,
+        conclusion_model: str | None = None,
+    ) -> Job:
         with self.lock:
             job = self.jobs.get(job_id)
             if not job:
@@ -845,6 +854,16 @@ class InvestigationWebApp:
                 job.model = model
             if live is not None:
                 job.live_mode = bool(live)
+            if thinking_effort is not None:
+                norm_effort = str(thinking_effort).strip().lower()
+                if norm_effort not in {"", "default", "low", "medium", "high"}:
+                    raise ValueError("thinking_effort must be default, low, medium, or high.")
+                job.thinking_effort = norm_effort or "default"
+            if conclusion_model is not None:
+                cm = str(conclusion_model).strip()
+                if cm and not is_valid_model_id(cm):
+                    raise ValueError(f"Unsupported conclusion model: {cm}")
+                job.conclusion_model = cm
             job.state = "running"
             job.stage = "Launching investigator process"
             job.progress_percent = 5
@@ -887,6 +906,10 @@ class InvestigationWebApp:
             ]
         if job.live_mode:
             command.append("--live")
+        if job.thinking_effort and job.thinking_effort != "default":
+            command.extend(["--thinking-effort", job.thinking_effort])
+        if job.conclusion_model:
+            command.extend(["--conclusion-model", job.conclusion_model])
 
         job.command_preview = "PS> & " + " ".join(
             f"'{part}'" if " " in part else part for part in command
@@ -900,6 +923,8 @@ class InvestigationWebApp:
         if job.model and job.model not in {"mock", "offline", "deterministic"}:
             environment["GEMINI_MODEL"] = job.model
             environment["LLM_GATEWAY_MODEL"] = job.model
+        if job.thinking_effort and job.thinking_effort != "default":
+            environment["GEMINI_THINKING_EFFORT"] = job.thinking_effort
         try:
             job.process = subprocess.Popen(
                 command,
@@ -1689,11 +1714,29 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
       <button class="tab" id="notableTab" type="button">Incident Review</button>
       <button class="tab" id="historyTab" type="button">Recent runs</button>
+      <button class="tab" id="redactTab" type="button">Redact Text</button>
     </div>
 
     <div style="margin-bottom:.75rem">
       <label for="modelSelect" style="margin-top:0">Reasoning model</label>
       <select id="modelSelect" title="Configured reasoning model"></select>
+      <div class="row" style="margin-top:.45rem">
+        <div>
+          <label for="thinkingEffort" style="margin-top:0">Thinking effort</label>
+          <select id="thinkingEffort" title="Reasoning effort passed to supported gateways (auto-falls back if unsupported)">
+            <option value="default" selected>Gateway default</option>
+            <option value="low">Low (fast / fewer tokens)</option>
+            <option value="medium">Medium (balanced)</option>
+            <option value="high">High (deep reasoning)</option>
+          </select>
+        </div>
+        <div>
+          <label for="conclusionModelSelect" style="margin-top:0">Conclusion model</label>
+          <select id="conclusionModelSelect" title="Optional deeper model for final synthesis only">
+            <option value="" selected>Same as reasoning</option>
+          </select>
+        </div>
+      </div>
     </div>
 
     <div id="evidencePanel">
@@ -1807,6 +1850,19 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <button id="batchDeleteBtn" type="button" class="danger xs" disabled>Delete selected</button>
       </div>
       <div class="history-list" id="historyList"><span class="muted">No saved investigations yet.</span></div>
+    </div>
+
+    <div id="redactPanel" hidden>
+      <label for="redactInput" style="margin-top:0">Paste raw logs, JSON, or audit output</label>
+      <textarea id="redactInput" rows="7" placeholder="Paste Splunk logs, JSON, or terminal text here to redact usernames, hostnames, IPs, emails, EDIPIs, and secrets locally..."></textarea>
+      <div class="btn-row">
+        <button id="redactBtn" type="button">Redact Text</button>
+        <button id="redactCopyBtn" type="button" class="secondary" disabled>Copy Redacted</button>
+        <button id="redactClearBtn" type="button" class="secondary">Clear</button>
+      </div>
+      <div id="redactStatus" class="muted" style="margin-top:.5rem;font-size:.8rem"></div>
+      <label for="redactOutput">Redacted output (safe to share)</label>
+      <textarea id="redactOutput" rows="7" readonly placeholder="Redacted text will appear here..."></textarea>
     </div>
 
     <div class="review-box" id="reviewBox" hidden>
@@ -1934,7 +1990,7 @@ const tokenUsageText = byId('tokenUsageText');
 const contextWindowText = byId('contextWindowText');
 
 function setActiveTab(tab) {
-  ['evidence', 'notable', 'history'].forEach(name => {
+  ['evidence', 'notable', 'history', 'redact'].forEach(name => {
     byId(name + 'Tab').classList.toggle('active', name === tab);
     byId(name + 'Panel').hidden = name !== tab;
   });
@@ -1943,6 +1999,57 @@ function setActiveTab(tab) {
 byId('evidenceTab').onclick = () => setActiveTab('evidence');
 byId('notableTab').onclick = () => setActiveTab('notable');
 byId('historyTab').onclick = () => setActiveTab('history');
+byId('redactTab').onclick = () => setActiveTab('redact');
+
+byId('redactBtn').onclick = async () => {
+  const raw = byId('redactInput').value || '';
+  if (!raw.trim()) {
+    byId('redactStatus').textContent = 'Paste some text first.';
+    return;
+  }
+  byId('redactBtn').disabled = true;
+  byId('redactStatus').textContent = 'Redacting locally...';
+  try {
+    const res = await fetch('/api/redact', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: raw}),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      byId('redactStatus').textContent = 'Error: ' + (data.error || 'Redaction failed.');
+      return;
+    }
+    byId('redactOutput').value = data.redacted_text || '';
+    byId('redactCopyBtn').disabled = !(data.redacted_text || '').length;
+    const kinds = Object.entries(data.kinds || {}).map(([k, v]) => k + ': ' + v).join(', ') || 'none';
+    const findings = data.audit_findings || [];
+    const auditLabel = findings.length === 0 ? 'Audit: PASS (0 leaks)' : 'Audit: ' + findings.length + ' pattern match(es) remaining';
+    byId('redactStatus').textContent = 'Masked ' + (data.token_count || 0) + ' token(s) (' + kinds + ') · ' + auditLabel;
+  } catch (err) {
+    byId('redactStatus').textContent = 'Error: ' + err.message;
+  } finally {
+    byId('redactBtn').disabled = false;
+  }
+};
+byId('redactCopyBtn').onclick = async () => {
+  const out = byId('redactOutput').value || '';
+  if (!out) return;
+  try {
+    await navigator.clipboard.writeText(out);
+    byId('redactCopyBtn').textContent = 'Copied!';
+    setTimeout(() => { byId('redactCopyBtn').textContent = 'Copy Redacted'; }, 1500);
+  } catch (_) {
+    byId('redactOutput').select();
+    document.execCommand('copy');
+  }
+};
+byId('redactClearBtn').onclick = () => {
+  byId('redactInput').value = '';
+  byId('redactOutput').value = '';
+  byId('redactStatus').textContent = '';
+  byId('redactCopyBtn').disabled = true;
+};
 
 byId('file').onchange = async () => {
   const f = byId('file').files[0];
@@ -2244,7 +2351,12 @@ async function startCurrentJob() {
     const started = await fetch('/api/submissions/' + jobId + '/start', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: byId('modelSelect').value, live: true}),
+      body: JSON.stringify({
+        model: byId('modelSelect').value,
+        thinking_effort: byId('thinkingEffort').value || 'default',
+        conclusion_model: byId('conclusionModelSelect').value || '',
+        live: true,
+      }),
     });
     const data = await started.json();
     if (!started.ok) {
@@ -2629,6 +2741,11 @@ function applyHealth(h) {
   if (sel && h.models && sel.options.length === 0) {
     sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
   }
+  const cSel = byId('conclusionModelSelect');
+  if (cSel && h.models && cSel.options.length <= 1) {
+    cSel.innerHTML = '<option value="" selected>Same as reasoning</option>' +
+      (h.models || []).map(m => '<option value="' + m.id + '">' + m.label + '</option>').join('');
+  }
   const envSel = byId('envSelect');
   const current = (h.environment && h.environment.id) || '';
   if (envSel) {
@@ -2902,6 +3019,8 @@ class Handler(BaseHTTPRequestHandler):
                         match_start.group(1),
                         model=body.get("model"),
                         live=body.get("live"),
+                        thinking_effort=body.get("thinking_effort"),
+                        conclusion_model=body.get("conclusion_model"),
                     )
                 else:
                     self.app.start_job(match_start.group(1))
@@ -2918,6 +3037,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
                 return
             payload = self._read_optional_json_body()
+            if path == "/api/redact":
+                from redact_text import redact_text_payload
+                self.send_json(HTTPStatus.OK, redact_text_payload(str(payload.get("text") or "")))
+                return
             if path == "/api/submissions":
                 job_id = self.app.stage_submission(payload)
                 self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))

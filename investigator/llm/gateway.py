@@ -128,7 +128,8 @@ class InvestigationSession:
             "required_questions": list(getattr(playbook, "required_questions", ())),
             "conclusion_criteria": getattr(playbook, "conclusion_criteria", ""),
         }
-        raw_bundle = {"contract": contract, "investigation": investigation, "timeline": timeline}
+        compact_inv, compact_tl = _compact_for_prompt(investigation, timeline)
+        raw_bundle = {"contract": contract, "investigation": compact_inv, "timeline": compact_tl}
         redacted_bundle = redact_payload(redact_payload(raw_bundle, self.vault), self.vault)
         safe_foundation = self.vault.mask(foundation_prompt) if foundation_prompt else ""
 
@@ -173,6 +174,14 @@ class InvestigationSession:
             self.usage_totals["prompt_tokens"] += self.usage_totals["last_prompt_tokens"]
             self.usage_totals["completion_tokens"] += self.usage_totals["last_completion_tokens"]
             self.usage_totals["total_tokens"] += self.usage_totals["last_total_tokens"]
+        prompt_breakdown = _prompt_size_breakdown(
+            safe_foundation,
+            redacted_bundle["contract"],
+            redacted_investigation,
+            redacted_timeline,
+        )
+        if isinstance(self.last_usage, dict):
+            self.last_usage["prompt_breakdown"] = prompt_breakdown
         self._assert_model_safe(json.dumps(raw_response, default=str))
         validate_decision_payload(raw_response, playbook)
         action = str(raw_response.get("action", "")).lower()
@@ -314,6 +323,123 @@ class InvestigationSession:
     def _ensure_open(self) -> None:
         if self.closed:
             raise RuntimeError("Investigation session is closed and staging was wiped.")
+
+
+_NOISY_SPLUNK_FIELDS = {
+    "_bkt", "_cd", "_indextime", "_serial", "_si", "_subsecond", "_kv",
+    "punct", "linecount", "splunk_server", "splunk_server_group",
+    "eventtype", "tag", "timestartpos", "timeendpos", "event_hash",
+    "date_hour", "date_mday", "date_minute", "date_month", "date_second",
+    "date_wday", "date_year", "date_zone",
+}
+
+
+def _compact_rows(rows: list[Any], *, max_rows: int = 35, max_raw_len: int = 2000) -> list[Any]:
+    """Collapse truly identical log rows (ignoring _time/noisy metadata) and trim oversized _raw."""
+    compacted: list[dict[str, Any]] = []
+    seen_sig: dict[tuple[tuple[str, Any], ...], int] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        cleaned: dict[str, Any] = {}
+        for k, v in row.items():
+            ks = str(k)
+            if v is None or v == "" or ks in _NOISY_SPLUNK_FIELDS or ks.startswith("tag::"):
+                continue
+            if k == "_raw" and isinstance(v, str) and len(v) > max_raw_len:
+                cleaned[k] = v[:max_raw_len] + "...(truncated)"
+            else:
+                cleaned[k] = v
+        sig = tuple(
+            sorted(
+                (
+                    k,
+                    json.dumps(v, sort_keys=True, default=str) if isinstance(v, (dict, list)) else v,
+                )
+                for k, v in cleaned.items()
+                if k != "_time"
+            )
+        )
+        if sig and sig in seen_sig:
+            idx = seen_sig[sig]
+            compacted[idx]["_repeat_count"] = compacted[idx].get("_repeat_count", 1) + 1
+            continue
+        if sig:
+            seen_sig[sig] = len(compacted)
+        compacted.append(cleaned)
+        if len(compacted) >= max_rows:
+            break
+    return compacted
+
+
+def _prompt_size_breakdown(foundation: str, contract: Any, investigation: Any, timeline: Any) -> dict[str, Any]:
+    f_len = len(foundation or "")
+    c_len = len(json.dumps(contract, default=str))
+    i_len = len(json.dumps(investigation, default=str))
+    t_len = len(json.dumps(timeline, default=str))
+    total = max(1, f_len + c_len + i_len + t_len)
+    return {
+        "foundation_pct": round(f_len * 100 / total),
+        "contract_pct": round(c_len * 100 / total),
+        "investigation_pct": round(i_len * 100 / total),
+        "timeline_pct": round(t_len * 100 / total),
+        "total_chars": f_len + c_len + i_len + t_len,
+    }
+
+
+def _compact_for_prompt(investigation: Any, timeline: list[Any]) -> tuple[Any, list[Any]]:
+    """Reduce prompt token growth across turns without dropping distinct forensic evidence."""
+    init_max = 25 if len(timeline) < 3 else 15
+    if isinstance(investigation, dict) and isinstance(investigation.get("initial_evidence"), list):
+        compact_init = []
+        for item in investigation["initial_evidence"]:
+            if not isinstance(item, dict):
+                compact_init.append(item)
+                continue
+            rc = int(item.get("result_count") or 0)
+            if rc == 0:
+                empty_entry: dict[str, Any] = {
+                    "name": item.get("name"),
+                    "result_count": 0,
+                }
+                for meta_key in ("spl", "earliest", "latest"):
+                    if item.get(meta_key):
+                        empty_entry[meta_key] = item[meta_key]
+                compact_init.append(empty_entry)
+            else:
+                rows = item.get("rows") or []
+                compact_init.append({
+                    **item,
+                    "rows": _compact_rows(rows, max_rows=init_max),
+                })
+        investigation = {**investigation, "initial_evidence": compact_init}
+
+    compact_tl: list[Any] = []
+    total_turns = len(timeline)
+    for idx, entry in enumerate(timeline):
+        if not isinstance(entry, dict):
+            compact_tl.append(entry)
+            continue
+        is_recent = idx >= max(0, total_turns - 2)
+        rows_key = "results" if isinstance(entry.get("results"), list) else (
+            "rows" if isinstance(entry.get("rows"), list) else None
+        )
+        if rows_key is not None:
+            rows = entry[rows_key]
+            if len(rows) == 0:
+                trimmed = {k: v for k, v in entry.items() if k not in {"rows", "results", "fields"}}
+            elif is_recent:
+                trimmed = {**entry, rows_key: _compact_rows(rows, max_rows=35)}
+            else:
+                trimmed = {
+                    **entry,
+                    rows_key: _compact_rows(rows, max_rows=15),
+                    "older_turn_compacted": True,
+                }
+            compact_tl.append(trimmed)
+        else:
+            compact_tl.append(entry)
+    return investigation, compact_tl
 
 
 def _mask_string_values(payload: Any, vault: TokenVault) -> Any:

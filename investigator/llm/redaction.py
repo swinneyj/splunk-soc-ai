@@ -20,12 +20,14 @@ FQDN_RE = re.compile(
     re.IGNORECASE,
 )
 HOSTNAME_RE = re.compile(
-    r"\b(?:WKS|NDC|Lab|HOST|SRV|WKSTN|LAPTOP|DESKTOP|VM)-[A-Za-z0-9-]+\b",
+    r"(?<![A-Za-z0-9-])(?:(?:WKS|NDC|Lab|HOST|SRV|WKSTN|LAPTOP|DESKTOP|VM)-[A-Za-z0-9-]+|"
+    r"(?!(?:utf|sha|tls|ssl|http|https|x86|win|rhel|ios|arm|amd|cve|iso|aes\d*|des|rsa|ecdsa|gemini|gpt|claude|ta\d+)-)"
+    r"(?=[A-Za-z0-9-]*\d)[A-Za-z][A-Za-z0-9]{1,15}-[A-Za-z0-9]{2,16}(?:-[A-Za-z0-9]{1,12})?)(?![A-Za-z0-9-])",
     re.IGNORECASE,
 )
 # Negative lookbehind so C:\Users\<ANALYST_USERNAME> is not treated as DOMAIN\user.
 DOMAIN_USER_RE = re.compile(
-    r"(?<![\\:])\b[A-Za-z][A-Za-z0-9._-]{1,32}\\[A-Za-z][A-Za-z0-9._-]{1,64}\b"
+    r"(?<![\\:])\b[A-Za-z][A-Za-z0-9._-]{1,32}\\{1,2}[A-Za-z][A-Za-z0-9._-]{1,64}\b"
 )
 UPN_USER_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9._-]{1,64}@[A-Za-z0-9.-]+\b")
 UNIX_HOME_RE = re.compile(
@@ -35,7 +37,7 @@ LOG_USER_ASSIGN_RE = re.compile(
     r'(?i)\b(acct|user|username|src_user|dest_user|target_user|ruser|luser|suser|duser)\s*=\s*"?([A-Za-z][A-Za-z0-9._-]{1,63})"?'
 )
 LOG_USER_PHRASE_RE = re.compile(
-    r"(?i)\b(for(?:\s+invalid)?\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-|session\s+(?:opened|closed)\s+for\s+user(?:\s+\S+\s+by)?|by)\s+([A-Za-z][A-Za-z0-9._-]{2,63})(?=\(|$|[\s,;])"
+    r"(?i)\b(for(?:\s+invalid)?\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-|session\s+(?:opened|closed)\s+for\s+user(?:\s+\S+\s+by)?)\s+([A-Za-z][A-Za-z0-9._-]{2,63})(?=\(|$|[\s,;])"
 )
 LOG_HOST_ASSIGN_RE = re.compile(
     r'(?i)\b(host|hostname|src_host|dest_host|orig_host|dvc)\s*=\s*"?([A-Za-z0-9][A-Za-z0-9._-]{2,63})"?'
@@ -73,6 +75,7 @@ _SYSTEM_USER_ALLOWLIST = {
     "tss", "cockpit-ws", "nobody4", "noaccess", "n/a", "-",
     "user", "host", "hosts", "hostname", "ip", "edipi", "email", "secret", "mac", "other",
     "false", "true", "local", "splunk", "server", "client",
+    "the", "this", "that", "sourcetype", "index", "default", "search", "query", "rule", "alert",
 }
 
 
@@ -222,12 +225,12 @@ def _field_kind(name: str) -> str | None:
     lowered = re.sub(r"[^a-z0-9]", "", name.lower())
     if lowered in {"user", "srcuser", "destuser", "username", "accountname", "targetusername",
                    "subjectusername", "userid", "srcuserid", "owner", "alertuser",
-                   "ruser", "luser", "suser", "duser", "acct"}:
+                   "ruser", "luser", "suser", "duser", "acct", "funcpoc", "techpoc", "govpoc"}:
         return "USER"
-    if lowered in {"host", "hostname", "srchost", "desthost", "orighost", "dvc", "computer", "affectedhost"}:
+    if lowered in {"host", "hostname", "srchost", "desthost", "orighost", "dvc", "computer", "affectedhost", "domainname"}:
         return "HOST"
     if lowered in {"src", "dest", "srcip", "destip", "destinationip", "destinationips",
-                   "alertdestination", "clientip", "ip", "cip"}:
+                   "alertdestination", "clientip", "ip", "cip", "privateipaddress"}:
         return "IP"
     if lowered in {"edipi", "test-orgid", "cacedipi"}:
         return "EDIPI"

@@ -598,6 +598,94 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertEqual(out, {"action": "conclude"})
         self.assertEqual(provider.last_usage["total_tokens"], 130)
 
+    def test_thinking_effort_sent_and_falls_back_on_http_400(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from llm.gemini import GeminiConfig
+
+        sent_bodies = []
+
+        def fake_urlopen(request, timeout=120):
+            sent_bodies.append(json.loads(request.data.decode("utf-8")))
+            if len(sent_bodies) == 1:
+                raise HTTPError(request.full_url, 400, "Bad Request", hdrs=None, fp=BytesIO(b'{"error":"reasoning_effort unsupported"}'))
+            return _FakeResponse({"choices": [{"finish_reason": "stop", "message": {"content": '{"action":"conclude"}'}}]})
+
+        provider = GeminiProvider(GeminiConfig(
+            api_key="test-key",
+            endpoint_url="https://genai.example.invalid/v1/chat/completions",
+            model="gemini-4-neon",
+            thinking_effort="high",
+        ))
+        with patch("llm.gemini._urlopen", side_effect=fake_urlopen):
+            out = provider.complete_json("sys", "usr")
+        self.assertEqual(out, {"action": "conclude"})
+        self.assertEqual(sent_bodies[0].get("reasoning_effort"), "high")
+        self.assertNotIn("reasoning_effort", sent_bodies[1])
+
+    def test_compact_for_prompt_dedupes_identical_rows_and_compacts_results_timeline(self):
+        from llm.gateway import _compact_for_prompt
+
+        inv = {
+            "initial_evidence": [
+                {"name": "empty_q", "spl": "index=auth user=nobody", "earliest": "-24h", "latest": "now", "result_count": 0, "rows": [], "fields": []},
+                {"name": "dup_q", "result_count": 4, "rows": [
+                    {"_time": "2026-01-01T00:00:00Z", "_cd": "1:1", "host": "h1", "user": "u1", "process": "sudo", "_raw": "same"},
+                    {"_time": "2026-01-01T00:00:05Z", "_cd": "1:2", "host": "h1", "user": "u1", "process": "sudo", "_raw": "same"},
+                    {"_time": "2026-01-01T00:00:10Z", "host": "h1", "user": "u1", "process": "sudo", "src_ip": "10.0.0.5", "_raw": "different"},
+                    {"_time": "2026-01-01T00:00:15Z", "host": "h2", "user": "u2", "process": "bash", "_raw": "line3"},
+                ]},
+            ]
+        }
+        tl = [
+            {"turn_number": 1, "results": [{"host": "h1", "user": f"u{i}"} for i in range(20)]},
+            {"turn_number": 2, "results": [{"host": "h1", "user": f"u{i}"} for i in range(20)]},
+            {"turn_number": 3, "results": [{"host": "h1", "user": f"u{i}"} for i in range(20)]},
+        ]
+        c_inv, c_tl = _compact_for_prompt(inv, tl)
+        self.assertEqual(
+            c_inv["initial_evidence"][0],
+            {"name": "empty_q", "result_count": 0, "spl": "index=auth user=nobody", "earliest": "-24h", "latest": "now"},
+        )
+        self.assertEqual(len(c_inv["initial_evidence"][1]["rows"]), 3)
+        self.assertEqual(c_inv["initial_evidence"][1]["rows"][0]["_repeat_count"], 2)
+        self.assertTrue(c_tl[0]["older_turn_compacted"])
+        self.assertEqual(len(c_tl[0]["results"]), 15)
+        self.assertNotIn("older_turn_compacted", c_tl[1])
+        self.assertEqual(len(c_tl[1]["results"]), 20)
+
+    def test_redacts_cmdb_ip_domain_and_poc_fields(self):
+        from llm.redaction import redact_payload
+        from llm.token_vault import TokenVault
+
+        vault = TokenVault("cmdb-test")
+        row = {
+            "Hostname": "app-srv-01",
+            "PrivateIpAddress": "10.44.55.66",
+            "DomainName": "app-srv-01.prod.example.com",
+            "FuncPOC": "jane.doe",
+            "TechPOC": "john.smith",
+            "GovPOC": "alex.jones",
+            "Purpose": "Web API",
+        }
+        redacted = redact_payload(row, vault)
+        serialized = str(redacted)
+        for secret in ("app-srv-01", "10.44.55.66", "prod.example.com", "jane.doe", "john.smith", "alex.jones"):
+            self.assertNotIn(secret, serialized)
+        self.assertEqual(redacted["Purpose"], "Web API")
+
+    def test_redacts_double_backslash_domain_and_alnum_short_hostnames(self):
+        from llm.redaction import redact_payload
+        from llm.token_vault import TokenVault
+
+        vault = TokenVault("escaped-test")
+        text = "Txxxx\\\\nCitrix, abc1-xxxa\\\\nnotable, host=abc1-xxxa, read-only, utf-8"
+        redacted = redact_payload(text, vault)
+        for secret in ("Txxxx", "Citrix", "abc1-xxxa"):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("read-only", redacted)
+        self.assertIn("utf-8", redacted)
+
 
 if __name__ == "__main__":
     unittest.main()

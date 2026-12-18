@@ -113,6 +113,89 @@ def escape_spl_literal(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _is_ipv4_literal(value: str) -> bool:
+    parts = value.split(".")
+    if len(parts) != 4:
+        return False
+    return all(part.isdigit() and 0 <= int(part) <= 255 for part in parts)
+
+
+def build_cmdb_enrichment_spl(context: dict, initial_results: list[runner.SearchResult] | None = None) -> str | None:
+    """Build a bounded AWS EC2 CMDB lookup SPL for candidate hosts/IPs in the investigation."""
+    skip_values = {"", "unknown", "none", "null", "n/a", "-", "*", "localhost"}
+    raw_candidates: list[str] = []
+    for key in ("host", "destination_ip"):
+        val = str(context.get(key) or "").strip()
+        if val and val.lower() not in skip_values:
+            raw_candidates.append(val)
+    notable = context.get("notable")
+    if isinstance(notable, dict):
+        for key in ("host", "src_host", "dest_host", "orig_host", "dvc", "src", "dest", "src_ip", "dest_ip"):
+            val = str(notable.get(key) or "").strip()
+            if val and val.lower() not in skip_values:
+                raw_candidates.append(val)
+    for result in initial_results or ():
+        for row in (result.rows or ())[:25]:
+            if not isinstance(row, dict):
+                continue
+            for key in ("host", "src_host", "dest_host", "orig_host", "dvc", "src", "dest", "src_ip", "dest_ip"):
+                val = str(row.get(key) or "").strip()
+                if val and val.lower() not in skip_values:
+                    raw_candidates.append(val)
+
+    ips: list[str] = []
+    hosts: list[str] = []
+    for val in raw_candidates:
+        if val.startswith("[") and val.endswith("]"):
+            continue
+        if _is_ipv4_literal(val):
+            if val not in ips and len(ips) < 10:
+                ips.append(val)
+        else:
+            if val not in hosts and len(hosts) < 10:
+                hosts.append(val)
+            if "." in val:
+                short = val.split(".", 1)[0].strip()
+                if short and short.lower() not in skip_values and short not in hosts and len(hosts) < 10:
+                    hosts.append(short)
+
+    clauses: list[str] = []
+    if ips:
+        clauses.append("PrivateIpAddress IN (" + ", ".join(f'"{escape_spl_literal(ip)}"' for ip in ips) + ")")
+    if hosts:
+        clauses.append("Hostname IN (" + ", ".join(f'"{escape_spl_literal(h)}"' for h in hosts) + ")")
+    if not clauses:
+        return None
+    filter_expr = " OR ".join(clauses)
+    return (
+        'index="aws_description" sourcetype="aws:metadata" source="*:ec2_instances" '
+        f"({filter_expr}) "
+        "| dedup InstanceId "
+        "| table OwnerId, Hostname, InstanceId, PlatformDetails, OSVersion, InstanceType, "
+        "State.Name, PrivateIpAddress, Purpose, ServerFunction, Environment, PatchCycle, "
+        "AppTier, Project, Customer, Managed, DomainName, ChangeRequest, NHDSM, BuildDate, "
+        "FuncPOC, TechPOC, GovPOC "
+        "| lookup AWSmos.csv MOnumber as OwnerId OUTPUT MOname as OwnerId"
+    )
+
+
+def collect_cmdb_enrichment(
+    client: object,
+    context: dict,
+    initial_results: list[runner.SearchResult] | None = None,
+) -> runner.SearchResult | None:
+    """Query Splunk D AWS CMDB for host/IP owner, purpose, platform, and POC context."""
+    spl = build_cmdb_enrichment_spl(context, initial_results)
+    if not spl:
+        return None
+    print("[runner] Running Turn-0 CMDB enrichment (aws_description / ec2_instances)...", flush=True)
+    try:
+        return client.search("cmdb_ec2_enrichment", spl, "-24h@h", "now")
+    except (runner.SearchError, ValueError) as exc:
+        print(f"[runner] Turn-0 CMDB enrichment skipped/failed ({exc}); continuing.", flush=True)
+        return None
+
+
 def redact_ad_hoc_text(text: str) -> str:
     """Mask common secret assignments before local reporting or model planning."""
     return AD_HOC_SECRET_PATTERN.sub(lambda match: f"{match.group(1)}=<REDACTED>", text)
@@ -670,6 +753,7 @@ def run_autonomous_turns(
     environment: str,
     client: object,
     live: bool = False,
+    conclusion_model: str = "",
 ) -> Path:
     """Execute bounded planner turns, feeding search failures back to the planner."""
     from llm.gateway import InvestigationSession, attach_session, build_provider, reset_session
@@ -684,6 +768,7 @@ def run_autonomous_turns(
         return _run_autonomous_turns_inner(
             investigation_id, planner_context, playbook, model, foundation_prompt,
             initial_results, environment=environment, client=client, live=live,
+            conclusion_model=conclusion_model,
         )
     finally:
         reset_session()
@@ -700,6 +785,7 @@ def _run_autonomous_turns_inner(
     environment: str,
     client: object,
     live: bool = False,
+    conclusion_model: str = "",
 ) -> Path:
     for turn in range(1, playbook.max_auto_queries + 1):
         timeline = service.investigation_timeline(investigation_id)
@@ -726,6 +812,11 @@ def _run_autonomous_turns_inner(
             u = session.last_usage
             tot = session.usage_totals
             cw = tot.get("context_window")
+            bd = u.get("prompt_breakdown") or {}
+            bd_str = (
+                f" mix=foundation:{bd.get('foundation_pct', 0)}%/init:{bd.get('investigation_pct', 0)}%/timeline:{bd.get('timeline_pct', 0)}%"
+                if bd else ""
+            )
             print(
                 "[runner] Token usage (API): "
                 f"turn_in={u.get('prompt_tokens', 0)} "
@@ -735,7 +826,7 @@ def _run_autonomous_turns_inner(
                 f"session_out={tot.get('completion_tokens', 0)} "
                 f"session_total={tot.get('total_tokens', 0)} "
                 f"calls={tot.get('calls', 0)} "
-                f"context_window={cw if cw else 'unknown'}",
+                f"context_window={cw if cw else 'unknown'}{bd_str}",
                 flush=True,
             )
         if decision.action == "conclude":
@@ -767,14 +858,23 @@ def _run_autonomous_turns_inner(
             display_delta(decision.question_answered, execution["result_count"])
 
     timeline = service.investigation_timeline(investigation_id)
-    print(f"[runner] Query budget exhausted; requesting final Gemini conclusion (model={model})...", flush=True)
+    final_model = str(conclusion_model or "").strip() or model
+    if final_model != model and str(final_model).lower() not in {"mock", "offline", "deterministic"}:
+        from llm.gateway import build_provider, current_session
+
+        os.environ["GEMINI_MODEL"] = final_model
+        os.environ["LLM_GATEWAY_MODEL"] = final_model
+        sess = current_session()
+        if sess is not None:
+            sess.provider = build_provider(None)
+    print(f"[runner] Query budget exhausted; requesting final Gemini conclusion (model={final_model})...", flush=True)
     conclusion = service.request_autonomous_decision(
-        planner_context, timeline, playbook, model, budget_exhausted=True, foundation_prompt=foundation_prompt
+        planner_context, timeline, playbook, final_model, budget_exhausted=True, foundation_prompt=foundation_prompt
     )
     if conclusion.action != "conclude":
         raise RuntimeError("Gemini must conclude after the automatic query budget is exhausted.")
     final_conclusion = conclusion.conclusion or {}
-    report_path = persist_final_conclusion(investigation_id, initial_results, final_conclusion, model, "query-budget-exhausted")
+    report_path = persist_final_conclusion(investigation_id, initial_results, final_conclusion, final_model, "query-budget-exhausted")
     display_conclusion(final_conclusion, report_path, budget_exhausted=True)
     return report_path
 
@@ -791,8 +891,12 @@ def main() -> int:
     evidence.add_argument("--earliest", help="Required with --input-file/--paste when evidence lacks ISO-8601 timestamps.")
     evidence.add_argument("--latest", help="Required with --input-file/--paste when evidence lacks ISO-8601 timestamps.")
     parser.add_argument("--model", default="mock", help="Model ID (e.g. mock, gemini-2.5-flash, or configured GEMINI_MODEL / LLM_GATEWAY_MODEL).")
+    parser.add_argument("--conclusion-model", default="", help="Optional deeper model ID for final synthesis when query budget is exhausted.")
+    parser.add_argument("--thinking-effort", choices=["default", "low", "medium", "high"], default="default", help="Reasoning/thinking effort for supported gateways.")
     parser.add_argument("--live", action="store_true", help="Show SPL, evidence delta, and ten-row samples for each turn.")
     args = parser.parse_args()
+    if args.thinking_effort != "default":
+        os.environ["GEMINI_THINKING_EFFORT"] = args.thinking_effort
     ad_hoc = bool(args.input_file or args.paste)
     if sum(bool(value) for value in (ad_hoc, args.investigation_id, args.notable_file)) > 1:
         parser.error("Choose only one of ad hoc evidence, --investigation-id, or --notable-file.")
@@ -898,6 +1002,12 @@ def main() -> int:
             initial_results.append(result)
             if args.live:
                 display_delta(query.rationale, len(result.rows))
+        if profile.environment_id == "cloud-es":
+            cmdb_result = collect_cmdb_enrichment(client, context, initial_results)
+            if cmdb_result is not None:
+                initial_results.append(cmdb_result)
+                if args.live:
+                    display_delta(cmdb_result.name, len(cmdb_result.rows))
     elif initial_queries:
         print("[runner] Skipping initial Splunk queries (local mode / no Splunk target).", flush=True)
     print(f"[runner] Persisting {len(initial_results)} initial search(es) to local investigation storage", flush=True)
@@ -929,6 +1039,13 @@ def main() -> int:
             f"Read-only Splunk target: {profile.display_name}. "
             "Issue bounded approved SPL only when it is needed to corroborate the alert.\n"
         )
+        if profile.environment_id == "cloud-es":
+            foundation_prompt += (
+                "CMDB enrichment source available on Splunk D: "
+                "`index=\"aws_description\" sourcetype=\"aws:metadata\" source=\"*:ec2_instances\"` "
+                "(with `| lookup AWSmos.csv MOnumber as OwnerId OUTPUT MOname as OwnerId`) for "
+                "Hostname, PrivateIpAddress, InstanceId, OwnerId (Mission Owner), Purpose, ServerFunction, Environment, PlatformDetails, State.Name, and POCs.\n"
+            )
     planner_context = {
         **context,
         "turn_zero": bootstrap_context,
@@ -952,6 +1069,7 @@ def main() -> int:
         environment=profile.environment_id,
         client=client,
         live=args.live,
+        conclusion_model=args.conclusion_model,
     )
     return 0
 
