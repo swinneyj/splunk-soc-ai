@@ -326,6 +326,31 @@ class WebHttpTests(unittest.TestCase):
                     self._stop_server(server, thread)
                     app.cleanup()
 
+    def test_redact_endpoint_masks_identifiers_and_runs_audit(self):
+        with TemporaryDirectory() as directory:
+            app = web.InvestigationWebApp(Path(directory))
+            server, thread = self._start_server(app)
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/redact",
+                    body=json.dumps({"text": "user=CORP\\jdoe host=srv-01.corp.example.com ip=10.1.2.3"}),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read())
+                self.assertEqual(resp.status, 200)
+                self.assertNotIn("jdoe", body["redacted_text"])
+                self.assertNotIn("srv-01.corp.example.com", body["redacted_text"])
+                self.assertNotIn("10.1.2.3", body["redacted_text"])
+                self.assertGreaterEqual(body["token_count"], 3)
+                self.assertEqual(body["audit_findings"], [])
+            finally:
+                conn.close()
+                self._stop_server(server, thread)
+                app.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

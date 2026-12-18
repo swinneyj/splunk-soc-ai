@@ -1714,6 +1714,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
       <button class="tab" id="notableTab" type="button">Incident Review</button>
       <button class="tab" id="historyTab" type="button">Recent runs</button>
+      <button class="tab" id="redactTab" type="button">Redact Text</button>
     </div>
 
     <div style="margin-bottom:.75rem">
@@ -1851,6 +1852,19 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <div class="history-list" id="historyList"><span class="muted">No saved investigations yet.</span></div>
     </div>
 
+    <div id="redactPanel" hidden>
+      <label for="redactInput" style="margin-top:0">Paste raw logs, JSON, or audit output</label>
+      <textarea id="redactInput" rows="7" placeholder="Paste Splunk logs, JSON, or terminal text here to redact usernames, hostnames, IPs, emails, EDIPIs, and secrets locally..."></textarea>
+      <div class="btn-row">
+        <button id="redactBtn" type="button">Redact Text</button>
+        <button id="redactCopyBtn" type="button" class="secondary" disabled>Copy Redacted</button>
+        <button id="redactClearBtn" type="button" class="secondary">Clear</button>
+      </div>
+      <div id="redactStatus" class="muted" style="margin-top:.5rem;font-size:.8rem"></div>
+      <label for="redactOutput">Redacted output (safe to share)</label>
+      <textarea id="redactOutput" rows="7" readonly placeholder="Redacted text will appear here..."></textarea>
+    </div>
+
     <div class="review-box" id="reviewBox" hidden>
       <h3 style="margin-top:0">2. Analyst Review Gate</h3>
       <p class="muted" id="reviewSummary" style="margin:.25rem 0 .5rem">Inspect staged parameters before launching the read-only runner.</p>
@@ -1976,7 +1990,7 @@ const tokenUsageText = byId('tokenUsageText');
 const contextWindowText = byId('contextWindowText');
 
 function setActiveTab(tab) {
-  ['evidence', 'notable', 'history'].forEach(name => {
+  ['evidence', 'notable', 'history', 'redact'].forEach(name => {
     byId(name + 'Tab').classList.toggle('active', name === tab);
     byId(name + 'Panel').hidden = name !== tab;
   });
@@ -1985,6 +1999,57 @@ function setActiveTab(tab) {
 byId('evidenceTab').onclick = () => setActiveTab('evidence');
 byId('notableTab').onclick = () => setActiveTab('notable');
 byId('historyTab').onclick = () => setActiveTab('history');
+byId('redactTab').onclick = () => setActiveTab('redact');
+
+byId('redactBtn').onclick = async () => {
+  const raw = byId('redactInput').value || '';
+  if (!raw.trim()) {
+    byId('redactStatus').textContent = 'Paste some text first.';
+    return;
+  }
+  byId('redactBtn').disabled = true;
+  byId('redactStatus').textContent = 'Redacting locally...';
+  try {
+    const res = await fetch('/api/redact', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: raw}),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      byId('redactStatus').textContent = 'Error: ' + (data.error || 'Redaction failed.');
+      return;
+    }
+    byId('redactOutput').value = data.redacted_text || '';
+    byId('redactCopyBtn').disabled = !(data.redacted_text || '').length;
+    const kinds = Object.entries(data.kinds || {}).map(([k, v]) => k + ': ' + v).join(', ') || 'none';
+    const findings = data.audit_findings || [];
+    const auditLabel = findings.length === 0 ? 'Audit: PASS (0 leaks)' : 'Audit: ' + findings.length + ' pattern match(es) remaining';
+    byId('redactStatus').textContent = 'Masked ' + (data.token_count || 0) + ' token(s) (' + kinds + ') · ' + auditLabel;
+  } catch (err) {
+    byId('redactStatus').textContent = 'Error: ' + err.message;
+  } finally {
+    byId('redactBtn').disabled = false;
+  }
+};
+byId('redactCopyBtn').onclick = async () => {
+  const out = byId('redactOutput').value || '';
+  if (!out) return;
+  try {
+    await navigator.clipboard.writeText(out);
+    byId('redactCopyBtn').textContent = 'Copied!';
+    setTimeout(() => { byId('redactCopyBtn').textContent = 'Copy Redacted'; }, 1500);
+  } catch (_) {
+    byId('redactOutput').select();
+    document.execCommand('copy');
+  }
+};
+byId('redactClearBtn').onclick = () => {
+  byId('redactInput').value = '';
+  byId('redactOutput').value = '';
+  byId('redactStatus').textContent = '';
+  byId('redactCopyBtn').disabled = true;
+};
 
 byId('file').onchange = async () => {
   const f = byId('file').files[0];
@@ -2972,6 +3037,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
                 return
             payload = self._read_optional_json_body()
+            if path == "/api/redact":
+                from redact_text import redact_text_payload
+                self.send_json(HTTPStatus.OK, redact_text_payload(str(payload.get("text") or "")))
+                return
             if path == "/api/submissions":
                 job_id = self.app.stage_submission(payload)
                 self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
