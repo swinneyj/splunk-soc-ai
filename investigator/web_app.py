@@ -190,6 +190,8 @@ class Job:
     model: str = DEFAULT_MODEL
     environment: str = "cloud-es"
     live_mode: bool = True
+    thinking_effort: str = "default"
+    conclusion_model: str = ""
     state: str = "review"
     stage: str = "Awaiting analyst approval"
     progress_percent: int = 0
@@ -829,7 +831,14 @@ class InvestigationWebApp:
         self._persist_job(job_id)
         return job_id
 
-    def start_job(self, job_id: str, model: str | None = None, live: bool | None = None) -> Job:
+    def start_job(
+        self,
+        job_id: str,
+        model: str | None = None,
+        live: bool | None = None,
+        thinking_effort: str | None = None,
+        conclusion_model: str | None = None,
+    ) -> Job:
         with self.lock:
             job = self.jobs.get(job_id)
             if not job:
@@ -845,6 +854,16 @@ class InvestigationWebApp:
                 job.model = model
             if live is not None:
                 job.live_mode = bool(live)
+            if thinking_effort is not None:
+                norm_effort = str(thinking_effort).strip().lower()
+                if norm_effort not in {"", "default", "low", "medium", "high"}:
+                    raise ValueError("thinking_effort must be default, low, medium, or high.")
+                job.thinking_effort = norm_effort or "default"
+            if conclusion_model is not None:
+                cm = str(conclusion_model).strip()
+                if cm and not is_valid_model_id(cm):
+                    raise ValueError(f"Unsupported conclusion model: {cm}")
+                job.conclusion_model = cm
             job.state = "running"
             job.stage = "Launching investigator process"
             job.progress_percent = 5
@@ -887,6 +906,10 @@ class InvestigationWebApp:
             ]
         if job.live_mode:
             command.append("--live")
+        if job.thinking_effort and job.thinking_effort != "default":
+            command.extend(["--thinking-effort", job.thinking_effort])
+        if job.conclusion_model:
+            command.extend(["--conclusion-model", job.conclusion_model])
 
         job.command_preview = "PS> & " + " ".join(
             f"'{part}'" if " " in part else part for part in command
@@ -900,6 +923,8 @@ class InvestigationWebApp:
         if job.model and job.model not in {"mock", "offline", "deterministic"}:
             environment["GEMINI_MODEL"] = job.model
             environment["LLM_GATEWAY_MODEL"] = job.model
+        if job.thinking_effort and job.thinking_effort != "default":
+            environment["GEMINI_THINKING_EFFORT"] = job.thinking_effort
         try:
             job.process = subprocess.Popen(
                 command,
@@ -1694,6 +1719,23 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     <div style="margin-bottom:.75rem">
       <label for="modelSelect" style="margin-top:0">Reasoning model</label>
       <select id="modelSelect" title="Configured reasoning model"></select>
+      <div class="row" style="margin-top:.45rem">
+        <div>
+          <label for="thinkingEffort" style="margin-top:0">Thinking effort</label>
+          <select id="thinkingEffort" title="Reasoning effort passed to supported gateways (auto-falls back if unsupported)">
+            <option value="default" selected>Gateway default</option>
+            <option value="low">Low (fast / fewer tokens)</option>
+            <option value="medium">Medium (balanced)</option>
+            <option value="high">High (deep reasoning)</option>
+          </select>
+        </div>
+        <div>
+          <label for="conclusionModelSelect" style="margin-top:0">Conclusion model</label>
+          <select id="conclusionModelSelect" title="Optional deeper model for final synthesis only">
+            <option value="" selected>Same as reasoning</option>
+          </select>
+        </div>
+      </div>
     </div>
 
     <div id="evidencePanel">
@@ -2244,7 +2286,12 @@ async function startCurrentJob() {
     const started = await fetch('/api/submissions/' + jobId + '/start', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: byId('modelSelect').value, live: true}),
+      body: JSON.stringify({
+        model: byId('modelSelect').value,
+        thinking_effort: byId('thinkingEffort').value || 'default',
+        conclusion_model: byId('conclusionModelSelect').value || '',
+        live: true,
+      }),
     });
     const data = await started.json();
     if (!started.ok) {
@@ -2629,6 +2676,11 @@ function applyHealth(h) {
   if (sel && h.models && sel.options.length === 0) {
     sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
   }
+  const cSel = byId('conclusionModelSelect');
+  if (cSel && h.models && cSel.options.length <= 1) {
+    cSel.innerHTML = '<option value="" selected>Same as reasoning</option>' +
+      (h.models || []).map(m => '<option value="' + m.id + '">' + m.label + '</option>').join('');
+  }
   const envSel = byId('envSelect');
   const current = (h.environment && h.environment.id) || '';
   if (envSel) {
@@ -2902,6 +2954,8 @@ class Handler(BaseHTTPRequestHandler):
                         match_start.group(1),
                         model=body.get("model"),
                         live=body.get("live"),
+                        thinking_effort=body.get("thinking_effort"),
+                        conclusion_model=body.get("conclusion_model"),
                     )
                 else:
                     self.app.start_job(match_start.group(1))

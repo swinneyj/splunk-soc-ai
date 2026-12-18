@@ -670,6 +670,7 @@ def run_autonomous_turns(
     environment: str,
     client: object,
     live: bool = False,
+    conclusion_model: str = "",
 ) -> Path:
     """Execute bounded planner turns, feeding search failures back to the planner."""
     from llm.gateway import InvestigationSession, attach_session, build_provider, reset_session
@@ -684,6 +685,7 @@ def run_autonomous_turns(
         return _run_autonomous_turns_inner(
             investigation_id, planner_context, playbook, model, foundation_prompt,
             initial_results, environment=environment, client=client, live=live,
+            conclusion_model=conclusion_model,
         )
     finally:
         reset_session()
@@ -700,6 +702,7 @@ def _run_autonomous_turns_inner(
     environment: str,
     client: object,
     live: bool = False,
+    conclusion_model: str = "",
 ) -> Path:
     for turn in range(1, playbook.max_auto_queries + 1):
         timeline = service.investigation_timeline(investigation_id)
@@ -767,14 +770,23 @@ def _run_autonomous_turns_inner(
             display_delta(decision.question_answered, execution["result_count"])
 
     timeline = service.investigation_timeline(investigation_id)
-    print(f"[runner] Query budget exhausted; requesting final Gemini conclusion (model={model})...", flush=True)
+    final_model = str(conclusion_model or "").strip() or model
+    if final_model != model and str(final_model).lower() not in {"mock", "offline", "deterministic"}:
+        from llm.gateway import build_provider, current_session
+
+        os.environ["GEMINI_MODEL"] = final_model
+        os.environ["LLM_GATEWAY_MODEL"] = final_model
+        sess = current_session()
+        if sess is not None:
+            sess.provider = build_provider(None)
+    print(f"[runner] Query budget exhausted; requesting final Gemini conclusion (model={final_model})...", flush=True)
     conclusion = service.request_autonomous_decision(
-        planner_context, timeline, playbook, model, budget_exhausted=True, foundation_prompt=foundation_prompt
+        planner_context, timeline, playbook, final_model, budget_exhausted=True, foundation_prompt=foundation_prompt
     )
     if conclusion.action != "conclude":
         raise RuntimeError("Gemini must conclude after the automatic query budget is exhausted.")
     final_conclusion = conclusion.conclusion or {}
-    report_path = persist_final_conclusion(investigation_id, initial_results, final_conclusion, model, "query-budget-exhausted")
+    report_path = persist_final_conclusion(investigation_id, initial_results, final_conclusion, final_model, "query-budget-exhausted")
     display_conclusion(final_conclusion, report_path, budget_exhausted=True)
     return report_path
 
@@ -791,8 +803,12 @@ def main() -> int:
     evidence.add_argument("--earliest", help="Required with --input-file/--paste when evidence lacks ISO-8601 timestamps.")
     evidence.add_argument("--latest", help="Required with --input-file/--paste when evidence lacks ISO-8601 timestamps.")
     parser.add_argument("--model", default="mock", help="Model ID (e.g. mock, gemini-2.5-flash, or configured GEMINI_MODEL / LLM_GATEWAY_MODEL).")
+    parser.add_argument("--conclusion-model", default="", help="Optional deeper model ID for final synthesis when query budget is exhausted.")
+    parser.add_argument("--thinking-effort", choices=["default", "low", "medium", "high"], default="default", help="Reasoning/thinking effort for supported gateways.")
     parser.add_argument("--live", action="store_true", help="Show SPL, evidence delta, and ten-row samples for each turn.")
     args = parser.parse_args()
+    if args.thinking_effort != "default":
+        os.environ["GEMINI_THINKING_EFFORT"] = args.thinking_effort
     ad_hoc = bool(args.input_file or args.paste)
     if sum(bool(value) for value in (ad_hoc, args.investigation_id, args.notable_file)) > 1:
         parser.error("Choose only one of ad hoc evidence, --investigation-id, or --notable-file.")
@@ -952,6 +968,7 @@ def main() -> int:
         environment=profile.environment_id,
         client=client,
         live=args.live,
+        conclusion_model=args.conclusion_model,
     )
     return 0
 

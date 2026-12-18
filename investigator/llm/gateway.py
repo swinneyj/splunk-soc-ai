@@ -128,7 +128,8 @@ class InvestigationSession:
             "required_questions": list(getattr(playbook, "required_questions", ())),
             "conclusion_criteria": getattr(playbook, "conclusion_criteria", ""),
         }
-        raw_bundle = {"contract": contract, "investigation": investigation, "timeline": timeline}
+        compact_inv, compact_tl = _compact_for_prompt(investigation, timeline)
+        raw_bundle = {"contract": contract, "investigation": compact_inv, "timeline": compact_tl}
         redacted_bundle = redact_payload(redact_payload(raw_bundle, self.vault), self.vault)
         safe_foundation = self.vault.mask(foundation_prompt) if foundation_prompt else ""
 
@@ -314,6 +315,88 @@ class InvestigationSession:
     def _ensure_open(self) -> None:
         if self.closed:
             raise RuntimeError("Investigation session is closed and staging was wiped.")
+
+
+def _compact_rows(rows: list[Any], *, max_rows: int = 35, max_raw_len: int = 800) -> list[Any]:
+    """Collapse repetitive log rows by signature and trim oversized _raw strings."""
+    compacted: list[dict[str, Any]] = []
+    seen_sig: dict[tuple[Any, ...], int] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sig = (
+            row.get("host") or row.get("src_host") or row.get("orig_host"),
+            row.get("user") or row.get("src_user") or row.get("dest_user"),
+            row.get("process_name") or row.get("process"),
+            row.get("dest") or row.get("dest_ip"),
+            row.get("action") or row.get("signature") or row.get("type"),
+            row.get("command") or row.get("cmdline") or row.get("exe"),
+        )
+        if any(sig) and sig in seen_sig:
+            idx = seen_sig[sig]
+            compacted[idx]["_repeat_count"] = compacted[idx].get("_repeat_count", 1) + 1
+            continue
+        cleaned: dict[str, Any] = {}
+        for k, v in row.items():
+            if v is None or v == "" or str(k).startswith("tag::"):
+                continue
+            if k == "_raw" and isinstance(v, str) and len(v) > max_raw_len:
+                cleaned[k] = v[:max_raw_len] + "...(truncated)"
+            else:
+                cleaned[k] = v
+        if any(sig):
+            seen_sig[sig] = len(compacted)
+        compacted.append(cleaned)
+        if len(compacted) >= max_rows:
+            break
+    return compacted
+
+
+def _compact_for_prompt(investigation: Any, timeline: list[Any]) -> tuple[Any, list[Any]]:
+    """Reduce prompt token growth across turns without altering local/report data."""
+    if isinstance(investigation, dict) and isinstance(investigation.get("initial_evidence"), list):
+        compact_init = []
+        for item in investigation["initial_evidence"]:
+            if not isinstance(item, dict):
+                compact_init.append(item)
+                continue
+            rc = int(item.get("result_count") or 0)
+            if rc == 0:
+                compact_init.append({
+                    "name": item.get("name"),
+                    "result_count": 0,
+                })
+            else:
+                rows = item.get("rows") or []
+                compact_init.append({
+                    **item,
+                    "rows": _compact_rows(rows, max_rows=25),
+                })
+        investigation = {**investigation, "initial_evidence": compact_init}
+
+    compact_tl: list[Any] = []
+    total_turns = len(timeline)
+    for idx, entry in enumerate(timeline):
+        if not isinstance(entry, dict):
+            compact_tl.append(entry)
+            continue
+        is_recent = idx >= max(0, total_turns - 2)
+        rows = entry.get("rows")
+        if isinstance(rows, list):
+            if len(rows) == 0:
+                trimmed = {k: v for k, v in entry.items() if k not in {"rows", "fields"}}
+            elif is_recent:
+                trimmed = {**entry, "rows": _compact_rows(rows, max_rows=35)}
+            else:
+                trimmed = {
+                    **entry,
+                    "rows": _compact_rows(rows, max_rows=5),
+                    "older_turn_compacted": True,
+                }
+            compact_tl.append(trimmed)
+        else:
+            compact_tl.append(entry)
+    return investigation, compact_tl
 
 
 def _mask_string_values(payload: Any, vault: TokenVault) -> Any:

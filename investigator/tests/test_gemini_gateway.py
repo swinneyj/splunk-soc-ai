@@ -598,6 +598,58 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertEqual(out, {"action": "conclude"})
         self.assertEqual(provider.last_usage["total_tokens"], 130)
 
+    def test_thinking_effort_sent_and_falls_back_on_http_400(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from llm.gemini import GeminiConfig
+
+        sent_bodies = []
+
+        def fake_urlopen(request, timeout=120):
+            sent_bodies.append(json.loads(request.data.decode("utf-8")))
+            if len(sent_bodies) == 1:
+                raise HTTPError(request.full_url, 400, "Bad Request", hdrs=None, fp=BytesIO(b'{"error":"reasoning_effort unsupported"}'))
+            return _FakeResponse({"choices": [{"finish_reason": "stop", "message": {"content": '{"action":"conclude"}'}}]})
+
+        provider = GeminiProvider(GeminiConfig(
+            api_key="test-key",
+            endpoint_url="https://genai.example.invalid/v1/chat/completions",
+            model="gemini-4-neon",
+            thinking_effort="high",
+        ))
+        with patch("llm.gemini._urlopen", side_effect=fake_urlopen):
+            out = provider.complete_json("sys", "usr")
+        self.assertEqual(out, {"action": "conclude"})
+        self.assertEqual(sent_bodies[0].get("reasoning_effort"), "high")
+        self.assertNotIn("reasoning_effort", sent_bodies[1])
+
+    def test_compact_for_prompt_dedupes_rows_and_compacts_older_turns(self):
+        from llm.gateway import _compact_for_prompt
+
+        inv = {
+            "initial_evidence": [
+                {"name": "empty_q", "result_count": 0, "rows": [], "fields": []},
+                {"name": "dup_q", "result_count": 3, "rows": [
+                    {"host": "h1", "user": "u1", "process": "sudo", "_raw": "line1"},
+                    {"host": "h1", "user": "u1", "process": "sudo", "_raw": "line2"},
+                    {"host": "h2", "user": "u2", "process": "bash", "_raw": "line3"},
+                ]},
+            ]
+        }
+        tl = [
+            {"turn": 1, "rows": [{"host": "h1", "user": f"u{i}"} for i in range(10)]},
+            {"turn": 2, "rows": [{"host": "h1", "user": f"u{i}"} for i in range(10)]},
+            {"turn": 3, "rows": [{"host": "h1", "user": f"u{i}"} for i in range(10)]},
+        ]
+        c_inv, c_tl = _compact_for_prompt(inv, tl)
+        self.assertEqual(c_inv["initial_evidence"][0], {"name": "empty_q", "result_count": 0})
+        self.assertEqual(len(c_inv["initial_evidence"][1]["rows"]), 2)
+        self.assertEqual(c_inv["initial_evidence"][1]["rows"][0]["_repeat_count"], 2)
+        self.assertTrue(c_tl[0]["older_turn_compacted"])
+        self.assertEqual(len(c_tl[0]["rows"]), 5)
+        self.assertNotIn("older_turn_compacted", c_tl[1])
+        self.assertEqual(len(c_tl[1]["rows"]), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
