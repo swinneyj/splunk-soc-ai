@@ -1637,6 +1637,7 @@ header p{margin:.15rem 0 0;color:var(--muted);font-size:.85rem}
 .badge.warn{border-color:#92400e;color:#fde68a;background:rgba(120,53,15,.35)}
 .badge.ro{border-color:#0369a1;color:#7dd3fc;background:rgba(7,89,133,.35)}
 main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-columns:minmax(360px,460px) minmax(0,1fr);gap:1.25rem;align-items:start}
+main.cve-wide>section.card:first-child{grid-column:1 / -1}
 @media(max-width:980px){main{grid-template-columns:1fr}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:1rem;box-shadow:0 6px 24px rgba(0,0,0,.25)}
 .card h2{margin:0 0 .75rem;font-size:1rem;color:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
@@ -1727,11 +1728,14 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .pill.review{background:#334155;color:#e2e8f0}
 details{margin-top:.75rem}
 summary{cursor:pointer;color:var(--muted);font-size:.82rem}
-.cve-table-wrap{max-height:18rem;overflow:auto;border:1px solid var(--border);border-radius:6px;background:#0b1220;margin-top:.5rem}
-.cve-table{width:100%;border-collapse:collapse;font-size:.78rem}
-.cve-table th,.cve-table td{padding:.42rem .55rem;border-bottom:1px solid rgba(51,65,85,.5);text-align:left;vertical-align:top}
+.cve-table-wrap{max-height:26rem;overflow:auto;border:1px solid var(--border);border-radius:6px;background:#0b1220;margin-top:.5rem}
+.cve-table{width:100%;border-collapse:collapse;font-size:.82rem}
+.cve-table th,.cve-table td{padding:.5rem .65rem;border-bottom:1px solid rgba(51,65,85,.5);text-align:left;vertical-align:top}
 .cve-table th{position:sticky;top:0;background:#111c2f;color:var(--muted);font-weight:700;cursor:pointer;user-select:none;white-space:nowrap}
+.cve-table td.cve-nowrap{white-space:nowrap}
 .cve-table tr:hover td{background:rgba(56,189,248,.08);cursor:pointer}
+.cve-search-row{display:flex;gap:.5rem;margin-top:.5rem;align-items:center}
+.cve-search-row input{flex:1;margin:0}
 .kev-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#7f1d1d;color:#fecaca}
 .os-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#78350f;color:#fde68a;margin-left:.25rem}
 .cvss-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#1e293b;color:#e2e8f0}
@@ -1783,9 +1787,9 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <div>
           <label for="thinkingEffort" style="margin-top:0">Thinking effort</label>
           <select id="thinkingEffort" title="Reasoning effort passed to supported gateways (auto-falls back if unsupported)">
-            <option value="default" selected>Gateway default</option>
+            <option value="default">Gateway default</option>
             <option value="low">Low (fast / fewer tokens)</option>
-            <option value="medium">Medium (balanced)</option>
+            <option value="medium" selected>Medium (balanced)</option>
             <option value="high">High (deep reasoning)</option>
           </select>
         </div>
@@ -1889,6 +1893,10 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <button id="cveEmergingTabBtn" type="button" class="secondary xs">All Emerging (NVD)</button>
         <button id="cveRefreshBtn" type="button" class="secondary xs">Refresh Feed</button>
         <button id="cveManualBtn" type="button" class="secondary xs">Manual CVE...</button>
+      </div>
+      <div class="cve-search-row">
+        <input id="cveSearchInput" type="search" placeholder="Search CVE number (e.g. 2026-152070) or product/vendor keyword...">
+        <button id="cveSearchClear" type="button" class="secondary xs">Clear</button>
       </div>
       <div class="muted" id="cveFeedStatus" style="font-size:.73rem;margin-top:.35rem">Click a tab or Refresh Feed to load CVEs.</div>
       <div class="cve-table-wrap">
@@ -2110,6 +2118,8 @@ function setActiveTab(tab) {
     byId(name + 'Tab').classList.toggle('active', name === tab);
     byId(name + 'Panel').hidden = name !== tab;
   });
+  const mainEl = document.querySelector('main');
+  if (mainEl) mainEl.classList.toggle('cve-wide', tab === 'cve');
   if (tab === 'history') loadHistory();
   if (tab === 'cve' && !cveLoadedOnce) loadCveFeed('priority', false);
 }
@@ -2125,6 +2135,7 @@ let cveRowsCache = [];
 let cveSortKey = 'published';
 let cveSortAsc = false;
 let cveModalIsOs = false;
+let cveFilterQuery = '';
 
 function escHtml(val) {
   return String(val == null ? '' : val)
@@ -2133,11 +2144,21 @@ function escHtml(val) {
 
 function renderCveTable() {
   const tbody = byId('cveTableBody');
-  if (!cveRowsCache.length) {
-    tbody.innerHTML = '<tr><td colspan="4" class="muted">No CVEs in cache for this tab. Try Refresh Feed or Manual CVE.</td></tr>';
+  const q = (cveFilterQuery || '').trim().toLowerCase();
+  const filtered = q
+    ? cveRowsCache.filter(r => {
+        const hay = [r.cve_id, r.impact_summary, r.vendor, r.product, r.suggested_keyword]
+          .map(x => String(x || '').toLowerCase()).join(' ');
+        return hay.includes(q);
+      })
+    : cveRowsCache;
+  if (!filtered.length) {
+    tbody.innerHTML = q
+      ? '<tr><td colspan="4" class="muted">No cached CVEs match "' + escHtml(cveFilterQuery.trim()) + '". Use Manual CVE... to hunt it directly.</td></tr>'
+      : '<tr><td colspan="4" class="muted">No CVEs in cache for this tab. Try Refresh Feed or Manual CVE.</td></tr>';
     return;
   }
-  const rows = [...cveRowsCache].sort((a, b) => {
+  const rows = [...filtered].sort((a, b) => {
     if (cveSortKey === 'score') {
       const av = (a.is_kev ? 100 : 0) + (Number(a.cvss_score) || 0);
       const bv = (b.is_kev ? 100 : 0) + (Number(b.cvss_score) || 0);
@@ -2147,7 +2168,7 @@ function renderCveTable() {
     const bv = String(b[cveSortKey] || '');
     return cveSortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
   });
-  tbody.innerHTML = rows.slice(0, 100).map(r => {
+  tbody.innerHTML = rows.map(r => {
     const badges = [
       r.is_kev ? '<span class="kev-pill">KEV</span>' : '',
       r.cvss_score != null ? '<span class="cvss-pill">CVSS ' + escHtml(r.cvss_score) + '</span>' : '',
@@ -2155,10 +2176,10 @@ function renderCveTable() {
     ].filter(Boolean).join(' ');
     const pub = String(r.published || '').slice(0, 10);
     return '<tr data-cve="' + escHtml(r.cve_id) + '">'
-      + '<td><strong>' + escHtml(r.cve_id) + '</strong></td>'
+      + '<td class="cve-nowrap"><strong>' + escHtml(r.cve_id) + '</strong></td>'
       + '<td>' + escHtml(r.impact_summary) + '</td>'
-      + '<td style="white-space:nowrap">' + (badges || '—') + '</td>'
-      + '<td style="white-space:nowrap">' + escHtml(pub) + '</td>'
+      + '<td class="cve-nowrap">' + (badges || '—') + '</td>'
+      + '<td class="cve-nowrap">' + escHtml(pub) + '</td>'
       + '</tr>';
   }).join('');
   tbody.querySelectorAll('tr[data-cve]').forEach(tr => {
@@ -2245,6 +2266,15 @@ byId('cvePriorityTabBtn').onclick = () => loadCveFeed('priority', false);
 byId('cveEmergingTabBtn').onclick = () => loadCveFeed('emerging', false);
 byId('cveRefreshBtn').onclick = () => loadCveFeed(cveCurrentTab, true);
 byId('cveManualBtn').onclick = () => openCveModal(null);
+byId('cveSearchInput').addEventListener('input', e => {
+  cveFilterQuery = e.target.value || '';
+  renderCveTable();
+});
+byId('cveSearchClear').onclick = () => {
+  cveFilterQuery = '';
+  byId('cveSearchInput').value = '';
+  renderCveTable();
+};
 byId('cveModalCancel').onclick = () => { byId('cveModalBackdrop').hidden = true; };
 document.querySelectorAll('#cvePanel th[data-sort]').forEach(th => {
   th.onclick = () => {
@@ -3020,20 +3050,36 @@ byId('autoTriageMaxHr').onchange = saveAutoTriage;
 loadAutoTriage();
 setInterval(() => { if (byId('autoTriageToggle').checked) loadAutoTriage(); }, 15000);
 
+function pickPreferredModel(models, targetToken, avoidTools, fallbackId) {
+  const list = models || [];
+  const norm = s => String(s || '').toLowerCase();
+  const isToolModel = m => {
+    const id = norm(m.id);
+    const label = norm(m.label);
+    return id.includes('withtools') || id.includes('with-tools') || id.includes('with_tools')
+      || label.includes('with tools') || label.includes('withtools');
+  };
+  const exact = list.find(m => norm(m.id) === norm(targetToken));
+  if (exact && (!avoidTools || !isToolModel(exact))) return exact.id;
+  const match = list.find(m => norm(m.id).includes(norm(targetToken)) && (!avoidTools || !isToolModel(m)));
+  if (match) return match.id;
+  const labelMatch = list.find(m => norm(m.label).includes(norm(targetToken)) && (!avoidTools || !isToolModel(m)));
+  if (labelMatch) return labelMatch.id;
+  return fallbackId;
+}
+
 function applyHealth(h) {
   const sel = byId('modelSelect');
-  if (sel && !(sel.options && sel.options.length)) {
-    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
-  } else if (sel && (!sel.options || !sel.options.length) && h.models) {
-    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
-  }
   if (sel && h.models && sel.options.length === 0) {
-    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
+    const defaultReasoning = pickPreferredModel(h.models, 'gemini-4-neon', true, h.default_model)
+      || pickPreferredModel(h.models, 'neon', true, h.default_model);
+    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === defaultReasoning ? ' selected' : '') + '>' + m.label + '</option>').join('');
   }
   const cSel = byId('conclusionModelSelect');
   if (cSel && h.models && cSel.options.length <= 1) {
-    cSel.innerHTML = '<option value="" selected>Same as reasoning</option>' +
-      (h.models || []).map(m => '<option value="' + m.id + '">' + m.label + '</option>').join('');
+    const defaultConclusion = pickPreferredModel(h.models, 'hydrogen', true, '');
+    cSel.innerHTML = '<option value=""' + (!defaultConclusion ? ' selected' : '') + '>Same as reasoning</option>' +
+      (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === defaultConclusion ? ' selected' : '') + '>' + m.label + '</option>').join('');
   }
   const envSel = byId('envSelect');
   const current = (h.environment && h.environment.id) || '';
