@@ -93,6 +93,10 @@ class CveHuntTests(unittest.TestCase):
     def test_keyword_picker_avoids_generic_vendor(self):
         self.assertEqual(cve_hunt._pick_suggested_keyword("Apache", "Apache Tomcat"), "tomcat")
         self.assertEqual(cve_hunt._pick_suggested_keyword("Microsoft", "Microsoft"), "")
+        self.assertEqual(
+            cve_hunt._extract_keyword_from_description("A vulnerability in Samba before 4.21 allows remote code execution."),
+            "samba",
+        )
 
     def test_nvd_os_cve_detection(self):
         cve_obj = {
@@ -147,6 +151,7 @@ class CveHuntTests(unittest.TestCase):
     def test_parallel_investigation_redacts_before_llm_and_restores_locally(self):
         fake_client = _FakeSplunkClient({
             "q1": [{"dest_ip": "10.20.30.40", "hostname": "web-prod-01.corp.local", "pluginID": "99999"}],
+            "plugins": [{"id": "99999", "pluginName": "Tomcat RCE"}],
             "q2": [{"dest_ip": "10.20.30.40", "hostname": "web-prod-01.corp.local", "detected_version": "9.0.120", "matched_software": "Apache Tomcat 9.0.120"}],
             "q3": [],
         })
@@ -158,7 +163,8 @@ class CveHuntTests(unittest.TestCase):
             version_range="< 9.0.125",
             llm_provider=capturing_llm,
         )
-        self.assertEqual(len(fake_client.calls), 3)
+        self.assertEqual(len(fake_client.calls), 4)
+        self.assertEqual(result["verdict"]["stats"]["q1_plugins_count"], 1)
         # Raw IP and hostname MUST NOT appear in the LLM request payload.
         self.assertNotIn("10.20.30.40", capturing_llm.last_user)
         self.assertNotIn("web-prod-01.corp.local", capturing_llm.last_user)

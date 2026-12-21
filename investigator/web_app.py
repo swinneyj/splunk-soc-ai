@@ -2293,10 +2293,12 @@ function renderCveResult(data) {
     + '</div>'
     + '<div class="assessment-grid">'
     + '<div class="kv"><small>Q1 Confirmed</small><strong>' + escHtml(s.q1_hits || 0) + ' hits (' + escHtml(s.q1_unique_hosts || 0) + ' hosts)</strong></div>'
+    + '<div class="kv"><small>Tenable Plugins</small><strong>' + escHtml(s.q1_plugins_count || 0) + ' found</strong></div>'
     + '<div class="kv"><small>Q2 Inventory</small><strong>' + escHtml(s.q2_hits || 0) + ' hits (' + escHtml(s.q2_unique_hosts || 0) + ' hosts)</strong></div>'
     + '<div class="kv"><small>Q3 Active (72h)</small><strong>' + escHtml(s.q3_hits || 0) + ' hits</strong></div>'
     + '<div class="kv"><small>Needs Verify</small><strong>' + escHtml(s.q2_needs_verification || 0) + ' hosts</strong></div>'
     + '</div>'
+    + (v.plugin_coverage_note ? '<div class="muted" style="font-size:.78rem;margin:.35rem 0"><strong>Plugin Coverage:</strong> ' + escHtml(v.plugin_coverage_note) + '</div>' : '')
     + (errKeys.length ? '<div class="muted" style="color:#fb7185;font-size:.76rem;margin:.35rem 0">Query errors: ' + escHtml(JSON.stringify(errs)) + '</div>' : '')
     + '<p style="font-size:.82rem;margin:.5rem 0"><strong>Executive Summary:</strong> ' + escHtml(rpt.executive_summary || '') + '</p>'
     + '<p style="font-size:.8rem;margin:.35rem 0"><strong>Impact:</strong> ' + escHtml(rpt.business_impact || '') + '</p>'

@@ -244,6 +244,32 @@ def _parse_kev_entry(entry: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_DESC_STOPWORDS = {
+    "a", "an", "the", "in", "on", "of", "for", "to", "by", "via", "with", "when",
+    "vulnerability", "issue", "flaw", "bug", "error", "remote", "local", "multiple",
+    "attackers", "before", "through", "after", "versions", "version", "certain",
+    "affected", "allows", "allow", "can", "may", "improper", "insufficient",
+    "missing", "arbitrary", "unauthenticated", "authenticated", "cross", "buffer",
+    "heap", "stack", "integer", "memory", "use", "out", "sql", "code", "command",
+    "denial", "privilege", "escalation", "injection", "disclosure", "crafted",
+    "specific", "unspecified", "discovered", "found", "prior", "earlier", "later",
+}
+
+
+def _extract_keyword_from_description(description: str) -> str:
+    """Fallback product keyword extraction from a CVE description when CPEs are absent."""
+    text = str(description or "")
+    for token in re.findall(r"\b[A-Z][a-zA-Z0-9._-]{2,29}\b", text):
+        low = token.lower().strip("._-")
+        if len(low) < 3 or low in _DESC_STOPWORDS or low in GENERIC_VENDOR_STOPWORDS:
+            continue
+        if low.startswith("cve-") or low.isdigit():
+            continue
+        if PRODUCT_KEYWORD_RE.fullmatch(low):
+            return low
+    return ""
+
+
 def _parse_nvd_entry(
     item: dict[str, Any],
     kev_ids: set[str],
@@ -276,6 +302,8 @@ def _parse_nvd_entry(
             break
     cpe_products, affected_versions, is_os = _extract_nvd_cpe_info(cve_obj)
     suggested_keyword = _pick_suggested_keyword("", cpe_products[0] if cpe_products else "", cpe_products)
+    if not suggested_keyword:
+        suggested_keyword = _extract_keyword_from_description(desc)
     summary = desc if len(desc) <= 190 else desc[:187].rstrip() + "..."
     if cpe_products and not summary.lower().startswith(cpe_products[0].lower()):
         prefix = cpe_products[0].title()
@@ -396,9 +424,12 @@ class CveFeedCache:
                 headers["apiKey"] = nvd_key
             raw_vulns: list[dict[str, Any]] = []
             start_index = 0
-            page_size = 1000
-            max_fetch = 3000
+            page_size = 2000
+            max_fetch = 4000
+            page_delay_seconds = 1.0 if nvd_key else 6.0
             while start_index < max_fetch:
+                if start_index > 0:
+                    time.sleep(page_delay_seconds)
                 params = urllib.parse.urlencode({
                     "pubStartDate": start_dt.strftime("%Y-%m-%dT%H:%M:%S.000"),
                     "pubEndDate": end_dt.strftime("%Y-%m-%dT%H:%M:%S.000"),
@@ -554,6 +585,20 @@ def build_q2_spl(product_keyword: str) -> str:
         "| dedup dest_ip, detected_version "
         "| table dest_ip, hostname, pluginID, detected_version, matched_software, last_scanned "
         "| sort dest_ip"
+    )
+
+
+def build_q1_plugins_spl(cve_id: str) -> str:
+    """Check whether Tenable has published detection plugins for this CVE."""
+    cve_lower = validate_cve_id(cve_id).lower()
+    return (
+        f'search index=tenable sourcetype=tenable:sc:plugin cve="*{cve_lower}*" '
+        "| stats latest(_time) as last_seen, latest(name) as pluginName, latest(pluginName) as altName, "
+        "latest(family.name) as family, latest(cve) as cve by id "
+        '| eval pluginName=coalesce(pluginName, altName, "unnamed") '
+        '| eval last_seen=strftime(last_seen, "%Y-%m-%d %H:%M") '
+        "| table id, pluginName, family, cve, last_seen "
+        "| sort - last_seen | head 25"
     )
 
 
@@ -918,6 +963,7 @@ def run_cve_investigation(
     earliest_inv = f"-{days}d"
 
     q1_spl = build_q1_spl(cve)
+    q1_plugins_spl = build_q1_plugins_spl(cve)
     q2_spl = "" if is_os_cve else build_q2_spl(keyword)
     q3_spl = build_q3_spl(cve, uri)
 
@@ -929,18 +975,19 @@ def run_cve_investigation(
             rows = res.get("rows")
         return list(rows or [])
 
-    results: dict[str, list[dict[str, Any]]] = {"q1": [], "q2": [], "q3": []}
+    results: dict[str, list[dict[str, Any]]] = {"q1": [], "q1_plugins": [], "q2": [], "q3": []}
     query_errors: dict[str, str] = {}
 
     tasks: dict[str, tuple[str, str, str]] = {
         "q1": (f"cve-hunt-q1-{cve}", q1_spl, earliest_inv),
+        "q1_plugins": (f"cve-hunt-plugins-{cve}", q1_plugins_spl, "-30d"),
         "q3": (f"cve-hunt-q3-{cve}", q3_spl, "-72h"),
     }
     if not is_os_cve:
         tasks["q2"] = (f"cve-hunt-q2-{cve}", q2_spl, earliest_inv)
 
     started_at = time.monotonic()
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         future_map = {
             pool.submit(_exec, name, spl, earliest): key
             for key, (name, spl, earliest) in tasks.items()
@@ -959,6 +1006,17 @@ def run_cve_investigation(
         results["q3"],
         version_range=version_range,
         is_os_cve=is_os_cve,
+    )
+    plugin_count = len(results["q1_plugins"])
+    verdict["stats"]["q1_plugins_count"] = plugin_count
+    verdict["plugin_coverage_note"] = (
+        f"Tenable plugin(s) exist ({plugin_count} found in tenable:sc:plugin), 0 hosts vulnerable in tenable:sc:vuln."
+        if plugin_count > 0 and verdict["stats"]["q1_hits"] == 0
+        else (
+            f"Tenable plugin(s) exist ({plugin_count} found in tenable:sc:plugin)."
+            if plugin_count > 0
+            else "No Tenable plugin found in tenable:sc:plugin yet (Day-0 coverage gap)."
+        )
     )
     executive_report, report_meta = generate_executive_report(
         cve,
@@ -985,6 +1043,7 @@ def run_cve_investigation(
         "report_meta": report_meta,
         "queries": {
             "q1_confirmed": {"spl": q1_spl, "count": len(results["q1"]), "rows": results["q1"][:100]},
+            "q1_plugins": {"spl": q1_plugins_spl, "count": plugin_count, "rows": results["q1_plugins"][:25]},
             "q2_inventory": {
                 "spl": q2_spl,
                 "skipped": is_os_cve,
