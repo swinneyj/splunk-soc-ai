@@ -796,6 +796,10 @@ class InvestigationWebApp:
         """Return cached CISA KEV / NVD emergent CVE feed rows."""
         return self.cve_cache.get_recent(tab=tab, force_refresh=force_refresh)
 
+    def lookup_cve(self, cve_id: str) -> dict[str, Any]:
+        """Look up a single CVE from cache or live NVD API 2.0."""
+        return self.cve_cache.lookup_cve(cve_id)
+
     def investigate_cve(self, cve_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Run the parallel 3-query Emergent CVE Hunt against the active Splunk target."""
         if not investigator.runner.splunk_connected(self.environment):
@@ -2166,6 +2170,20 @@ function renderCveTable() {
       })
     : cveRowsCache;
   if (!filtered.length) {
+    const rawQ = (cveFilterQuery || '').trim().toUpperCase();
+    const normCve = /^\d{4}-\d{4,}$/.test(rawQ) ? ('CVE-' + rawQ) : (/^CVE-\d{4}-\d{4,}$/.test(rawQ) ? rawQ : '');
+    if (normCve) {
+      tbody.innerHTML = '<tr><td colspan="4" class="muted">'
+        + escHtml(normCve) + ' is not in this cached tab. '
+        + '<button type="button" class="xs" id="cveLookupBtn">Lookup ' + escHtml(normCve) + ' live in NVD</button> '
+        + '<button type="button" class="secondary xs" id="cveManualDirectBtn">Hunt manually</button>'
+        + '</td></tr>';
+      const lbtn = byId('cveLookupBtn');
+      if (lbtn) lbtn.onclick = () => lookupCveLive(normCve);
+      const mbtn = byId('cveManualDirectBtn');
+      if (mbtn) mbtn.onclick = () => openCveModal({cve_id: normCve});
+      return;
+    }
     tbody.innerHTML = q
       ? '<tr><td colspan="4" class="muted">No cached CVEs match "' + escHtml(cveFilterQuery.trim()) + '". Use Manual CVE... to hunt it directly.</td></tr>'
       : '<tr><td colspan="4" class="muted">No CVEs in cache for this tab. Try Refresh Feed or Manual CVE.</td></tr>';
@@ -2201,6 +2219,20 @@ function renderCveTable() {
       openCveModal(item || {cve_id: tr.dataset.cve});
     };
   });
+}
+
+async function lookupCveLive(cveId) {
+  byId('cveFeedStatus').textContent = 'Looking up ' + cveId + ' live in NVD...';
+  try {
+    const res = await fetch('/api/cves/lookup?cve_id=' + encodeURIComponent(cveId));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'CVE lookup failed');
+    openCveModal(data);
+    byId('cveFeedStatus').textContent = 'Loaded ' + cveId + ' from NVD.';
+  } catch (err) {
+    byId('cveFeedStatus').textContent = 'Live lookup: ' + err.message + ' — you can still hunt it with Manual CVE.';
+    openCveModal({cve_id: cveId});
+  }
 }
 
 async function loadCveFeed(tab, force) {
@@ -3297,6 +3329,15 @@ class Handler(BaseHTTPRequestHandler):
                 tab = query.get("tab", ["priority"])[0]
                 refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
                 self.send_json(HTTPStatus.OK, self.app.list_recent_cves(tab=tab, force_refresh=refresh))
+                return
+            if path == "/api/cves/lookup":
+                cve_id = query.get("cve_id", [""])[0]
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.lookup_cve(cve_id))
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except KeyError as exc:
+                    self.send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 return
             if path == "/api/submissions":
                 self.send_json(HTTPStatus.OK, {"jobs": self.app.list_jobs()})

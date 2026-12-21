@@ -244,7 +244,12 @@ def _parse_kev_entry(entry: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _parse_nvd_entry(item: dict[str, Any], kev_ids: set[str]) -> dict[str, Any] | None:
+def _parse_nvd_entry(
+    item: dict[str, Any],
+    kev_ids: set[str],
+    *,
+    allow_unscored: bool = False,
+) -> dict[str, Any] | None:
     cve_obj = item.get("cve") or {}
     cve_id_raw = str(cve_obj.get("id") or "").strip().upper()
     if not CVE_ID_RE.fullmatch(cve_id_raw):
@@ -258,7 +263,10 @@ def _parse_nvd_entry(item: dict[str, Any], kev_ids: set[str]) -> dict[str, Any] 
             if score_val is not None:
                 cvss_score = float(score_val)
                 break
-    if cvss_score is None or cvss_score < DEFAULT_MIN_CVSS:
+    if cvss_score is None:
+        if not allow_unscored:
+            return None
+    elif cvss_score < DEFAULT_MIN_CVSS and not allow_unscored:
         return None
     descriptions = cve_obj.get("descriptions") or []
     desc = "No English description available."
@@ -369,7 +377,7 @@ class CveFeedCache:
                     parsed_kev.append(parsed)
                     kev_ids.add(parsed["cve_id"])
             parsed_kev.sort(key=lambda r: r.get("published") or "", reverse=True)
-            new_priority = parsed_kev[:200]
+            new_priority = parsed_kev[:500]
         except Exception as exc:
             errors.append(f"CISA KEV fetch failed: {exc}")
 
@@ -377,27 +385,44 @@ class CveFeedCache:
             with self._lock:
                 kev_ids = {r["cve_id"] for r in self._priority if r.get("cve_id")}
 
-        # 2. NVD API 2.0 (last 7 days, CVSS >= 7.0)
+        # 2. NVD API 2.0 (last 7 days; paginate to reach today's newest CVEs, keep recent unscored Day-0 CVEs)
         try:
             end_dt = datetime.now(timezone.utc)
             start_dt = end_dt - timedelta(days=DEFAULT_EMERGING_DAYS)
-            params = urllib.parse.urlencode({
-                "pubStartDate": start_dt.strftime("%Y-%m-%dT%H:%M:%S.000"),
-                "pubEndDate": end_dt.strftime("%Y-%m-%dT%H:%M:%S.000"),
-                "resultsPerPage": "200",
-            })
+            recent_unscored_cutoff = (end_dt - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%S")
             headers: dict[str, str] = {}
             nvd_key = os.environ.get("NVD_API_KEY", "").strip()
             if nvd_key:
                 headers["apiKey"] = nvd_key
-            nvd_data = _http_get_json(f"{NVD_API_URL}?{params}", headers=headers, timeout=25)
+            raw_vulns: list[dict[str, Any]] = []
+            start_index = 0
+            page_size = 1000
+            max_fetch = 3000
+            while start_index < max_fetch:
+                params = urllib.parse.urlencode({
+                    "pubStartDate": start_dt.strftime("%Y-%m-%dT%H:%M:%S.000"),
+                    "pubEndDate": end_dt.strftime("%Y-%m-%dT%H:%M:%S.000"),
+                    "resultsPerPage": str(page_size),
+                    "startIndex": str(start_index),
+                })
+                nvd_data = _http_get_json(f"{NVD_API_URL}?{params}", headers=headers, timeout=25)
+                batch = list(nvd_data.get("vulnerabilities") or [])
+                if not batch:
+                    break
+                raw_vulns.extend(batch)
+                total_results = int(nvd_data.get("totalResults") or len(raw_vulns))
+                start_index += len(batch)
+                if start_index >= total_results:
+                    break
             parsed_nvd: list[dict[str, Any]] = []
-            for item in nvd_data.get("vulnerabilities") or []:
-                parsed = _parse_nvd_entry(item, kev_ids)
+            for item in raw_vulns:
+                pub_str = str((item.get("cve") or {}).get("published") or "")
+                allow_unscored = pub_str >= recent_unscored_cutoff
+                parsed = _parse_nvd_entry(item, kev_ids, allow_unscored=allow_unscored)
                 if parsed:
                     parsed_nvd.append(parsed)
             parsed_nvd.sort(key=lambda r: r.get("published") or "", reverse=True)
-            new_emerging = parsed_nvd[:200]
+            new_emerging = parsed_nvd[:300]
         except urllib.error.HTTPError as exc:
             errors.append(f"NVD API HTTP {exc.code}: {exc.reason}")
         except Exception as exc:
@@ -452,6 +477,28 @@ class CveFeedCache:
                 if item.get("cve_id") == target:
                     return dict(item)
         return None
+
+    def lookup_cve(self, cve_id: str) -> dict[str, Any]:
+        """Look up a specific CVE in cache first, then live via NVD API 2.0."""
+        normalized = validate_cve_id(cve_id)
+        cached = self.find_cve(normalized)
+        if cached:
+            return cached
+        with self._lock:
+            kev_ids = {r["cve_id"] for r in self._priority if r.get("cve_id")}
+        headers: dict[str, str] = {}
+        nvd_key = os.environ.get("NVD_API_KEY", "").strip()
+        if nvd_key:
+            headers["apiKey"] = nvd_key
+        params = urllib.parse.urlencode({"cveId": normalized})
+        nvd_data = _http_get_json(f"{NVD_API_URL}?{params}", headers=headers, timeout=20)
+        vulns = nvd_data.get("vulnerabilities") or []
+        if not vulns:
+            raise KeyError(f"{normalized} was not found in NVD yet.")
+        parsed = _parse_nvd_entry(vulns[0], kev_ids, allow_unscored=True)
+        if not parsed:
+            raise KeyError(f"{normalized} could not be parsed from NVD response.")
+        return parsed
 
     def _run_loop(self) -> None:
         # Initial warm refresh right after server boot (non-blocking to HTTP startup).
