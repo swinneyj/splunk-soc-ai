@@ -1957,6 +1957,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         </div>
         <label for="cveModalUri">Optional exploit URI / indicator pattern (Q3, last 72h)</label>
         <input id="cveModalUri" type="text" placeholder="e.g. /manager/html (leave blank for CVE ID only)">
+        <div id="cveModalError" hidden style="margin-top:.55rem;padding:.45rem .6rem;border:1px solid #e11d48;border-radius:6px;background:rgba(136,19,55,.25);color:#fecdd3;font-size:.79rem"></div>
         <div class="btn-row" style="margin-top:.85rem;justify-content:flex-end">
           <button id="cveModalCancel" type="button" class="secondary">Cancel</button>
           <button id="cveModalRun" type="button">Run Investigation</button>
@@ -2287,6 +2288,10 @@ function openCveModal(item) {
   byId('cveModalVersion').value = item && item.affected_versions ? item.affected_versions : '';
   byId('cveModalUri').value = '';
   byId('cveModalOsWarn').hidden = !cveModalIsOs;
+  const errBox = byId('cveModalError');
+  if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+  byId('cveModalKeyword').style.borderColor = '';
+  byId('cveModalId').style.borderColor = '';
   byId('cveModalBackdrop').hidden = false;
 }
 
@@ -2355,13 +2360,25 @@ byId('cveModalRun').onclick = async () => {
   const versionRange = (byId('cveModalVersion').value || '').trim();
   const uriPattern = (byId('cveModalUri').value || '').trim();
   const lookbackDays = Number(byId('cveModalDays').value) || 7;
+  const errBox = byId('cveModalError');
+  byId('cveModalKeyword').style.borderColor = '';
+  byId('cveModalId').style.borderColor = '';
+  if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
   if (!cveId || !keyword) {
-    alert('CVE ID and product keyword are required.');
+    const missing = !cveId ? 'CVE ID' : 'Product keyword (e.g. samba, tomcat, openssl)';
+    if (errBox) {
+      errBox.textContent = 'Please enter ' + missing + ' before running.';
+      errBox.hidden = false;
+    }
+    const focusEl = !cveId ? byId('cveModalId') : byId('cveModalKeyword');
+    focusEl.style.borderColor = '#e11d48';
+    focusEl.focus();
     return;
   }
   byId('cveModalRun').disabled = true;
-  byId('cveResultArea').innerHTML = '<div class="muted" style="margin-top:.6rem">Running parallel Q1/Q2/Q3 Splunk queries for ' + escHtml(cveId) + '...</div>';
+  byId('cveResultArea').innerHTML = '<div class="cve-report" style="margin-top:.6rem"><strong>Running parallel Splunk queries</strong> (Q1, tenable:sc:plugin, Q2, Q3) for ' + escHtml(cveId) + '...</div>';
   byId('cveModalBackdrop').hidden = true;
+  byId('cveResultArea').scrollIntoView({behavior: 'smooth', block: 'nearest'});
   try {
     const res = await fetch('/api/cves/' + encodeURIComponent(cveId) + '/investigate', {
       method: 'POST',
