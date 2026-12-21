@@ -52,6 +52,8 @@ class _CapturingLLMProvider:
 class CveHuntTests(unittest.TestCase):
     def test_validation_and_sanitization(self):
         self.assertEqual(cve_hunt.validate_cve_id("cve-2026-125632"), "CVE-2026-125632")
+        self.assertEqual(cve_hunt.validate_cve_id("2026-125632"), "CVE-2026-125632")
+        self.assertTrue(cve_hunt.validate_cve_id("125632").endswith("-125632"))
         with self.assertRaises(ValueError):
             cve_hunt.validate_cve_id("CVE-2026-1; delete")
         self.assertEqual(cve_hunt.validate_product_keyword("Apache Tomcat"), "Apache Tomcat")

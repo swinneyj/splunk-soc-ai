@@ -1760,6 +1760,8 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .cve-modal-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.75);display:flex;align-items:center;justify-content:center;z-index:1000;padding:1rem}
 .cve-modal-backdrop[hidden]{display:none}
 .cve-modal{background:#0f172a;border:1px solid var(--border);border-radius:10px;max-width:520px;width:100%;padding:1.1rem;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+.cve-modal input[type="number"]{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.45rem .65rem;font:inherit;font-size:.82rem}
+.cve-modal input[type="number"]:focus{outline:none;border-color:var(--accent)}
 .cve-modal h3{margin:0 0 .35rem;font-size:1rem}
 .cve-report{margin-top:.8rem;padding:.85rem;border-radius:8px;border:1px solid var(--border);background:#0b1220}
 .cve-report.sev-CRITICAL{border-color:#e11d48;background:rgba(136,19,55,.16)}
@@ -2341,7 +2343,19 @@ function renderCveResult(data) {
 byId('cvePriorityTabBtn').onclick = () => loadCveFeed('priority', false);
 byId('cveEmergingTabBtn').onclick = () => loadCveFeed('emerging', false);
 byId('cveRefreshBtn').onclick = () => loadCveFeed(cveCurrentTab, true);
-byId('cveManualBtn').onclick = () => openCveModal(null);
+function normalizeCveInput(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  const yr = String(new Date().getUTCFullYear());
+  if (/^\d{4}-\d{4,}$/.test(s)) return 'CVE-' + s;
+  if (/^CVE-\d{4}-\d{4,}$/.test(s)) return s;
+  if (/^\d{4,}$/.test(s)) return 'CVE-' + yr + '-' + s;
+  return s;
+}
+
+byId('cveManualBtn').onclick = () => {
+  const prefill = normalizeCveInput(byId('cveSearchInput').value || '');
+  openCveModal(/^CVE-\d{4}-\d{4,}$/.test(prefill) ? {cve_id: prefill} : null);
+};
 byId('cveSearchInput').addEventListener('input', e => {
   cveFilterQuery = e.target.value || '';
   renderCveTable();
@@ -2385,7 +2399,7 @@ function setCveConsoleState(state, stageText, modeText, pct, live) {
 }
 
 byId('cveModalRun').onclick = async () => {
-  const cveId = (byId('cveModalId').value || '').trim().toUpperCase();
+  const cveId = normalizeCveInput(byId('cveModalId').value || '');
   const keyword = (byId('cveModalKeyword').value || '').trim();
   const versionRange = (byId('cveModalVersion').value || '').trim();
   const uriPattern = (byId('cveModalUri').value || '').trim();

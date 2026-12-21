@@ -61,8 +61,12 @@ OS_PRODUCT_HINTS = (
 
 
 def validate_cve_id(cve_id: str) -> str:
-    """Validate and normalize a CVE ID (returns uppercase)."""
+    """Validate and normalize a CVE ID (accepts CVE-YYYY-NNNNN, YYYY-NNNNN, or trailing NNNNN)."""
     cleaned = str(cve_id or "").strip().upper()
+    if re.fullmatch(r"\d{4}-\d{4,}", cleaned):
+        cleaned = f"CVE-{cleaned}"
+    elif re.fullmatch(r"\d{4,}", cleaned):
+        cleaned = f"CVE-{datetime.now(timezone.utc).year}-{cleaned}"
     if not CVE_ID_RE.fullmatch(cleaned):
         raise ValueError(f"Invalid CVE ID format: {cve_id!r}. Expected CVE-YYYY-NNNNN.")
     return cleaned
