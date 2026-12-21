@@ -2375,7 +2375,7 @@ document.querySelectorAll('#cvePanel th[data-sort]').forEach(th => {
   };
 });
 function cveConsoleLine(kind, text) {
-  const term = byId('terminal');
+  const term = byId('activity');
   if (!term) return;
   const now = new Date();
   const ts = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
@@ -2424,7 +2424,7 @@ byId('cveModalRun').onclick = async () => {
   byId('cveModalBackdrop').hidden = true;
   byId('cveResultArea').scrollIntoView({behavior: 'smooth', block: 'nearest'});
 
-  const term = byId('terminal');
+  const term = byId('activity');
   if (term) term.innerHTML = '';
   const startedMs = Date.now();
   if (byId('elapsedEl')) byId('elapsedEl').textContent = '00:00';
@@ -2435,7 +2435,12 @@ byId('cveModalRun').onclick = async () => {
   }, 500);
   setCveConsoleState('running', 'Hunting ' + cveId + ' (' + keyword + ') — Q1, plugin check, Q2, Q3 in parallel...', 'CVE Hunt', 25, true);
   cveConsoleLine('cmd', 'cve_hunt --cve ' + cveId + ' --keyword "' + keyword + '" --lookback ' + lookbackDays + 'd' + (uriPattern ? ' --uri "' + uriPattern + '"' : ''));
-  cveConsoleLine('meta', 'Dispatching 4 read-only Splunk REST searches (jobs/export) in parallel...');
+  cveConsoleLine('meta', 'Dispatching 4 read-only Splunk REST searches (jobs/export) in parallel:');
+  cveConsoleLine('spl', '  [Q1 Confirmed]   index=tenable sourcetype=tenable:sc:vuln state=open cve="*' + cveId.toLowerCase() + '*"');
+  cveConsoleLine('spl', '  [Q1b Plugins]    index=tenable sourcetype=tenable:sc:plugin cve="*' + cveId.toLowerCase() + '*"');
+  cveConsoleLine('spl', cveModalIsOs ? '  [Q2 Inventory]   skipped (OS / kernel CVE)' : ('  [Q2 Inventory]   index=tenable pluginID IN (20811, 22869, 10107, 22964) "' + keyword + '"'));
+  cveConsoleLine('spl', '  [Q3 Exploits]    index IN (citrix, f5_bigip, nix) ' + (uriPattern ? ('("' + cveId + '" OR "' + uriPattern + '")') : ('"' + cveId + '"')) + ' (72h)');
+  cveConsoleLine('meta', 'Waiting for Splunk REST export responses...');
   try {
     const res = await fetch('/api/cves/' + encodeURIComponent(cveId) + '/investigate', {
       method: 'POST',
