@@ -1763,11 +1763,30 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .cve-modal input[type="number"]{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.45rem .65rem;font:inherit;font-size:.82rem}
 .cve-modal input[type="number"]:focus{outline:none;border-color:var(--accent)}
 .cve-modal h3{margin:0 0 .35rem;font-size:1rem}
-.cve-report{margin-top:.8rem;padding:.85rem;border-radius:8px;border:1px solid var(--border);background:#0b1220}
-.cve-report.sev-CRITICAL{border-color:#e11d48;background:rgba(136,19,55,.16)}
-.cve-report.sev-HIGH{border-color:#d97706;background:rgba(120,53,15,.16)}
-.cve-report.sev-MEDIUM{border-color:#0284c7;background:rgba(12,74,110,.16)}
-.cve-report.sev-LOW{border-color:#059669;background:rgba(6,78,59,.16)}
+.cve-report{margin-top:.9rem;padding:1rem 1.1rem;border-radius:10px;border:1px solid var(--border);background:rgba(11,18,32,.92)}
+.cve-report.sev-CRITICAL{border-color:#e11d48;background:rgba(136,19,55,.14)}
+.cve-report.sev-HIGH{border-color:#d97706;background:rgba(120,53,15,.14)}
+.cve-report.sev-MEDIUM{border-color:#0284c7;background:rgba(12,74,110,.14)}
+.cve-report.sev-LOW{border-color:#059669;background:rgba(6,78,59,.14)}
+.cve-report-head{display:flex;justify-content:space-between;align-items:flex-start;gap:.75rem;flex-wrap:wrap;padding-bottom:.65rem;border-bottom:1px solid rgba(51,65,85,.55)}
+.cve-kpi-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.5rem;margin:.75rem 0}
+@media(max-width:720px){.cve-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.cve-kpi{background:rgba(15,23,42,.85);border:1px solid var(--border);border-radius:7px;padding:.5rem .65rem}
+.cve-kpi small{display:block;color:var(--muted);font-size:.66rem;text-transform:uppercase;letter-spacing:.04em;margin-bottom:.15rem}
+.cve-kpi strong{font-size:.86rem;color:#f8fafc;display:block;line-height:1.25}
+.cve-kpi span{display:block;font-size:.7rem;color:var(--muted)}
+.cve-section{margin-top:.75rem;padding-top:.65rem;border-top:1px solid rgba(51,65,85,.4)}
+.cve-section h4{margin:0 0 .3rem;font-size:.74rem;text-transform:uppercase;letter-spacing:.05em;color:#93c5fd}
+.cve-section p{margin:0;font-size:.82rem;line-height:1.5;color:#e2e8f0}
+.cve-section ul{margin:.25rem 0 0;padding-left:1.15rem;font-size:.81rem;line-height:1.45;color:#e2e8f0}
+.cve-section li{margin-bottom:.25rem}
+.sev-badge{display:inline-block;padding:.12rem .48rem;border-radius:999px;font-size:.68rem;font-weight:700;letter-spacing:.04em;margin-right:.4rem}
+.sev-badge.CRITICAL{background:#be123c;color:#ffe4e6}
+.sev-badge.HIGH{background:#b45309;color:#fef3c7}
+.sev-badge.MEDIUM{background:#0369a1;color:#e0f2fe}
+.sev-badge.LOW{background:#047857;color:#d1fae5}
+.tline.cve-block{display:block;margin:.2rem 0;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+.tline.cve-block .ts{margin-right:.5rem}
 </style>
 </head>
 <body>
@@ -2303,6 +2322,12 @@ function openCveModal(item) {
   byId('cveModalBackdrop').hidden = false;
 }
 
+function formatDurationMs(ms) {
+  const secs = Math.round((Number(ms) || 0) / 1000);
+  if (secs < 60) return secs + 's';
+  return Math.floor(secs / 60) + 'm ' + String(secs % 60).padStart(2, '0') + 's';
+}
+
 function renderCveResult(data) {
   const v = data.verdict || {};
   const s = v.stats || {};
@@ -2310,33 +2335,38 @@ function renderCveResult(data) {
   const meta = data.report_meta || {};
   const errs = data.query_errors || {};
   const errKeys = Object.keys(errs);
+  const sev = v.severity || 'LOW';
   const versions = (v.version_summary || []).map(row =>
-    '<tr><td>' + escHtml(row.detected_version) + '</td><td>' + escHtml(row.host_count) + '</td><td>'
-    + escHtml(row.classification) + '</td><td>' + escHtml((row.sample_hosts || row.sample_ips || []).slice(0, 3).join(', ')) + '</td></tr>'
+    '<tr><td class="cve-nowrap"><code>' + escHtml(row.detected_version) + '</code></td>'
+    + '<td class="cve-nowrap">' + escHtml(row.host_count) + '</td>'
+    + '<td class="cve-nowrap">' + escHtml(String(row.classification || '').replace(/_/g, ' ')) + '</td>'
+    + '<td>' + escHtml((row.sample_hosts || row.sample_ips || []).slice(0, 3).join(', ')) + '</td></tr>'
   ).join('');
   const steps = (rpt.remediation_steps || []).map(x => '<li>' + escHtml(x) + '</li>').join('');
   const actions = (rpt.prioritized_actions || []).map(x => '<li>' + escHtml(x) + '</li>').join('');
   byId('cveResultArea').innerHTML =
-    '<div class="cve-report sev-' + escHtml(v.severity || 'LOW') + '">'
-    + '<div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap">'
-    + '<strong>' + escHtml(data.cve_id) + ' — ' + escHtml(v.exposure_status || '') + '</strong>'
-    + '<span class="pill review">' + escHtml(data.elapsed_ms) + ' ms · ' + escHtml(meta.redacted_token_count || 0) + ' tokens redacted</span>'
+    '<div class="cve-report sev-' + escHtml(sev) + '">'
+    + '<div class="cve-report-head">'
+    + '<div><span class="sev-badge ' + escHtml(sev) + '">' + escHtml(sev) + '</span>'
+    + '<strong style="font-size:.95rem">' + escHtml(data.cve_id) + '</strong>'
+    + '<div class="muted" style="font-size:.8rem;margin-top:.15rem">' + escHtml(v.exposure_status || '') + '</div></div>'
+    + '<span class="pill review">' + escHtml(formatDurationMs(data.elapsed_ms)) + ' · ' + escHtml(meta.redacted_token_count || 0) + ' tokens redacted</span>'
     + '</div>'
-    + '<div class="assessment-grid">'
-    + '<div class="kv"><small>Q1 Confirmed</small><strong>' + escHtml(s.q1_hits || 0) + ' hits (' + escHtml(s.q1_unique_hosts || 0) + ' hosts)</strong></div>'
-    + '<div class="kv"><small>Tenable Plugins</small><strong>' + escHtml(s.q1_plugins_count || 0) + ' found</strong></div>'
-    + '<div class="kv"><small>Q2 Inventory</small><strong>' + escHtml(s.q2_hits || 0) + ' hits (' + escHtml(s.q2_unique_hosts || 0) + ' hosts)</strong></div>'
-    + '<div class="kv"><small>Q3 Active (72h)</small><strong>' + escHtml(s.q3_hits || 0) + ' hits</strong></div>'
-    + '<div class="kv"><small>Needs Verify</small><strong>' + escHtml(s.q2_needs_verification || 0) + ' hosts</strong></div>'
+    + '<div class="cve-kpi-grid">'
+    + '<div class="cve-kpi"><small>Q1 Confirmed</small><strong>' + escHtml(s.q1_hits || 0) + ' hits</strong><span>' + escHtml(s.q1_unique_hosts || 0) + ' hosts</span></div>'
+    + '<div class="cve-kpi"><small>Tenable Plugins</small><strong>' + escHtml(s.q1_plugins_count || 0) + '</strong><span>in sc:plugin</span></div>'
+    + '<div class="cve-kpi"><small>Q2 Inventory</small><strong>' + escHtml(s.q2_hits || 0) + ' hits</strong><span>' + escHtml(s.q2_unique_hosts || 0) + ' hosts</span></div>'
+    + '<div class="cve-kpi"><small>Q3 Active (72h)</small><strong>' + escHtml(s.q3_hits || 0) + ' hits</strong><span>WAF/IPS/nix</span></div>'
+    + '<div class="cve-kpi"><small>Needs Verify</small><strong>' + escHtml(s.q2_needs_verification || 0) + '</strong><span>hosts</span></div>'
     + '</div>'
-    + (v.plugin_coverage_note ? '<div class="muted" style="font-size:.78rem;margin:.35rem 0"><strong>Plugin Coverage:</strong> ' + escHtml(v.plugin_coverage_note) + '</div>' : '')
-    + (errKeys.length ? '<div class="muted" style="color:#fb7185;font-size:.76rem;margin:.35rem 0">Query errors: ' + escHtml(JSON.stringify(errs)) + '</div>' : '')
-    + '<p style="font-size:.82rem;margin:.5rem 0"><strong>Executive Summary:</strong> ' + escHtml(rpt.executive_summary || '') + '</p>'
-    + '<p style="font-size:.8rem;margin:.35rem 0"><strong>Impact:</strong> ' + escHtml(rpt.business_impact || '') + '</p>'
-    + '<p style="font-size:.8rem;margin:.35rem 0"><strong>Exposed Assets:</strong> ' + escHtml(rpt.exposed_assets_summary || '') + '</p>'
-    + (versions ? '<div class="cve-table-wrap" style="max-height:10rem"><table class="cve-table"><thead><tr><th>Version</th><th>Hosts</th><th>Status</th><th>Sample</th></tr></thead><tbody>' + versions + '</tbody></table></div>' : '')
-    + (steps ? '<div style="font-size:.8rem;margin-top:.5rem"><strong>Remediation:</strong><ul style="margin:.25rem 0;padding-left:1.2rem">' + steps + '</ul></div>' : '')
-    + (actions ? '<div style="font-size:.8rem;margin-top:.4rem"><strong>Recommended Next Actions:</strong><ul style="margin:.25rem 0;padding-left:1.2rem">' + actions + '</ul></div>' : '')
+    + (v.plugin_coverage_note ? '<div class="muted" style="font-size:.78rem;padding:.4rem .6rem;background:rgba(15,23,42,.65);border-radius:6px;border:1px solid rgba(51,65,85,.45)"><strong>Plugin Coverage:</strong> ' + escHtml(v.plugin_coverage_note) + '</div>' : '')
+    + (errKeys.length ? '<div class="muted" style="color:#fb7185;font-size:.76rem;margin-top:.45rem">Query errors: ' + escHtml(JSON.stringify(errs)) + '</div>' : '')
+    + '<div class="cve-section"><h4>Executive Summary</h4><p>' + escHtml(rpt.executive_summary || '') + '</p></div>'
+    + '<div class="cve-section"><h4>Business Impact</h4><p>' + escHtml(rpt.business_impact || '') + '</p></div>'
+    + '<div class="cve-section"><h4>Exposed Assets</h4><p>' + escHtml(rpt.exposed_assets_summary || '') + '</p></div>'
+    + (versions ? '<div class="cve-section"><h4>Version Breakdown</h4><div class="cve-table-wrap" style="max-height:11rem;margin-top:.35rem"><table class="cve-table"><thead><tr><th>Version</th><th>Hosts</th><th>Status</th><th>Sample Hosts</th></tr></thead><tbody>' + versions + '</tbody></table></div></div>' : '')
+    + (steps ? '<div class="cve-section"><h4>Remediation Steps</h4><ul>' + steps + '</ul></div>' : '')
+    + (actions ? '<div class="cve-section"><h4>Recommended Next Actions</h4><ul>' + actions + '</ul></div>' : '')
     + '</div>';
 }
 
@@ -2380,7 +2410,7 @@ function cveConsoleLine(kind, text) {
   const now = new Date();
   const ts = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
   const div = document.createElement('div');
-  div.className = 'tline ' + (kind || 'meta');
+  div.className = 'tline cve-block ' + (kind || 'meta');
   div.innerHTML = '<span class="ts">' + ts + '</span>' + escHtml(text);
   term.appendChild(div);
   term.scrollTop = term.scrollHeight;
@@ -2473,7 +2503,7 @@ byId('cveModalRun').onclick = async () => {
     cveConsoleLine('banner', '=== VERDICT & EXECUTIVE REPORT ===');
     cveConsoleLine('meta', 'TokenVault redaction: ' + (meta.redacted_token_count || 0) + ' tokens masked before LLM (' + (meta.provider || 'deterministic') + ')');
     cveConsoleLine(v.severity === 'CRITICAL' ? 'error' : 'highlight', 'Verdict: ' + (v.exposure_status || ''));
-    if (rpt.executive_summary) cveConsoleLine('row', rpt.executive_summary);
+    if (rpt.executive_summary) cveConsoleLine('row', 'Summary: ' + rpt.executive_summary);
     (rpt.prioritized_actions || []).forEach(a => cveConsoleLine('meta', 'Next action: ' + a));
     if (byId('result')) byId('result').textContent = JSON.stringify(data, null, 2);
     setCveConsoleState('completed', v.exposure_status || ('Completed ' + cveId), 'Done', 100, false);
