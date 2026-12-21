@@ -124,10 +124,22 @@ def available_models() -> list[dict[str, str]]:
     return models
 
 
+def _is_tool_model_entry(item: dict[str, str]) -> bool:
+    combined = f"{item.get('id', '')} {item.get('label', '')}".lower()
+    return any(tok in combined for tok in ("withtools", "with-tools", "with_tools", "with tools", "with tool"))
+
+
 def default_model_id(models: list[dict[str, str]] | None = None) -> str:
     items = models if models is not None else available_models()
-    if items and items[0]["id"] != "mock":
-        return items[0]["id"]
+    if items:
+        for preferred in ("gemini-4-neon", "neon"):
+            for item in items:
+                mid = item["id"].lower()
+                mlabel = item.get("label", "").lower()
+                if (mid == preferred or preferred in mid or preferred in mlabel) and not _is_tool_model_entry(item):
+                    return item["id"]
+        if items[0]["id"] != "mock":
+            return items[0]["id"]
     return DEFAULT_MODEL
 
 
@@ -3058,7 +3070,7 @@ function pickPreferredModel(models, targetToken, avoidTools, fallbackId) {
     const id = norm(m.id);
     const label = norm(m.label);
     return id.includes('withtools') || id.includes('with-tools') || id.includes('with_tools')
-      || label.includes('with tools') || label.includes('withtools');
+      || label.includes('with tools') || label.includes('withtools') || label.includes('with tool');
   };
   const exact = list.find(m => norm(m.id) === norm(targetToken));
   if (exact && (!avoidTools || !isToolModel(exact))) return exact.id;
@@ -3072,9 +3084,11 @@ function pickPreferredModel(models, targetToken, avoidTools, fallbackId) {
 function applyHealth(h) {
   const sel = byId('modelSelect');
   if (sel && h.models && sel.options.length === 0) {
-    const defaultReasoning = pickPreferredModel(h.models, 'gemini-4-neon', true, h.default_model)
-      || pickPreferredModel(h.models, 'neon', true, h.default_model);
+    const defaultReasoning = pickPreferredModel(h.models, 'gemini-4-neon', true, '')
+      || pickPreferredModel(h.models, 'neon', true, '')
+      || h.default_model;
     sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === defaultReasoning ? ' selected' : '') + '>' + m.label + '</option>').join('');
+    if (defaultReasoning) sel.value = defaultReasoning;
   }
   const cSel = byId('conclusionModelSelect');
   if (cSel && h.models && cSel.options.length <= 1) {
