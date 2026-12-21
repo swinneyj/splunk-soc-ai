@@ -2235,6 +2235,24 @@ async function lookupCveLive(cveId) {
   }
 }
 
+function formatRefreshTimestamp(isoStr) {
+  if (!isoStr) return 'not yet';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 19).replace('T', ' ') + ' UTC';
+  const utc = d.toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+  try {
+    const est = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hour12: false, timeZoneName: 'short',
+    }).format(d);
+    return utc + ' (' + est + ')';
+  } catch (_) {
+    return utc;
+  }
+}
+
 async function loadCveFeed(tab, force) {
   cveCurrentTab = tab || cveCurrentTab;
   byId('cvePriorityTabBtn').classList.toggle('secondary', cveCurrentTab !== 'priority');
@@ -2246,7 +2264,7 @@ async function loadCveFeed(tab, force) {
     if (!res.ok) throw new Error(data.error || 'Failed to load CVE feed');
     cveLoadedOnce = true;
     cveRowsCache = data.cves || [];
-    const ts = data.last_refreshed ? data.last_refreshed.slice(0, 19).replace('T', ' ') + ' UTC' : 'not yet';
+    const ts = formatRefreshTimestamp(data.last_refreshed);
     let msg = 'Showing ' + cveRowsCache.length + ' CVEs (KEV: ' + (data.priority_count || 0) + ', NVD: ' + (data.emerging_count || 0) + ') · Last refresh: ' + ts;
     if (data.last_error) msg += ' · Note: ' + data.last_error;
     byId('cveFeedStatus').textContent = msg;
