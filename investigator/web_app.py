@@ -2360,6 +2360,30 @@ document.querySelectorAll('#cvePanel th[data-sort]').forEach(th => {
     renderCveTable();
   };
 });
+function cveConsoleLine(kind, text) {
+  const term = byId('terminal');
+  if (!term) return;
+  const now = new Date();
+  const ts = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
+  const div = document.createElement('div');
+  div.className = 'tline ' + (kind || 'meta');
+  div.innerHTML = '<span class="ts">' + ts + '</span>' + escHtml(text);
+  term.appendChild(div);
+  term.scrollTop = term.scrollHeight;
+}
+
+function setCveConsoleState(state, stageText, modeText, pct, live) {
+  const pill = byId('statePill');
+  if (pill) {
+    pill.textContent = state.toUpperCase();
+    pill.className = 'pill ' + (state === 'running' ? 'running' : state === 'completed' ? 'completed' : state === 'failed' ? 'failed' : 'review');
+  }
+  const st = byId('stage'); if (st) st.textContent = stageText;
+  const sm = byId('streamMode'); if (sm) sm.textContent = modeText;
+  const br = byId('bar'); if (br) br.style.width = (pct || 0) + '%';
+  const dot = byId('liveDot'); if (dot) dot.classList.toggle('live', Boolean(live));
+}
+
 byId('cveModalRun').onclick = async () => {
   const cveId = (byId('cveModalId').value || '').trim().toUpperCase();
   const keyword = (byId('cveModalKeyword').value || '').trim();
@@ -2385,6 +2409,19 @@ byId('cveModalRun').onclick = async () => {
   byId('cveResultArea').innerHTML = '<div class="cve-report" style="margin-top:.6rem"><strong>Running parallel Splunk queries</strong> (Q1, tenable:sc:plugin, Q2, Q3) for ' + escHtml(cveId) + '...</div>';
   byId('cveModalBackdrop').hidden = true;
   byId('cveResultArea').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+
+  const term = byId('terminal');
+  if (term) term.innerHTML = '';
+  const startedMs = Date.now();
+  if (byId('elapsedEl')) byId('elapsedEl').textContent = '00:00';
+  const timerId = setInterval(() => {
+    const secs = Math.floor((Date.now() - startedMs) / 1000);
+    const el = byId('elapsedEl');
+    if (el) el.textContent = String(Math.floor(secs / 60)).padStart(2, '0') + ':' + String(secs % 60).padStart(2, '0');
+  }, 500);
+  setCveConsoleState('running', 'Hunting ' + cveId + ' (' + keyword + ') — Q1, plugin check, Q2, Q3 in parallel...', 'CVE Hunt', 25, true);
+  cveConsoleLine('cmd', 'cve_hunt --cve ' + cveId + ' --keyword "' + keyword + '" --lookback ' + lookbackDays + 'd' + (uriPattern ? ' --uri "' + uriPattern + '"' : ''));
+  cveConsoleLine('meta', 'Dispatching 4 read-only Splunk REST searches (jobs/export) in parallel...');
   try {
     const res = await fetch('/api/cves/' + encodeURIComponent(cveId) + '/investigate', {
       method: 'POST',
@@ -2401,9 +2438,32 @@ byId('cveModalRun').onclick = async () => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Investigation failed');
     renderCveResult(data);
+    const q = data.queries || {};
+    const v = data.verdict || {};
+    const s = v.stats || {};
+    const meta = data.report_meta || {};
+    const rpt = data.executive_report || {};
+    cveConsoleLine('banner', '=== SPLUNK QUERY RESULTS (' + data.elapsed_ms + ' ms) ===');
+    [['Q1 Confirmed (tenable:sc:vuln)', q.q1_confirmed], ['Q1b Plugin Coverage (tenable:sc:plugin)', q.q1_plugins], ['Q2 Inventory Pivot (20811/22869/10107/22964)', q.q2_inventory], ['Q3 Active Exploitation (citrix/f5_bigip/nix, 72h)', q.q3_exploitation]].forEach(([label, obj]) => {
+      if (!obj) return;
+      cveConsoleLine('highlight', label + ': ' + (obj.skipped ? 'skipped (OS CVE)' : ((obj.count || 0) + ' rows')));
+      if (obj.spl) cveConsoleLine('spl', '  SPL: ' + obj.spl);
+    });
+    Object.entries(data.query_errors || {}).forEach(([k, msg]) => cveConsoleLine('error', 'Query error [' + k + ']: ' + msg));
+    if (v.plugin_coverage_note) cveConsoleLine('meta', 'Plugin Coverage: ' + v.plugin_coverage_note);
+    cveConsoleLine('banner', '=== VERDICT & EXECUTIVE REPORT ===');
+    cveConsoleLine('meta', 'TokenVault redaction: ' + (meta.redacted_token_count || 0) + ' tokens masked before LLM (' + (meta.provider || 'deterministic') + ')');
+    cveConsoleLine(v.severity === 'CRITICAL' ? 'error' : 'highlight', 'Verdict: ' + (v.exposure_status || ''));
+    if (rpt.executive_summary) cveConsoleLine('row', rpt.executive_summary);
+    (rpt.prioritized_actions || []).forEach(a => cveConsoleLine('meta', 'Next action: ' + a));
+    if (byId('result')) byId('result').textContent = JSON.stringify(data, null, 2);
+    setCveConsoleState('completed', v.exposure_status || ('Completed ' + cveId), 'Done', 100, false);
   } catch (err) {
     byId('cveResultArea').innerHTML = '<div class="cve-report sev-CRITICAL"><strong>Error:</strong> ' + escHtml(err.message) + '</div>';
+    cveConsoleLine('error', 'CVE Hunt failed: ' + err.message);
+    setCveConsoleState('failed', 'CVE Hunt failed: ' + err.message, 'Error', 100, false);
   } finally {
+    clearInterval(timerId);
     byId('cveModalRun').disabled = false;
   }
 };
