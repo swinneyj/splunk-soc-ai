@@ -1752,7 +1752,8 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .cve-table td.cve-nowrap{white-space:nowrap}
 .cve-table tr:hover td{background:rgba(56,189,248,.08);cursor:pointer}
 .cve-search-row{display:flex;gap:.5rem;margin-top:.5rem;align-items:center}
-.cve-search-row input{flex:1;margin:0}
+.cve-search-row input{flex:1;margin:0;width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.45rem .65rem;font:inherit;font-size:.82rem}
+.cve-search-row input:focus{outline:none;border-color:var(--accent)}
 .kev-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#7f1d1d;color:#fecaca}
 .os-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#78350f;color:#fde68a;margin-left:.25rem}
 .cvss-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#1e293b;color:#e2e8f0}
@@ -1912,7 +1913,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <button id="cveManualBtn" type="button" class="secondary xs">Manual CVE...</button>
       </div>
       <div class="cve-search-row">
-        <input id="cveSearchInput" type="search" placeholder="Search CVE number (e.g. 2026-152070) or product/vendor keyword...">
+        <input id="cveSearchInput" type="text" placeholder="Search CVE number (e.g. 125632 or 2026-125632) or product keyword...">
         <button id="cveSearchClear" type="button" class="secondary xs">Clear</button>
       </div>
       <div class="muted" id="cveFeedStatus" style="font-size:.73rem;margin-top:.35rem">Click a tab or Refresh Feed to load CVEs.</div>
@@ -2172,7 +2173,12 @@ function renderCveTable() {
     : cveRowsCache;
   if (!filtered.length) {
     const rawQ = (cveFilterQuery || '').trim().toUpperCase();
-    const normCve = /^\d{4}-\d{4,}$/.test(rawQ) ? ('CVE-' + rawQ) : (/^CVE-\d{4}-\d{4,}$/.test(rawQ) ? rawQ : '');
+    const curYear = String(new Date().getUTCFullYear());
+    const normCve = /^\d{4}-\d{4,}$/.test(rawQ)
+      ? ('CVE-' + rawQ)
+      : (/^CVE-\d{4}-\d{4,}$/.test(rawQ)
+        ? rawQ
+        : (/^\d{4,}$/.test(rawQ) ? ('CVE-' + curYear + '-' + rawQ) : ''));
     if (normCve) {
       tbody.innerHTML = '<tr><td colspan="4" class="muted">'
         + escHtml(normCve) + ' is not in this cached tab. '
