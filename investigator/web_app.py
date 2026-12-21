@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import autonomous_investigator as investigator
+import cve_hunt
 
 MAX_METADATA_LENGTH = 1_000
 MAX_CONCURRENT_JOBS = 4
@@ -248,6 +249,10 @@ class InvestigationWebApp:
         self.auto_triage_active_job_id = ""
         self._notables_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._contracts_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self.cve_cache = cve_hunt.CveFeedCache(
+            cache_path=self.workspace / "cve_feed_cache.json",
+            auto_start=False,
+        )
         self._bind_history_db()
         self._init_history_db()
         self._load_persisted_jobs()
@@ -491,6 +496,7 @@ class InvestigationWebApp:
         self._closed = True
         self._stop_event.set()
         self._auto_triage_wake.set()
+        self.cve_cache.stop()
         with self.lock:
             processes = [job.process for job in self.jobs.values() if job.process and job.process.poll() is None]
         for proc in processes:
@@ -773,6 +779,41 @@ class InvestigationWebApp:
             })
         self._notables_cache[status_key] = (now, enriched)
         return enriched
+
+    def list_recent_cves(self, tab: str = "priority", force_refresh: bool = False) -> dict[str, Any]:
+        """Return cached CISA KEV / NVD emergent CVE feed rows."""
+        return self.cve_cache.get_recent(tab=tab, force_refresh=force_refresh)
+
+    def investigate_cve(self, cve_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run the parallel 3-query Emergent CVE Hunt against the active Splunk target."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Emergent CVE Hunt requires a Splunk environment. "
+                "Switch Target to Splunk R or Splunk D."
+            )
+        product_keyword = str(payload.get("product_keyword") or "").strip()
+        version_range = str(payload.get("version_range") or "").strip()
+        uri_or_pattern = str(payload.get("uri_or_pattern") or "").strip()
+        lookback_days = int(payload.get("lookback_days") or 7)
+        model_name = str(payload.get("model") or DEFAULT_MODEL)
+        cve_meta = self.cve_cache.find_cve(cve_id)
+        is_os_cve = bool(payload.get("is_os_cve")) or bool((cve_meta or {}).get("is_os_cve"))
+        max_rows = int(investigator.GLOBAL_POLICY["execution_limits"]["max_rows_per_query"])
+
+        def _client_factory() -> Any:
+            return investigator.runner.create_splunk_client(self.environment, max_rows=max_rows)
+
+        return cve_hunt.run_cve_investigation(
+            cve_id=cve_id,
+            product_keyword=product_keyword,
+            splunk_client_factory=_client_factory,
+            version_range=version_range,
+            uri_or_pattern=uri_or_pattern,
+            lookback_days=lookback_days,
+            is_os_cve=is_os_cve,
+            cve_meta=cve_meta,
+            model_name=model_name,
+        )
 
     def stage_notable(self, notable: dict[str, Any]) -> str:
         if not investigator.runner.splunk_connected(self.environment):
@@ -1686,6 +1727,23 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .pill.review{background:#334155;color:#e2e8f0}
 details{margin-top:.75rem}
 summary{cursor:pointer;color:var(--muted);font-size:.82rem}
+.cve-table-wrap{max-height:18rem;overflow:auto;border:1px solid var(--border);border-radius:6px;background:#0b1220;margin-top:.5rem}
+.cve-table{width:100%;border-collapse:collapse;font-size:.78rem}
+.cve-table th,.cve-table td{padding:.42rem .55rem;border-bottom:1px solid rgba(51,65,85,.5);text-align:left;vertical-align:top}
+.cve-table th{position:sticky;top:0;background:#111c2f;color:var(--muted);font-weight:700;cursor:pointer;user-select:none;white-space:nowrap}
+.cve-table tr:hover td{background:rgba(56,189,248,.08);cursor:pointer}
+.kev-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#7f1d1d;color:#fecaca}
+.os-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#78350f;color:#fde68a;margin-left:.25rem}
+.cvss-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#1e293b;color:#e2e8f0}
+.cve-modal-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.75);display:flex;align-items:center;justify-content:center;z-index:1000;padding:1rem}
+.cve-modal-backdrop[hidden]{display:none}
+.cve-modal{background:#0f172a;border:1px solid var(--border);border-radius:10px;max-width:520px;width:100%;padding:1.1rem;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+.cve-modal h3{margin:0 0 .35rem;font-size:1rem}
+.cve-report{margin-top:.8rem;padding:.85rem;border-radius:8px;border:1px solid var(--border);background:#0b1220}
+.cve-report.sev-CRITICAL{border-color:#e11d48;background:rgba(136,19,55,.16)}
+.cve-report.sev-HIGH{border-color:#d97706;background:rgba(120,53,15,.16)}
+.cve-report.sev-MEDIUM{border-color:#0284c7;background:rgba(12,74,110,.16)}
+.cve-report.sev-LOW{border-color:#059669;background:rgba(6,78,59,.16)}
 </style>
 </head>
 <body>
@@ -1713,6 +1771,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     <div class="tabs">
       <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
       <button class="tab" id="notableTab" type="button">Incident Review</button>
+      <button class="tab" id="cveTab" type="button">CVE Hunt</button>
       <button class="tab" id="historyTab" type="button">Recent runs</button>
       <button class="tab" id="redactTab" type="button">Redact Text</button>
     </div>
@@ -1821,6 +1880,63 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <summary>Matching Advisory SOP preview</summary>
         <pre class="box" id="sopPreview"></pre>
       </details>
+    </div>
+
+    <div id="cvePanel" hidden>
+      <p class="muted" style="margin-top:0;font-size:.8rem">Proactive Day-0 hunt from cached CISA KEV + NVD API 2.0 feeds. Runs Q1/Q2/Q3 in parallel (read-only) and redacts hosts/IPs before any LLM report call.</p>
+      <div class="btn-row" style="margin-top:0;align-items:center;flex-wrap:wrap">
+        <button id="cvePriorityTabBtn" type="button" class="xs">Priority (KEV)</button>
+        <button id="cveEmergingTabBtn" type="button" class="secondary xs">All Emerging (NVD)</button>
+        <button id="cveRefreshBtn" type="button" class="secondary xs">Refresh Feed</button>
+        <button id="cveManualBtn" type="button" class="secondary xs">Manual CVE...</button>
+      </div>
+      <div class="muted" id="cveFeedStatus" style="font-size:.73rem;margin-top:.35rem">Click a tab or Refresh Feed to load CVEs.</div>
+      <div class="cve-table-wrap">
+        <table class="cve-table">
+          <thead>
+            <tr>
+              <th data-sort="cve_id">CVE ID</th>
+              <th data-sort="impact_summary">Impact Summary</th>
+              <th data-sort="score">KEV / CVSS</th>
+              <th data-sort="published">Published</th>
+            </tr>
+          </thead>
+          <tbody id="cveTableBody">
+            <tr><td colspan="4" class="muted">No CVEs loaded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="cveResultArea"></div>
+    </div>
+
+    <div id="cveModalBackdrop" class="cve-modal-backdrop" hidden>
+      <div class="cve-modal">
+        <h3 id="cveModalTitle">Confirm CVE Hunt Parameters</h3>
+        <p class="muted" id="cveModalSummary" style="margin:0 0 .65rem;font-size:.79rem"></p>
+        <div id="cveModalOsWarn" class="muted" hidden style="padding:.45rem .6rem;border:1px solid #d97706;border-radius:6px;background:rgba(120,53,15,.22);color:#fde68a;font-size:.77rem;margin-bottom:.6rem">
+          OS / Kernel CVE detected — Q2 software inventory pivot (plugin 20811/22869) will be skipped automatically to avoid matching every host.
+        </div>
+        <label for="cveModalId">CVE ID</label>
+        <input id="cveModalId" type="text" placeholder="CVE-2026-12345">
+        <label for="cveModalKeyword">Product keyword (required for Q2 pivot)</label>
+        <input id="cveModalKeyword" type="text" placeholder="e.g. tomcat, openssl, nodejs">
+        <div class="row">
+          <div>
+            <label for="cveModalVersion">Affected version range (optional)</label>
+            <input id="cveModalVersion" type="text" placeholder="e.g. < 9.0.125">
+          </div>
+          <div>
+            <label for="cveModalDays">Lookback days (Q1/Q2)</label>
+            <input id="cveModalDays" type="number" min="1" max="30" value="7">
+          </div>
+        </div>
+        <label for="cveModalUri">Optional exploit URI / indicator pattern (Q3, last 72h)</label>
+        <input id="cveModalUri" type="text" placeholder="e.g. /manager/html (leave blank for CVE ID only)">
+        <div class="btn-row" style="margin-top:.85rem;justify-content:flex-end">
+          <button id="cveModalCancel" type="button" class="secondary">Cancel</button>
+          <button id="cveModalRun" type="button">Run Investigation</button>
+        </div>
+      </div>
     </div>
 
     <div id="historyPanel" hidden>
@@ -1990,16 +2106,189 @@ const tokenUsageText = byId('tokenUsageText');
 const contextWindowText = byId('contextWindowText');
 
 function setActiveTab(tab) {
-  ['evidence', 'notable', 'history', 'redact'].forEach(name => {
+  ['evidence', 'notable', 'cve', 'history', 'redact'].forEach(name => {
     byId(name + 'Tab').classList.toggle('active', name === tab);
     byId(name + 'Panel').hidden = name !== tab;
   });
   if (tab === 'history') loadHistory();
+  if (tab === 'cve' && !cveLoadedOnce) loadCveFeed('priority', false);
 }
 byId('evidenceTab').onclick = () => setActiveTab('evidence');
 byId('notableTab').onclick = () => setActiveTab('notable');
+byId('cveTab').onclick = () => setActiveTab('cve');
 byId('historyTab').onclick = () => setActiveTab('history');
 byId('redactTab').onclick = () => setActiveTab('redact');
+
+let cveCurrentTab = 'priority';
+let cveLoadedOnce = false;
+let cveRowsCache = [];
+let cveSortKey = 'published';
+let cveSortAsc = false;
+let cveModalIsOs = false;
+
+function escHtml(val) {
+  return String(val == null ? '' : val)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function renderCveTable() {
+  const tbody = byId('cveTableBody');
+  if (!cveRowsCache.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted">No CVEs in cache for this tab. Try Refresh Feed or Manual CVE.</td></tr>';
+    return;
+  }
+  const rows = [...cveRowsCache].sort((a, b) => {
+    if (cveSortKey === 'score') {
+      const av = (a.is_kev ? 100 : 0) + (Number(a.cvss_score) || 0);
+      const bv = (b.is_kev ? 100 : 0) + (Number(b.cvss_score) || 0);
+      return cveSortAsc ? av - bv : bv - av;
+    }
+    const av = String(a[cveSortKey] || '');
+    const bv = String(b[cveSortKey] || '');
+    return cveSortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+  });
+  tbody.innerHTML = rows.slice(0, 100).map(r => {
+    const badges = [
+      r.is_kev ? '<span class="kev-pill">KEV</span>' : '',
+      r.cvss_score != null ? '<span class="cvss-pill">CVSS ' + escHtml(r.cvss_score) + '</span>' : '',
+      r.is_os_cve ? '<span class="os-pill">OS</span>' : '',
+    ].filter(Boolean).join(' ');
+    const pub = String(r.published || '').slice(0, 10);
+    return '<tr data-cve="' + escHtml(r.cve_id) + '">'
+      + '<td><strong>' + escHtml(r.cve_id) + '</strong></td>'
+      + '<td>' + escHtml(r.impact_summary) + '</td>'
+      + '<td style="white-space:nowrap">' + (badges || '—') + '</td>'
+      + '<td style="white-space:nowrap">' + escHtml(pub) + '</td>'
+      + '</tr>';
+  }).join('');
+  tbody.querySelectorAll('tr[data-cve]').forEach(tr => {
+    tr.onclick = () => {
+      const item = cveRowsCache.find(x => x.cve_id === tr.dataset.cve);
+      openCveModal(item || {cve_id: tr.dataset.cve});
+    };
+  });
+}
+
+async function loadCveFeed(tab, force) {
+  cveCurrentTab = tab || cveCurrentTab;
+  byId('cvePriorityTabBtn').classList.toggle('secondary', cveCurrentTab !== 'priority');
+  byId('cveEmergingTabBtn').classList.toggle('secondary', cveCurrentTab !== 'emerging');
+  byId('cveFeedStatus').textContent = force ? 'Refreshing CISA KEV + NVD feeds...' : 'Loading cached CVEs...';
+  try {
+    const res = await fetch('/api/cves/recent?tab=' + encodeURIComponent(cveCurrentTab) + (force ? '&refresh=1' : ''));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to load CVE feed');
+    cveLoadedOnce = true;
+    cveRowsCache = data.cves || [];
+    const ts = data.last_refreshed ? data.last_refreshed.slice(0, 19).replace('T', ' ') + ' UTC' : 'not yet';
+    let msg = 'Showing ' + cveRowsCache.length + ' CVEs (KEV: ' + (data.priority_count || 0) + ', NVD: ' + (data.emerging_count || 0) + ') · Last refresh: ' + ts;
+    if (data.last_error) msg += ' · Note: ' + data.last_error;
+    byId('cveFeedStatus').textContent = msg;
+    renderCveTable();
+  } catch (err) {
+    byId('cveFeedStatus').textContent = 'Error: ' + err.message;
+  }
+}
+
+function openCveModal(item) {
+  const isManual = !item || !item.cve_id;
+  cveModalIsOs = Boolean(item && item.is_os_cve);
+  byId('cveModalTitle').textContent = isManual ? 'Manual Emergent CVE Hunt' : ('Confirm Hunt: ' + item.cve_id);
+  byId('cveModalSummary').textContent = isManual
+    ? 'Enter a CVE ID and product keyword to run Q1/Q2/Q3 against Splunk.'
+    : (item.impact_summary || '');
+  byId('cveModalId').value = item && item.cve_id ? item.cve_id : '';
+  byId('cveModalId').disabled = !isManual;
+  byId('cveModalKeyword').value = item && item.suggested_keyword ? item.suggested_keyword : '';
+  byId('cveModalVersion').value = item && item.affected_versions ? item.affected_versions : '';
+  byId('cveModalUri').value = '';
+  byId('cveModalOsWarn').hidden = !cveModalIsOs;
+  byId('cveModalBackdrop').hidden = false;
+}
+
+function renderCveResult(data) {
+  const v = data.verdict || {};
+  const s = v.stats || {};
+  const rpt = data.executive_report || {};
+  const meta = data.report_meta || {};
+  const errs = data.query_errors || {};
+  const errKeys = Object.keys(errs);
+  const versions = (v.version_summary || []).map(row =>
+    '<tr><td>' + escHtml(row.detected_version) + '</td><td>' + escHtml(row.host_count) + '</td><td>'
+    + escHtml(row.classification) + '</td><td>' + escHtml((row.sample_hosts || row.sample_ips || []).slice(0, 3).join(', ')) + '</td></tr>'
+  ).join('');
+  const steps = (rpt.remediation_steps || []).map(x => '<li>' + escHtml(x) + '</li>').join('');
+  const actions = (rpt.prioritized_actions || []).map(x => '<li>' + escHtml(x) + '</li>').join('');
+  byId('cveResultArea').innerHTML =
+    '<div class="cve-report sev-' + escHtml(v.severity || 'LOW') + '">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap">'
+    + '<strong>' + escHtml(data.cve_id) + ' — ' + escHtml(v.exposure_status || '') + '</strong>'
+    + '<span class="pill review">' + escHtml(data.elapsed_ms) + ' ms · ' + escHtml(meta.redacted_token_count || 0) + ' tokens redacted</span>'
+    + '</div>'
+    + '<div class="assessment-grid">'
+    + '<div class="kv"><small>Q1 Confirmed</small><strong>' + escHtml(s.q1_hits || 0) + ' hits (' + escHtml(s.q1_unique_hosts || 0) + ' hosts)</strong></div>'
+    + '<div class="kv"><small>Q2 Inventory</small><strong>' + escHtml(s.q2_hits || 0) + ' hits (' + escHtml(s.q2_unique_hosts || 0) + ' hosts)</strong></div>'
+    + '<div class="kv"><small>Q3 Active (72h)</small><strong>' + escHtml(s.q3_hits || 0) + ' hits</strong></div>'
+    + '<div class="kv"><small>Needs Verify</small><strong>' + escHtml(s.q2_needs_verification || 0) + ' hosts</strong></div>'
+    + '</div>'
+    + (errKeys.length ? '<div class="muted" style="color:#fb7185;font-size:.76rem;margin:.35rem 0">Query errors: ' + escHtml(JSON.stringify(errs)) + '</div>' : '')
+    + '<p style="font-size:.82rem;margin:.5rem 0"><strong>Executive Summary:</strong> ' + escHtml(rpt.executive_summary || '') + '</p>'
+    + '<p style="font-size:.8rem;margin:.35rem 0"><strong>Impact:</strong> ' + escHtml(rpt.business_impact || '') + '</p>'
+    + '<p style="font-size:.8rem;margin:.35rem 0"><strong>Exposed Assets:</strong> ' + escHtml(rpt.exposed_assets_summary || '') + '</p>'
+    + (versions ? '<div class="cve-table-wrap" style="max-height:10rem"><table class="cve-table"><thead><tr><th>Version</th><th>Hosts</th><th>Status</th><th>Sample</th></tr></thead><tbody>' + versions + '</tbody></table></div>' : '')
+    + (steps ? '<div style="font-size:.8rem;margin-top:.5rem"><strong>Remediation:</strong><ul style="margin:.25rem 0;padding-left:1.2rem">' + steps + '</ul></div>' : '')
+    + (actions ? '<div style="font-size:.8rem;margin-top:.4rem"><strong>Recommended Next Actions:</strong><ul style="margin:.25rem 0;padding-left:1.2rem">' + actions + '</ul></div>' : '')
+    + '</div>';
+}
+
+byId('cvePriorityTabBtn').onclick = () => loadCveFeed('priority', false);
+byId('cveEmergingTabBtn').onclick = () => loadCveFeed('emerging', false);
+byId('cveRefreshBtn').onclick = () => loadCveFeed(cveCurrentTab, true);
+byId('cveManualBtn').onclick = () => openCveModal(null);
+byId('cveModalCancel').onclick = () => { byId('cveModalBackdrop').hidden = true; };
+document.querySelectorAll('#cvePanel th[data-sort]').forEach(th => {
+  th.onclick = () => {
+    const k = th.dataset.sort;
+    if (cveSortKey === k) cveSortAsc = !cveSortAsc;
+    else { cveSortKey = k; cveSortAsc = false; }
+    renderCveTable();
+  };
+});
+byId('cveModalRun').onclick = async () => {
+  const cveId = (byId('cveModalId').value || '').trim().toUpperCase();
+  const keyword = (byId('cveModalKeyword').value || '').trim();
+  const versionRange = (byId('cveModalVersion').value || '').trim();
+  const uriPattern = (byId('cveModalUri').value || '').trim();
+  const lookbackDays = Number(byId('cveModalDays').value) || 7;
+  if (!cveId || !keyword) {
+    alert('CVE ID and product keyword are required.');
+    return;
+  }
+  byId('cveModalRun').disabled = true;
+  byId('cveResultArea').innerHTML = '<div class="muted" style="margin-top:.6rem">Running parallel Q1/Q2/Q3 Splunk queries for ' + escHtml(cveId) + '...</div>';
+  byId('cveModalBackdrop').hidden = true;
+  try {
+    const res = await fetch('/api/cves/' + encodeURIComponent(cveId) + '/investigate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        product_keyword: keyword,
+        version_range: versionRange,
+        uri_or_pattern: uriPattern,
+        lookback_days: lookbackDays,
+        is_os_cve: cveModalIsOs,
+        model: byId('modelSelect').value || 'mock',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Investigation failed');
+    renderCveResult(data);
+  } catch (err) {
+    byId('cveResultArea').innerHTML = '<div class="cve-report sev-CRITICAL"><strong>Error:</strong> ' + escHtml(err.message) + '</div>';
+  } finally {
+    byId('cveModalRun').disabled = false;
+  }
+};
 
 byId('redactBtn').onclick = async () => {
   const raw = byId('redactInput').value || '';
@@ -2943,6 +3232,11 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
+            if path == "/api/cves/recent":
+                tab = query.get("tab", ["priority"])[0]
+                refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+                self.send_json(HTTPStatus.OK, self.app.list_recent_cves(tab=tab, force_refresh=refresh))
+                return
             if path == "/api/submissions":
                 self.send_json(HTTPStatus.OK, {"jobs": self.app.list_jobs()})
                 return
@@ -3049,6 +3343,10 @@ class Handler(BaseHTTPRequestHandler):
                 job_id = self.app.stage_notable(payload)
                 self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
                 return
+            match_cve = re.fullmatch(r"/api/cves/([A-Za-z0-9-]+)/investigate", path)
+            if match_cve:
+                self.send_json(HTTPStatus.OK, self.app.investigate_cve(match_cve.group(1), payload or {}))
+                return
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
         except (KeyError, ValueError, json.JSONDecodeError) as exc:
             self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -3065,6 +3363,7 @@ def main() -> int:
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535.")
     Handler.app = InvestigationWebApp(Path(__file__).parent, args.environment)
+    Handler.app.cve_cache.start_background_refresh()
     server = ReuseThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Splunk Evidence Investigator [{args.environment}]: http://{args.host}:{args.port}", flush=True)
     try:
