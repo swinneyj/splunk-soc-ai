@@ -1637,7 +1637,8 @@ header p{margin:.15rem 0 0;color:var(--muted);font-size:.85rem}
 .badge.warn{border-color:#92400e;color:#fde68a;background:rgba(120,53,15,.35)}
 .badge.ro{border-color:#0369a1;color:#7dd3fc;background:rgba(7,89,133,.35)}
 main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-columns:minmax(360px,460px) minmax(0,1fr);gap:1.25rem;align-items:start}
-main.cve-wide>section.card:first-child{grid-column:1 / -1}
+main.cve-wide{max-width:1680px;grid-template-columns:minmax(680px,1.35fr) minmax(380px,1fr)}
+@media(max-width:1100px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:1rem;box-shadow:0 6px 24px rgba(0,0,0,.25)}
 .card h2{margin:0 0 .75rem;font-size:1rem;color:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
