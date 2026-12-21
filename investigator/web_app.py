@@ -1874,6 +1874,12 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .cve-section p{margin:0;font-size:.82rem;line-height:1.5;color:#e2e8f0}
 .cve-section ul{margin:.25rem 0 0;padding-left:1.15rem;font-size:.81rem;line-height:1.45;color:#e2e8f0}
 .cve-section li{margin-bottom:.25rem}
+.cve-two-col{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-top:.75rem;padding-top:.65rem;border-top:1px solid rgba(51,65,85,.4)}
+.cve-two-col .cve-section{margin-top:0;padding-top:0;border-top:none}
+@media(max-width:720px){.cve-two-col{grid-template-columns:1fr}}
+.cve-accordion{margin-top:.55rem;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,.55);padding:.4rem .6rem}
+.cve-accordion>summary{cursor:pointer;font-size:.78rem;font-weight:600;color:#cbd5e1;user-select:none;padding:.15rem 0}
+.cve-accordion[open]>summary{margin-bottom:.4rem}
 .sev-badge{display:inline-block;padding:.12rem .48rem;border-radius:999px;font-size:.68rem;font-weight:700;letter-spacing:.04em;margin-right:.4rem}
 .sev-badge.CRITICAL{background:#be123c;color:#ffe4e6}
 .sev-badge.HIGH{background:#b45309;color:#fef3c7}
@@ -2032,21 +2038,24 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <button id="cveSearchClear" type="button" class="secondary xs">Clear</button>
       </div>
       <div class="muted" id="cveFeedStatus" style="font-size:.73rem;margin-top:.35rem">Click a tab or Refresh Feed to load CVEs.</div>
-      <div class="cve-table-wrap">
-        <table class="cve-table">
-          <thead>
-            <tr>
-              <th data-sort="cve_id">CVE ID</th>
-              <th data-sort="impact_summary">Impact Summary</th>
-              <th data-sort="score">KEV / CVSS</th>
-              <th data-sort="published">Published</th>
-            </tr>
-          </thead>
-          <tbody id="cveTableBody">
-            <tr><td colspan="4" class="muted">No CVEs loaded yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
+      <details id="cveListAccordion" class="cve-accordion" open>
+        <summary id="cveListAccordionLabel">CVE List (click to collapse / expand)</summary>
+        <div class="cve-table-wrap" style="margin-top:.2rem">
+          <table class="cve-table">
+            <thead>
+              <tr>
+                <th data-sort="cve_id">CVE ID</th>
+                <th data-sort="impact_summary">Impact Summary</th>
+                <th data-sort="score">KEV / CVSS</th>
+                <th data-sort="published">Published</th>
+              </tr>
+            </thead>
+            <tbody id="cveTableBody">
+              <tr><td colspan="4" class="muted">No CVEs loaded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
       <div id="cveResultArea"></div>
     </div>
 
@@ -2397,6 +2406,10 @@ async function loadCveFeed(tab, force) {
     let msg = 'Showing ' + cveRowsCache.length + ' CVEs (KEV: ' + (data.priority_count || 0) + ', NVD: ' + (data.emerging_count || 0) + ') · Last refresh: ' + ts;
     if (data.last_error) msg += ' · Note: ' + data.last_error;
     byId('cveFeedStatus').textContent = msg;
+    const accLabel = byId('cveListAccordionLabel');
+    if (accLabel) {
+      accLabel.textContent = (cveCurrentTab === 'priority' ? 'Priority (KEV)' : 'All Emerging (NVD)') + ' — ' + cveRowsCache.length + ' CVEs (click to toggle)';
+    }
     renderCveTable();
   } catch (err) {
     byId('cveFeedStatus').textContent = 'Error: ' + err.message;
@@ -2462,8 +2475,10 @@ function renderCveResult(data) {
     + '</div>'
     + (v.plugin_coverage_note ? '<div class="muted" style="font-size:.78rem;padding:.4rem .6rem;background:rgba(15,23,42,.65);border-radius:6px;border:1px solid rgba(51,65,85,.45)"><strong>Plugin Coverage:</strong> ' + escHtml(v.plugin_coverage_note) + '</div>' : '')
     + (errKeys.length ? '<div class="muted" style="color:#fb7185;font-size:.76rem;margin-top:.45rem">Query errors: ' + escHtml(JSON.stringify(errs)) + '</div>' : '')
+    + '<div class="cve-two-col">'
     + '<div class="cve-section"><h4>Executive Summary</h4><p>' + escHtml(rpt.executive_summary || '') + '</p></div>'
     + '<div class="cve-section"><h4>Business Impact</h4><p>' + escHtml(rpt.business_impact || '') + '</p></div>'
+    + '</div>'
     + '<div class="cve-section"><h4>Exposed Assets</h4><p>' + escHtml(rpt.exposed_assets_summary || '') + '</p></div>'
     + (versions ? '<div class="cve-section"><h4>Version Breakdown</h4><div class="cve-table-wrap" style="max-height:11rem;margin-top:.35rem"><table class="cve-table"><thead><tr><th>Version</th><th>Hosts</th><th>Status</th><th>Sample Hosts</th></tr></thead><tbody>' + versions + '</tbody></table></div></div>' : '')
     + (steps ? '<div class="cve-section"><h4>Remediation Steps</h4><ul>' + steps + '</ul></div>' : '')
@@ -2553,6 +2568,8 @@ byId('cveModalRun').onclick = async () => {
   byId('cveModalRun').disabled = true;
   byId('cveResultArea').innerHTML = '<div class="cve-report" style="margin-top:.6rem"><strong>Running parallel Splunk queries</strong> (Q1, tenable:sc:plugin, Q2, Q3) for ' + escHtml(cveId) + '...</div>';
   byId('cveModalBackdrop').hidden = true;
+  const acc = byId('cveListAccordion');
+  if (acc) acc.open = false;
   byId('cveResultArea').scrollIntoView({behavior: 'smooth', block: 'nearest'});
 
   const term = byId('activity');
