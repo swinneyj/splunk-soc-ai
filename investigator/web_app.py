@@ -199,6 +199,7 @@ class Job:
     job_id: str = ""
     submission: Submission | None = None
     notable: dict[str, Any] | None = None
+    cve_hunt: dict[str, Any] | None = None
     demo: bool = False
     model: str = DEFAULT_MODEL
     environment: str = "cloud-es"
@@ -333,15 +334,20 @@ class InvestigationWebApp:
             job = self.jobs.get(job_id)
             if not job:
                 return
-            submission = ({"type": "notable", "notable": job.notable} if job.notable else {
-                "type": "ad_hoc_evidence",
-                "source_name": job.submission.source_name if job.submission else "",
-                "evidence": job.submission.evidence if job.submission else "",
-                "earliest": job.submission.earliest if job.submission else "",
-                "latest": job.submission.latest if job.submission else "",
-                "host": job.submission.host if job.submission else "",
-                "user": job.submission.user if job.submission else "",
-            })
+            if job.cve_hunt:
+                submission = {"type": "cve_hunt", **job.cve_hunt}
+            elif job.notable:
+                submission = {"type": "notable", "notable": job.notable}
+            else:
+                submission = {
+                    "type": "ad_hoc_evidence",
+                    "source_name": job.submission.source_name if job.submission else "",
+                    "evidence": job.submission.evidence if job.submission else "",
+                    "earliest": job.submission.earliest if job.submission else "",
+                    "latest": job.submission.latest if job.submission else "",
+                    "host": job.submission.host if job.submission else "",
+                    "user": job.submission.user if job.submission else "",
+                }
             elapsed = job.persisted_elapsed_seconds
             if job.started_at is not None:
                 end = job.finished_at if job.finished_at is not None else time.monotonic()
@@ -427,7 +433,9 @@ class InvestigationWebApp:
             with self.lock:
                 if job_id in self.jobs:
                     continue
-            if submission.get("type") == "notable":
+            if submission.get("type") == "cve_hunt":
+                job = Job(job_id=job_id, cve_hunt=submission, model=model, environment=self.environment)
+            elif submission.get("type") == "notable":
                 job = Job(job_id=job_id, notable=submission.get("notable") or {}, model=model, environment=self.environment)
             else:
                 sub = Submission(submission.get("evidence", ""), submission.get("source_name", "pasted-evidence.log"),
@@ -819,7 +827,7 @@ class InvestigationWebApp:
         def _client_factory() -> Any:
             return investigator.runner.create_splunk_client(self.environment, max_rows=max_rows)
 
-        return cve_hunt.run_cve_investigation(
+        result = cve_hunt.run_cve_investigation(
             cve_id=cve_id,
             product_keyword=product_keyword,
             splunk_client_factory=_client_factory,
@@ -830,6 +838,74 @@ class InvestigationWebApp:
             cve_meta=cve_meta,
             model_name=model_name,
         )
+        # Persist CVE Hunting run into web_recent_runs so it appears alongside Incident Review.
+        verdict = result.get("verdict") or {}
+        rpt = result.get("executive_report") or {}
+        meta = result.get("report_meta") or {}
+        queries = result.get("queries") or {}
+        log_lines: list[tuple[str, str]] = [
+            ("cmd", f'cve_hunt --cve {result.get("cve_id")} --keyword "{result.get("product_keyword")}" --lookback {lookback_days}d'),
+            ("banner", f'=== SPLUNK QUERY RESULTS ({result.get("elapsed_ms", 0)} ms) ==='),
+        ]
+        for label, qkey in (
+            ("Q1 Confirmed (tenable:sc:vuln)", "q1_confirmed"),
+            ("Q1b Plugin Coverage (tenable:sc:plugin)", "q1_plugins"),
+            ("Q2 Inventory Pivot (20811/22869/10107/22964)", "q2_inventory"),
+            ("Q3 Active Exploitation (citrix/f5_bigip/nix, 72h)", "q3_exploitation"),
+        ):
+            qobj = queries.get(qkey) or {}
+            if qobj:
+                status_txt = "skipped (OS CVE)" if qobj.get("skipped") else f'{qobj.get("count", 0)} rows'
+                log_lines.append(("highlight", f"{label}: {status_txt}"))
+                if qobj.get("spl"):
+                    log_lines.append(("spl", f'  SPL: {qobj["spl"]}'))
+        for qk, qerr in (result.get("query_errors") or {}).items():
+            log_lines.append(("error", f"Query error [{qk}]: {qerr}"))
+        if verdict.get("plugin_coverage_note"):
+            log_lines.append(("meta", f'Plugin Coverage: {verdict["plugin_coverage_note"]}'))
+        log_lines.append(("banner", "=== VERDICT & EXECUTIVE REPORT ==="))
+        log_lines.append(("meta", f'TokenVault redaction: {meta.get("redacted_token_count", 0)} tokens masked before LLM ({meta.get("provider", "deterministic")})'))
+        log_lines.append(("highlight", f'Verdict: {verdict.get("exposure_status", "")}'))
+        if rpt.get("executive_summary"):
+            log_lines.append(("row", f'Summary: {rpt["executive_summary"]}'))
+        for act in (rpt.get("prioritized_actions") or []):
+            log_lines.append(("meta", f"Next action: {act}"))
+
+        ts_now = _local_clock()
+        events = [
+            {"seq": idx, "ts": ts_now, "kind": kind, "text": text}
+            for idx, (kind, text) in enumerate(log_lines, start=1)
+        ]
+        job_id = str(uuid.uuid4())
+        cve_record = {
+            "cve_id": result.get("cve_id", cve_id),
+            "product_keyword": result.get("product_keyword", product_keyword),
+            "version_range": version_range,
+            "uri_or_pattern": uri_or_pattern,
+            "lookback_days": lookback_days,
+            "severity": verdict.get("severity", "LOW"),
+            "exposure_status": verdict.get("exposure_status", ""),
+            "result": result,
+        }
+        job = Job(
+            job_id=job_id,
+            cve_hunt=cve_record,
+            model=str(meta.get("provider") or model_name),
+            environment=self.environment,
+        )
+        job.state = "completed"
+        job.stage = str(verdict.get("exposure_status") or f"Completed {cve_record['cve_id']}")
+        job.progress_percent = 100
+        job.persisted_elapsed_seconds = round(float(result.get("elapsed_ms", 0)) / 1000.0, 1)
+        job.activity = [text for _, text in log_lines]
+        job.events = events
+        job.next_seq = len(events) + 1
+        job.output = json.dumps(result, indent=2)
+        with self.lock:
+            self._register_job_locked(job_id, job)
+        self._persist_job(job_id)
+        result["job_id"] = job_id
+        return result
 
     def stage_notable(self, notable: dict[str, Any]) -> str:
         if not investigator.runner.splunk_connected(self.environment):
@@ -1230,6 +1306,33 @@ class InvestigationWebApp:
         summaries: list[dict[str, Any]] = []
         for job_id in ids:
             status = self.job_status(job_id)
+            sub_type = status["submission"]["type"]
+            if sub_type == "cve_hunt":
+                workflow = "CVE Hunting"
+                alert_family = "CVE Hunting"
+                cve_sub = status["submission"]
+                label = f"{cve_sub.get('cve_id', 'CVE')} ({cve_sub.get('product_keyword', '')})"
+            elif sub_type == "notable":
+                workflow = "Incident Review"
+                alert_family = (
+                    status["submission"]["notable"].get("search_name")
+                    or status["submission"]["notable"].get("rule_name")
+                    or status["submission"]["notable"].get("rule_title")
+                    or "Notable"
+                )
+                label = (
+                    status["submission"]["notable"].get("rule_title")
+                    or status["submission"]["notable"].get("search_name")
+                    or status["submission"]["notable"].get("event_id")
+                )
+            elif sub_type == "threat_hunt":
+                workflow = "Threat Hunting"
+                alert_family = "Threat Hunting"
+                label = status["submission"].get("label") or "Threat Hunt"
+            else:
+                workflow = "Ad hoc evidence"
+                alert_family = "Ad hoc evidence"
+                label = status["submission"]["source_name"]
             summaries.append({
                 "id": status["id"],
                 "state": status["state"],
@@ -1241,23 +1344,11 @@ class InvestigationWebApp:
                 "archived": status["archived"],
                 "created_at": status["created_at"],
                 "elapsed_seconds": status["elapsed_seconds"],
-                "type": status["submission"]["type"],
+                "type": sub_type,
+                "workflow": workflow,
                 "environment": status["environment"],
-                "alert_family": (
-                    status["submission"]["notable"].get("search_name")
-                    or status["submission"]["notable"].get("rule_name")
-                    or status["submission"]["notable"].get("rule_title")
-                    or "Notable"
-                    if status["submission"]["type"] == "notable"
-                    else "Ad hoc evidence"
-                ),
-                "label": (
-                    status["submission"]["notable"].get("rule_title")
-                    or status["submission"]["notable"].get("search_name")
-                    or status["submission"]["notable"].get("event_id")
-                    if status["submission"]["type"] == "notable"
-                    else status["submission"]["source_name"]
-                ),
+                "alert_family": alert_family,
+                "label": label,
             })
         return summaries
 
@@ -1316,14 +1407,17 @@ class InvestigationWebApp:
                 "elapsed_seconds": elapsed,
                 "token_usage": job.token_usage,
                 "submission": (
-                    {"type": "notable", "notable": job.notable}
-                    if job.notable else {
-                        "type": "ad_hoc_evidence", "source_name": job.submission.source_name,
-                        "byte_count": len(job.submission.evidence.encode("utf-8")),
-                        "earliest": job.submission.earliest, "latest": job.submission.latest,
-                        "host": job.submission.host, "user": job.submission.user,
-                        "unredacted_local_copy_retained": bool(job.submission.local_evidence_path),
-                    }
+                    {"type": "cve_hunt", **job.cve_hunt}
+                    if job.cve_hunt else (
+                        {"type": "notable", "notable": job.notable}
+                        if job.notable else {
+                            "type": "ad_hoc_evidence", "source_name": job.submission.source_name,
+                            "byte_count": len(job.submission.evidence.encode("utf-8")),
+                            "earliest": job.submission.earliest, "latest": job.submission.latest,
+                            "host": job.submission.host, "user": job.submission.user,
+                            "unredacted_local_copy_retained": bool(job.submission.local_evidence_path),
+                        }
+                    )
                 ),
             }
 
@@ -1990,6 +2084,13 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     <div id="historyPanel" hidden>
       <div class="btn-row" style="margin-top:0;margin-bottom:.45rem;align-items:center">
         <button id="refreshHistory" type="button" class="secondary xs">Refresh list</button>
+        <select id="historyWorkflowFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
+          <option value="all" selected>All workflows</option>
+          <option value="Incident Review">Incident Review</option>
+          <option value="CVE Hunting">CVE Hunting</option>
+          <option value="Threat Hunting">Threat Hunting</option>
+          <option value="Ad hoc evidence">Ad hoc evidence</option>
+        </select>
         <select id="historyFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
           <option value="all" selected>All runs</option>
           <option value="auto">Auto-triaged</option>
@@ -3077,10 +3178,12 @@ async function loadHistory() {
   if (prevFam && famCounts[prevFam]) famSel.value = prevFam;
 
   const list = byId('historyList');
+  const workflowVal = (byId('historyWorkflowFilter') && byId('historyWorkflowFilter').value) || 'all';
   const filterVal = (byId('historyFilter') && byId('historyFilter').value) || 'all';
   const archiveVal = (byId('historyArchiveFilter') && byId('historyArchiveFilter').value) || 'active';
   const familyVal = famSel.value || '';
   const visibleJobs = allJobs.filter(j => {
+    if (workflowVal !== 'all' && (j.workflow || 'Ad hoc evidence') !== workflowVal) return false;
     if (filterVal === 'auto' && !j.auto_triaged) return false;
     if (filterVal === 'manual' && j.auto_triaged) return false;
     if (archiveVal === 'active' && j.archived) return false;
@@ -3129,6 +3232,9 @@ async function loadHistory() {
       clearTerminal();
       jobId = id;
       renderStatus(d);
+      if (d.submission && d.submission.type === 'cve_hunt' && d.submission.result) {
+        renderCveResult(d.submission.result);
+      }
       if (d.state === 'running') connectStream(id);
     };
   });
@@ -3169,6 +3275,7 @@ async function loadHistory() {
   });
 }
 byId('refreshHistory').onclick = loadHistory;
+byId('historyWorkflowFilter').onchange = loadHistory;
 byId('historyFilter').onchange = loadHistory;
 byId('historyArchiveFilter').onchange = loadHistory;
 byId('historyFamilyFilter').onchange = loadHistory;
