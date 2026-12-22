@@ -1170,6 +1170,7 @@ class InvestigationWebApp:
                 "- Respond ONLY with a valid JSON object matching this exact schema:\n"
                 '  {"target":"correlation"|"drilldown"|"both"|"none","rationale":"short 1-2 sentence explanation","proposed_search":"full updated correlation SPL or empty string","proposed_drilldown":"full updated drilldown SPL or empty string"}\n'
                 "- Preserve ALL existing placeholders (like [HOST_1], [USER_1]) exactly as given.\n"
+                "- IMPORTANT: When tuning_recommendation asks to add or expand an exclusion (e.g. NOT (...)), you MUST actually splice that exclusion into the current SPL and return the COMPLETE modified SPL in proposed_search (and/or proposed_drilldown).\n"
                 "- If no tuning is warranted, set target='none', rationale='No tuning suggested.', and empty strings for proposed_search and proposed_drilldown.\n"
                 "- Keep exclusions tightly scoped (match existing rule style). Never suggest bare shell exclusions or index=*.\n"
                 "- Only modify drilldown_search if the investigation specifically calls for drilldown changes or if it mirrors the correlation search.\n"
@@ -1182,8 +1183,23 @@ class InvestigationWebApp:
             if target not in {"correlation", "drilldown", "both", "none"}:
                 target = "none"
             rationale = vault.restore(str(raw_resp.get("rationale") or "").strip())
-            raw_ps = vault.restore(str(raw_resp.get("proposed_search") or "").strip())
-            raw_pd = vault.restore(str(raw_resp.get("proposed_drilldown") or "").strip())
+            raw_ps = vault.restore(str(
+                raw_resp.get("proposed_search")
+                or raw_resp.get("updated_search")
+                or raw_resp.get("correlation_search")
+                or ""
+            ).strip())
+            raw_pd = vault.restore(str(
+                raw_resp.get("proposed_drilldown")
+                or raw_resp.get("updated_drilldown")
+                or raw_resp.get("drilldown_search")
+                or ""
+            ).strip())
+            # If the model returned modified SPL without setting target, infer it.
+            if target == "none" and (
+                (raw_ps and raw_ps != current_search) or (raw_pd and raw_pd != current_drilldown)
+            ):
+                target = "both" if (raw_ps and raw_pd) else ("correlation" if raw_ps else "drilldown")
             proposed_search = raw_ps if (target in {"correlation", "both"} and raw_ps and raw_ps != current_search) else ""
             proposed_dd = raw_pd if (target in {"drilldown", "both"} and raw_pd and raw_pd != current_drilldown) else ""
             if not proposed_search and not proposed_dd:
@@ -2327,7 +2343,8 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .history-item,.notable-item{display:flex;flex-direction:column;gap:.38rem;padding:.52rem .65rem;border:1px solid var(--border);border-radius:7px;background:#0b1220;cursor:pointer;font-size:.8rem;text-align:left;width:100%}
 .history-actions{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;justify-content:flex-end}
 .pill.tuning{background:rgba(245,158,11,.18);color:#fde68a;border:1px solid rgba(245,158,11,.45)}
-.history-item:hover,.history-item.active,.notable-item:hover,.notable-item.active{border-color:var(--accent);background:#122038}
+.history-item:hover,.notable-item:hover{border-color:rgba(56,189,248,.55);background:#122038}
+.history-item.active,.notable-item.active{border-color:var(--accent);border-left:3px solid var(--accent);background:#162a4a;box-shadow:inset 0 0 0 1px rgba(56,189,248,.22)}
 .pill{font-size:.7rem;padding:.12rem .45rem;border-radius:999px;font-weight:700;text-transform:uppercase}
 .pill.running{background:#0369a1;color:#e0f2fe}
 .pill.completed{background:#065f46;color:#d1fae5}
@@ -2412,9 +2429,10 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .spl-modal-col{display:flex;flex-direction:column;gap:.4rem;min-height:0}
 .spl-modal-col textarea{flex:1;min-height:14rem}
 .spl-modal-foot{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;padding:.7rem 1rem;border-top:1px solid #1e293b;background:#0f172a}
-.spl-split-grid{display:grid;grid-template-columns:1fr 1fr;gap:.75rem;margin-top:.45rem}
+.spl-split-grid{display:grid;grid-template-columns:1fr 1fr;gap:.75rem;margin-top:.45rem;align-items:stretch}
 @media(max-width:1050px){.spl-split-grid{grid-template-columns:1fr}}
 .spl-split-col{display:flex;flex-direction:column;gap:.35rem;min-width:0}
+.spl-split-col textarea{flex:1}
 .spl-split-head{display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-size:.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em}
 .spl-area-ro{background:#070c17;color:#94a3b8;border-color:rgba(148,163,184,.14)}
 .tune-banner{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;padding:.5rem .7rem;border-radius:8px;border:1px solid var(--border);background:#09111f;margin:.5rem 0;font-size:.8rem}
@@ -2691,6 +2709,13 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <option value="all" selected>All tuning</option>
           <option value="needs_tuning">Needs tuning</option>
           <option value="no_tuning">No tuning</option>
+        </select>
+        <select id="historyStatusFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
+          <option value="all" selected>All status</option>
+          <option value="completed">Completed</option>
+          <option value="failed">Failed / Cancelled</option>
+          <option value="running">Running</option>
+          <option value="review">Review</option>
         </select>
       </div>
       <select id="historyFamilyFilter" style="margin-bottom:.45rem;padding:.3rem .45rem;font-size:.78rem">
@@ -3999,6 +4024,7 @@ async function loadHistory() {
   const filterVal = (byId('historyFilter') && byId('historyFilter').value) || 'all';
   const archiveVal = (byId('historyArchiveFilter') && byId('historyArchiveFilter').value) || 'active';
   const tuningVal = (byId('historyTuningFilter') && byId('historyTuningFilter').value) || 'all';
+  const statusVal = (byId('historyStatusFilter') && byId('historyStatusFilter').value) || 'all';
   const familyVal = famSel.value || '';
   const visibleJobs = allJobs.filter(j => {
     if (workflowVal !== 'all' && (j.workflow || 'Ad hoc evidence') !== workflowVal) return false;
@@ -4008,6 +4034,8 @@ async function loadHistory() {
     if (archiveVal === 'archived' && !j.archived) return false;
     if (tuningVal === 'needs_tuning' && !j.has_tuning_suggestion) return false;
     if (tuningVal === 'no_tuning' && j.has_tuning_suggestion) return false;
+    if (statusVal === 'failed' && j.state !== 'failed' && j.state !== 'cancelled') return false;
+    if (statusVal !== 'all' && statusVal !== 'failed' && j.state !== statusVal) return false;
     if (familyVal && (j.alert_family || 'Other') !== familyVal) return false;
     return true;
   });
@@ -4101,6 +4129,7 @@ byId('historyWorkflowFilter').onchange = loadHistory;
 byId('historyFilter').onchange = loadHistory;
 byId('historyArchiveFilter').onchange = loadHistory;
 byId('historyTuningFilter').onchange = loadHistory;
+byId('historyStatusFilter').onchange = loadHistory;
 byId('historyFamilyFilter').onchange = loadHistory;
 byId('historySelectAll').onchange = () => {
   const checked = byId('historySelectAll').checked;
