@@ -1750,6 +1750,34 @@ class InvestigationWebApp:
             raise ValueError(f"Report file not found: {report_path}")
         return json.loads(path.read_text(encoding="utf-8"))
 
+    @staticmethod
+    def _has_tuning_suggestion(report_path: str) -> bool:
+        if not report_path:
+            return False
+        try:
+            p = Path(report_path)
+            if not p.is_file():
+                return False
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            assessment = data.get("assessment") or data.get("conclusion") or {}
+            rec = str(assessment.get("tuning_recommendation") or "").strip()
+            if not rec:
+                return False
+            lower = rec.lower()
+            no_tune_markers = (
+                "none required",
+                "no tuning required",
+                "no tuning needed",
+                "no exclusion required",
+                "no exclusion recommended",
+                "no tuning suggested",
+            )
+            if any(m in lower for m in no_tune_markers) and len(rec) < 160:
+                return False
+            return True
+        except Exception:
+            return False
+
     def list_jobs(self) -> list[dict[str, Any]]:
         with self.lock:
             ids = list(reversed(self.job_order))
@@ -1799,6 +1827,7 @@ class InvestigationWebApp:
                 "environment": status["environment"],
                 "alert_family": alert_family,
                 "label": label,
+                "has_tuning_suggestion": self._has_tuning_suggestion(status.get("report_path") or ""),
             })
         return summaries
 
@@ -2199,8 +2228,8 @@ header p{margin:0;color:var(--muted);font-size:.76rem}
 .badge.warn{border-color:rgba(245,158,11,.45);color:#fde68a;background:rgba(120,53,15,.35)}
 .badge.ro{border-color:rgba(56,189,248,.4);color:#7dd3fc;background:rgba(7,89,133,.35)}
 main{max-width:1920px;width:100%;margin:0 auto;padding:.9rem 1.25rem 1.5rem;display:grid;grid-template-columns:minmax(360px,430px) minmax(0,1fr);gap:.95rem;align-items:start}
-main.cve-wide{max-width:1920px;grid-template-columns:minmax(680px,1.25fr) minmax(420px,1fr)}
-@media(max-width:1100px){main.cve-wide{grid-template-columns:1fr}}
+main.cve-wide{max-width:1920px;grid-template-columns:minmax(480px,1fr) minmax(480px,1.05fr)}
+@media(max-width:1280px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:.85rem 1rem}
 .card h2{margin:0 0 .65rem;font-size:.92rem;font-weight:700;color:#f1f5f9;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
@@ -2294,8 +2323,10 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .kv{background:rgba(15,23,42,.7);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem}
 .kv small{display:block;color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.04em}
 .kv strong{font-size:.9rem;color:#f8fafc}
-.history-list,.notable-list{display:flex;flex-direction:column;gap:.4rem;max-height:12rem;overflow-y:auto}
-.history-item,.notable-item{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:#0b1220;cursor:pointer;font-size:.8rem;text-align:left;width:100%}.history-actions{display:flex;align-items:center;gap:.4rem;flex-shrink:0}
+.history-list,.notable-list{display:flex;flex-direction:column;gap:.4rem;max-height:26rem;overflow-y:auto}
+.history-item,.notable-item{display:flex;flex-direction:column;gap:.38rem;padding:.52rem .65rem;border:1px solid var(--border);border-radius:7px;background:#0b1220;cursor:pointer;font-size:.8rem;text-align:left;width:100%}
+.history-actions{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;justify-content:flex-end}
+.pill.tuning{background:rgba(245,158,11,.18);color:#fde68a;border:1px solid rgba(245,158,11,.45)}
 .history-item:hover,.history-item.active,.notable-item:hover,.notable-item.active{border-color:var(--accent);background:#122038}
 .pill{font-size:.7rem;padding:.12rem .45rem;border-radius:999px;font-weight:700;text-transform:uppercase}
 .pill.running{background:#0369a1;color:#e0f2fe}
@@ -2655,6 +2686,11 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <option value="active" selected>Active</option>
           <option value="archived">Archived</option>
           <option value="all">All</option>
+        </select>
+        <select id="historyTuningFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
+          <option value="all" selected>All tuning</option>
+          <option value="needs_tuning">Needs tuning</option>
+          <option value="no_tuning">No tuning</option>
         </select>
       </div>
       <select id="historyFamilyFilter" style="margin-bottom:.45rem;padding:.3rem .45rem;font-size:.78rem">
@@ -3962,6 +3998,7 @@ async function loadHistory() {
   const workflowVal = (byId('historyWorkflowFilter') && byId('historyWorkflowFilter').value) || 'all';
   const filterVal = (byId('historyFilter') && byId('historyFilter').value) || 'all';
   const archiveVal = (byId('historyArchiveFilter') && byId('historyArchiveFilter').value) || 'active';
+  const tuningVal = (byId('historyTuningFilter') && byId('historyTuningFilter').value) || 'all';
   const familyVal = famSel.value || '';
   const visibleJobs = allJobs.filter(j => {
     if (workflowVal !== 'all' && (j.workflow || 'Ad hoc evidence') !== workflowVal) return false;
@@ -3969,6 +4006,8 @@ async function loadHistory() {
     if (filterVal === 'manual' && j.auto_triaged) return false;
     if (archiveVal === 'active' && j.archived) return false;
     if (archiveVal === 'archived' && !j.archived) return false;
+    if (tuningVal === 'needs_tuning' && !j.has_tuning_suggestion) return false;
+    if (tuningVal === 'no_tuning' && j.has_tuning_suggestion) return false;
     if (familyVal && (j.alert_family || 'Other') !== familyVal) return false;
     return true;
   });
@@ -3989,7 +4028,9 @@ async function loadHistory() {
     '<input type="checkbox" class="history-check" data-id="' + escapeHtml(j.id) + '"' + (selectedHistoryIds.has(j.id) ? ' checked' : '') + ' style="margin-top:.2rem">' +
     '<span><strong>' + (j.auto_triaged ? '[AUTO] ' : '') + (j.archived ? '[ARCHIVED] ' : '') + (j.demo ? '[DEMO] ' : '') + escapeHtml(j.label || j.type) + '</strong><br><span class="muted">' + escapeHtml(j.alert_family || j.type) + ' · ' + escapeHtml(j.model) + ' · ' + escapeHtml(j.elapsed_seconds) + 's</span></span>' +
     '</span>' +
-    '<span class="history-actions"><span class="pill ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
+    '<span class="history-actions">' +
+    (j.has_tuning_suggestion ? '<span class="pill tuning">TUNING</span>' : '') +
+    '<span class="pill ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
     '<button class="secondary xs archive-run" type="button" data-id="' + escapeHtml(j.id) + '" data-archived="' + (j.archived ? '1' : '0') + '">' + (j.archived ? 'Unarchive' : 'Archive') + '</button>' +
     (j.state === 'running' ? '' : '<button class="danger xs delete-run" type="button" data-id="' + escapeHtml(j.id) + '">Delete</button>') +
     '</span></div>'
@@ -4059,6 +4100,7 @@ byId('refreshHistory').onclick = loadHistory;
 byId('historyWorkflowFilter').onchange = loadHistory;
 byId('historyFilter').onchange = loadHistory;
 byId('historyArchiveFilter').onchange = loadHistory;
+byId('historyTuningFilter').onchange = loadHistory;
 byId('historyFamilyFilter').onchange = loadHistory;
 byId('historySelectAll').onchange = () => {
   const checked = byId('historySelectAll').checked;
