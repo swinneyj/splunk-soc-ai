@@ -1169,14 +1169,22 @@ class InvestigationWebApp:
                 "Rules:\n"
                 "- Respond ONLY with a valid JSON object matching this exact schema:\n"
                 '  {"target":"correlation"|"drilldown"|"both"|"none","rationale":"short 1-2 sentence explanation","proposed_search":"full updated correlation SPL or empty string","proposed_drilldown":"full updated drilldown SPL or empty string"}\n'
-                "- Preserve ALL existing placeholders (like [HOST_1], [USER_1]) exactly as given.\n"
+                "- Preserve ALL existing placeholders (like [HOST_1], [USER_1], $dest$, $audit_id$) exactly as given.\n"
                 "- IMPORTANT: When tuning_recommendation asks to add or expand an exclusion (e.g. NOT (...)), you MUST actually splice that exclusion into the current SPL and return the COMPLETE modified SPL in proposed_search (and/or proposed_drilldown).\n"
-                "- If no tuning is warranted, set target='none', rationale='No tuning suggested.', and empty strings for proposed_search and proposed_drilldown.\n"
+                "- IMPORTANT: Pay close attention to secondary improvements mentioning 'drilldown' or 'drill-down' search! Even if the primary correlation search fix is already applied, if the recommendation suggests a new or scoped drill-down SPL, set target='drilldown' and put that FULL updated drilldown SPL in proposed_drilldown.\n"
+                "- Only set target='none' when NEITHER the correlation search NOR the drilldown search has any recommended change.\n"
                 "- Keep exclusions tightly scoped (match existing rule style). Never suggest bare shell exclusions or index=*.\n"
-                "- Only modify drilldown_search if the investigation specifically calls for drilldown changes or if it mirrors the correlation search.\n"
             )
             user_prompt = json.dumps(redacted, indent=2)
             raw_resp = active_provider.complete_json(system_prompt, user_prompt)
+            if isinstance(raw_resp, str):
+                text_resp = raw_resp.strip()
+                if text_resp.startswith("```"):
+                    text_resp = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_resp, flags=re.IGNORECASE | re.DOTALL).strip()
+                try:
+                    raw_resp = json.loads(text_resp)
+                except json.JSONDecodeError:
+                    raw_resp = {}
             if not isinstance(raw_resp, dict):
                 raw_resp = {}
             target = str(raw_resp.get("target") or "none").strip().lower()
@@ -1202,6 +1210,20 @@ class InvestigationWebApp:
                 target = "both" if (raw_ps and raw_pd) else ("correlation" if raw_ps else "drilldown")
             proposed_search = raw_ps if (target in {"correlation", "both"} and raw_ps and raw_ps != current_search) else ""
             proposed_dd = raw_pd if (target in {"drilldown", "both"} and raw_pd and raw_pd != current_drilldown) else ""
+            # Deterministic fallback: if the recommendation explicitly quotes a new drill-down
+            # SPL inside backticks and the model missed it, extract it directly.
+            if not proposed_dd and rec_text:
+                dd_match = re.search(
+                    r"(?:drill[\s-]?down\s+search|drill[\s-]?down)\s+(?:to|with|:)\s*`([^`]+)`",
+                    rec_text,
+                    flags=re.IGNORECASE,
+                )
+                if dd_match:
+                    candidate_dd = dd_match.group(1).strip()
+                    if candidate_dd and candidate_dd != current_drilldown.strip():
+                        proposed_dd = candidate_dd
+                        if not rationale or rationale.lower() == "no tuning suggested.":
+                            rationale = rec_text
             if not proposed_search and not proposed_dd:
                 target = "none"
                 if not rationale:

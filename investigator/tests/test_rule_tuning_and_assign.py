@@ -299,6 +299,29 @@ class TestTuningAndRuleEditor(unittest.TestCase):
                 # Verify raw identifiers never hit the LLM prompt
                 self.assertNotIn("sat-01.corp.internal", captured_prompts[0])
                 self.assertNotIn("alice.admin", captured_prompts[0])
+
+                # Deterministic drill-down extraction fallback when LLM misses secondary improvement
+                class _MissDrilldownProvider:
+                    def complete_json(self, system_prompt: str, user_prompt: str):
+                        return {"target": "none", "rationale": "No tuning suggested.", "proposed_search": "", "proposed_drilldown": ""}
+
+                dd_tuned = app.suggest_rule_tune(
+                    search_name="Endpoint - Linux CI/CD Runner Memory Dumping - Rule",
+                    current_search='index=nix sourcetype="linux_audit" type="EXECVE"',
+                    current_drilldown='index=nix sourcetype="linux_audit" "$audit_id$"',
+                    tuning_recommendation=(
+                        'The primary SPL fix is already present. As a secondary improvement, '
+                        'scope the drill-down search to `index=nix sourcetype="linux_audit" (host="$dest$" OR node="$dest$") "$audit_id$"` '
+                        'so numeric audit IDs do not collide.'
+                    ),
+                    provider=_MissDrilldownProvider(),
+                )
+                self.assertEqual(dd_tuned["target"], "drilldown")
+                self.assertEqual(dd_tuned["proposed_search"], "")
+                self.assertEqual(
+                    dd_tuned["proposed_drilldown"],
+                    'index=nix sourcetype="linux_audit" (host="$dest$" OR node="$dest$") "$audit_id$"',
+                )
             finally:
                 app.cleanup()
 
