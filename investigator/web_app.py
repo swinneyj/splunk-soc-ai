@@ -2228,7 +2228,11 @@ PAGE = r"""<!doctype html>
   --text:rgba(241,245,249,.92);--muted:rgba(148,163,184,.88);--accent:#38bdf8;--accent-strong:#0284c7;
   --ok:#34d399;--warn:#fbbf24;--err:#fb7185;--term-bg:#050914;
 }
-*{box-sizing:border-box}
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#334155 #090e1a}
+*::-webkit-scrollbar{width:8px;height:8px}
+*::-webkit-scrollbar-track{background:#090e1a;border-radius:6px}
+*::-webkit-scrollbar-thumb{background:#334155;border-radius:6px;border:1px solid #090e1a}
+*::-webkit-scrollbar-thumb:hover{background:#475569}
 body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.48 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 header{position:sticky;top:0;z-index:100;background:rgba(11,17,32,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);padding:.55rem 1.25rem;display:flex;flex-wrap:wrap;gap:.85rem;align-items:center;justify-content:space-between}
 header .brand{display:flex;align-items:baseline;gap:.65rem;white-space:nowrap}
@@ -2247,7 +2251,7 @@ main{max-width:1920px;width:100%;margin:0 auto;padding:.9rem 1.25rem 1.5rem;disp
 main.cve-wide{max-width:1920px;grid-template-columns:minmax(480px,1fr) minmax(480px,1.05fr)}
 @media(max-width:1280px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:.85rem 1rem}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:.85rem 1rem;min-width:0;max-width:100%}
 .card h2{margin:0 0 .65rem;font-size:.92rem;font-weight:700;color:#f1f5f9;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
 .card h3{margin:.85rem 0 .45rem;font-size:.86rem;color:#cbd5e1}
 .banner-warn{max-width:1920px;width:calc(100% - 2.5rem);background:rgba(120,53,15,.22);border:1px solid rgba(245,158,11,.4);border-radius:8px;padding:.4rem .85rem;margin:.65rem auto 0;font-size:.8rem;color:#fde68a;display:none}
@@ -2404,10 +2408,10 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .assign-row{display:flex;gap:.45rem;align-items:end;flex-wrap:wrap;margin-top:.35rem}
 .assign-row>div{flex:1;min-width:110px}
 .assign-row input,.assign-row select{margin-top:.2rem}
-.rule-editor-card{margin-top:.85rem;border:1px solid #1e3a5f;background:#09111f;border-radius:10px;padding:.75rem .9rem}
-.rule-editor-card>summary{cursor:pointer;font-weight:700;color:#93c5fd;font-size:.9rem;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.rule-editor-card{margin-top:.85rem;border:1px solid var(--border-strong);background:#09111f;border-radius:10px;padding:.75rem .9rem;min-width:0;max-width:100%;overflow:hidden}
+.rule-editor-card>summary{cursor:pointer;font-weight:700;color:#93c5fd;font-size:.9rem;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:.5rem;min-width:0}
 .rule-editor-card>summary::-webkit-details-marker{display:none}
-.rule-spl-area{width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.78rem;line-height:1.45;background:#050a14;color:#e2e8f0;border:1px solid #26354d;border-radius:8px;padding:.6rem .7rem;resize:vertical;min-height:4.5rem;white-space:pre;overflow-wrap:normal;overflow-x:auto;tab-size:2;box-sizing:border-box}
+.rule-spl-area{width:100%;max-width:100%;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.77rem;line-height:1.5;background:#050a14;color:#e2e8f0;border:1px solid #26354d;border-radius:8px;padding:.6rem .75rem;resize:vertical;min-height:9rem;max-height:26rem;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;overflow-x:hidden;overflow-y:auto;tab-size:2;box-sizing:border-box}
 .rule-spl-area:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 2px rgba(56,189,248,.18)}
 .diff-view{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.76rem;line-height:1.42;background:#050a14;border:1px solid #26354d;border-radius:8px;padding:.55rem .7rem;overflow:auto;max-height:18rem;margin:.35rem 0 .6rem}
 .diff-line{white-space:pre-wrap;word-break:break-word;padding:0 .35rem;border-radius:3px}
@@ -2429,11 +2433,11 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .spl-modal-col{display:flex;flex-direction:column;gap:.4rem;min-height:0}
 .spl-modal-col textarea{flex:1;min-height:14rem}
 .spl-modal-foot{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;padding:.7rem 1rem;border-top:1px solid #1e293b;background:#0f172a}
-.spl-split-grid{display:grid;grid-template-columns:1fr 1fr;gap:.75rem;margin-top:.45rem;align-items:stretch}
-@media(max-width:1050px){.spl-split-grid{grid-template-columns:1fr}}
-.spl-split-col{display:flex;flex-direction:column;gap:.35rem;min-width:0}
-.spl-split-col textarea{flex:1}
-.spl-split-head{display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-size:.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em}
+.spl-split-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.75rem;margin-top:.45rem;align-items:stretch;min-width:0}
+@media(max-width:1100px){.spl-split-grid{grid-template-columns:minmax(0,1fr)}}
+.spl-split-col{display:flex;flex-direction:column;gap:.35rem;min-width:0;max-width:100%}
+.spl-split-col textarea{flex:1;min-width:0}
+.spl-split-head{display:flex;align-items:center;justify-content:space-between;gap:.4rem;flex-wrap:wrap;font-size:.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em}
 .spl-area-ro{background:#070c17;color:#94a3b8;border-color:rgba(148,163,184,.14)}
 .tune-banner{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;padding:.5rem .7rem;border-radius:8px;border:1px solid var(--border);background:#09111f;margin:.5rem 0;font-size:.8rem}
 .tune-pill{font-size:.67rem;font-weight:700;padding:.14rem .48rem;border-radius:999px;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
@@ -4488,6 +4492,9 @@ async function suggestRuleTune() {
   const pill = byId('tuneTargetPill');
   const rationaleEl = byId('tuneRationaleText');
   byId('suggestTuneBtn').disabled = true;
+  banner.hidden = true;
+  byId('ruleDiffContainer').hidden = true;
+  byId('ruleApprovalBar').hidden = true;
   setStatusMsg(statusEl, 'Generating tuning suggestion...', '');
   try {
     const res = await fetch('/api/rules/suggest-tune', {
