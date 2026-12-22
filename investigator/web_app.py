@@ -1051,14 +1051,140 @@ class InvestigationWebApp:
         proposed_drilldown: str | None = None,
         app: str = "",
         owner: str = "",
+        current_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Compute unified diff between the live Splunk saved search and proposed edits."""
-        current = self.get_rule_definition(search_name, app=app, owner=owner)
+        """Compute unified diff between the current saved search and proposed edits."""
+        if isinstance(current_override, dict) and current_override.get("title"):
+            current = current_override
+        else:
+            current = self.get_rule_definition(search_name, app=app, owner=owner)
         diff_payload = self._build_rule_diff_payload(current, proposed_search, proposed_drilldown)
         return {
             "current": current,
             **diff_payload,
         }
+
+    def suggest_rule_tune(
+        self,
+        search_name: str,
+        current_search: str,
+        current_drilldown: str,
+        tuning_recommendation: str = "",
+        verdict: str = "",
+        verdict_summary: str = "",
+        closure_note: str = "",
+        model: str = "",
+        provider: Any | None = None,
+    ) -> dict[str, Any]:
+        """Ask the redacted LLM to turn an investigation's tuning recommendation into
+        concrete SPL edits for the correlation search, drilldown search, both, or none."""
+        rec_text = (tuning_recommendation or "").strip()
+        lower_rec = rec_text.lower()
+        no_tune_markers = (
+            "none required",
+            "no tuning required",
+            "no tuning needed",
+            "no exclusion required",
+            "no exclusion recommended",
+            "no tuning suggested",
+        )
+        if (not rec_text and not verdict_summary) or (
+            rec_text and any(m in lower_rec for m in no_tune_markers) and len(rec_text) < 160
+        ):
+            return {
+                "target": "none",
+                "rationale": rec_text or "No tuning suggested.",
+                "proposed_search": current_search,
+                "proposed_drilldown": current_drilldown,
+                "source": "heuristic",
+            }
+
+        # Resolve configured live provider (never send raw identifiers to the LLM).
+        active_provider = provider
+        if active_provider is None:
+            from llm.api_gateway import ApiGatewayConfig, ApiGatewayProvider, api_gateway_configured
+            from llm.gemini import GeminiConfig, GeminiProvider, api_key_configured
+            explicit = (os.environ.get("INVESTIGATOR_LLM_PROVIDER") or "").strip().lower()
+            try:
+                if model == "mock":
+                    active_provider = None
+                elif api_gateway_configured() and explicit in {"", "api_gateway"}:
+                    cfg = ApiGatewayConfig.from_env()
+                    if model and model != "mock":
+                        cfg.model = model
+                    active_provider = ApiGatewayProvider(cfg)
+                elif api_key_configured() and explicit in {"", "gemini"}:
+                    cfg = GeminiConfig.from_env()
+                    if model and model != "mock":
+                        cfg.model = model
+                    active_provider = GeminiProvider(cfg)
+            except Exception:
+                active_provider = None
+
+        if active_provider is None:
+            return {
+                "target": "none",
+                "rationale": rec_text or "No tuning suggested (configure a live LLM model to auto-generate SPL edits).",
+                "proposed_search": current_search,
+                "proposed_drilldown": current_drilldown,
+                "source": "offline",
+            }
+
+        from llm.redactor import redact_payload
+        from llm.token_vault import TokenVault
+
+        vault = TokenVault()
+        try:
+            redacted = redact_payload(
+                {
+                    "search_name": search_name,
+                    "verdict": verdict,
+                    "verdict_summary": verdict_summary,
+                    "closure_note": closure_note,
+                    "tuning_recommendation": rec_text,
+                    "current_correlation_search": current_search,
+                    "current_drilldown_search": current_drilldown,
+                },
+                vault,
+            )
+            system_prompt = (
+                "You are a Splunk Enterprise Security detection engineer. "
+                "Given a redacted investigation summary, tuning recommendation, and the current "
+                "correlation search and drilldown search SPL, decide whether tuning is warranted "
+                "for the correlation search, the drilldown search, both, or none. "
+                "Rules:\n"
+                "- Respond ONLY with a valid JSON object matching this exact schema:\n"
+                '  {"target":"correlation"|"drilldown"|"both"|"none","rationale":"short 1-2 sentence explanation","proposed_search":"full updated correlation SPL or empty string","proposed_drilldown":"full updated drilldown SPL or empty string"}\n'
+                "- Preserve ALL existing placeholders (like [HOST_1], [USER_1]) exactly as given.\n"
+                "- If no tuning is warranted, set target='none', rationale='No tuning suggested.', and empty strings for proposed_search and proposed_drilldown.\n"
+                "- Keep exclusions tightly scoped (match existing rule style). Never suggest bare shell exclusions or index=*.\n"
+                "- Only modify drilldown_search if the investigation specifically calls for drilldown changes or if it mirrors the correlation search.\n"
+            )
+            user_prompt = json.dumps(redacted, indent=2)
+            raw_resp = active_provider.complete_json(system_prompt, user_prompt)
+            if not isinstance(raw_resp, dict):
+                raw_resp = {}
+            target = str(raw_resp.get("target") or "none").strip().lower()
+            if target not in {"correlation", "drilldown", "both", "none"}:
+                target = "none"
+            rationale = vault.restore(str(raw_resp.get("rationale") or "").strip())
+            raw_ps = vault.restore(str(raw_resp.get("proposed_search") or "").strip())
+            raw_pd = vault.restore(str(raw_resp.get("proposed_drilldown") or "").strip())
+            proposed_search = raw_ps if (target in {"correlation", "both"} and raw_ps) else current_search
+            proposed_dd = raw_pd if (target in {"drilldown", "both"} and raw_pd) else current_drilldown
+            if proposed_search == current_search and proposed_dd == current_drilldown:
+                target = "none"
+                if not rationale:
+                    rationale = "No tuning suggested."
+            return {
+                "target": target,
+                "rationale": rationale or ("Suggested tuning ready to review." if target != "none" else "No tuning suggested."),
+                "proposed_search": proposed_search,
+                "proposed_drilldown": proposed_dd,
+                "source": "llm",
+            }
+        finally:
+            vault.close()
 
     def apply_rule_update(
         self,
@@ -2235,6 +2361,17 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .spl-modal-col{display:flex;flex-direction:column;gap:.4rem;min-height:0}
 .spl-modal-col textarea{flex:1;min-height:14rem}
 .spl-modal-foot{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;padding:.7rem 1rem;border-top:1px solid #1e293b;background:#0f172a}
+.spl-split-grid{display:grid;grid-template-columns:1fr 1fr;gap:.75rem;margin-top:.45rem}
+@media(max-width:1050px){.spl-split-grid{grid-template-columns:1fr}}
+.spl-split-col{display:flex;flex-direction:column;gap:.35rem;min-width:0}
+.spl-split-head{display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-size:.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em}
+.spl-area-ro{background:#070c17;color:#94a3b8;border-color:rgba(148,163,184,.14)}
+.tune-banner{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;padding:.5rem .7rem;border-radius:8px;border:1px solid var(--border);background:#09111f;margin:.5rem 0;font-size:.8rem}
+.tune-pill{font-size:.67rem;font-weight:700;padding:.14rem .48rem;border-radius:999px;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
+.tune-pill.correlation{background:rgba(245,158,11,.2);color:#fde68a;border:1px solid rgba(245,158,11,.45)}
+.tune-pill.drilldown{background:rgba(56,189,248,.18);color:#7dd3fc;border:1px solid rgba(56,189,248,.45)}
+.tune-pill.both{background:rgba(168,85,247,.2);color:#d8b4fe;border:1px solid rgba(168,85,247,.45)}
+.tune-pill.none{background:rgba(100,116,139,.2);color:#cbd5e1;border:1px solid rgba(148,163,184,.3)}
 .status-msg{font-size:.78rem;margin-top:.35rem}
 .status-msg.ok{color:#6ee7b7}
 .status-msg.err{color:#fda4af}
@@ -2634,15 +2771,44 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <div class="btn-row" style="margin-top:0;align-items:center;flex-wrap:wrap">
             <input id="ruleNameInput" type="text" placeholder="Correlation search name (exact title)" style="flex:1;min-width:220px;margin:0">
             <button type="button" class="xs" id="loadRuleBtn">Load Rule</button>
+            <button type="button" class="xs" id="suggestTuneBtn" disabled style="background:#7c3aed;border-color:#8b5cf6">Suggest Tune</button>
             <button type="button" class="secondary xs" id="formatRuleSplBtn">Format SPL</button>
             <button type="button" class="secondary xs" id="expandRuleModalBtn">Expand View</button>
             <button type="button" class="secondary xs" id="previewRuleDiffBtn" disabled>Preview Diff</button>
           </div>
           <div class="muted" id="ruleEditorPath" style="font-size:.74rem;margin:.35rem 0"></div>
-          <label for="ruleSearchEdit" style="margin-top:.35rem">Correlation search SPL (<code>search</code>)</label>
-          <textarea id="ruleSearchEdit" class="rule-spl-area" spellcheck="false" placeholder="Load a correlation search from Splunk to view or edit..."></textarea>
-          <label for="ruleDrilldownEdit" style="margin-top:.55rem">Drilldown search SPL <span class="muted" id="ruleDrilldownModeLabel" style="font-weight:400"></span></label>
-          <textarea id="ruleDrilldownEdit" class="rule-spl-area" spellcheck="false" placeholder="Drilldown SPL (singular or first entry of plural drilldown_searches)..."></textarea>
+          <div class="tune-banner" id="tuneBanner" hidden>
+            <span class="tune-pill none" id="tuneTargetPill">NO TUNING SUGGESTED</span>
+            <span id="tuneRationaleText" style="color:#e2e8f0"></span>
+          </div>
+          <div class="spl-split-head" style="margin-top:.55rem">
+            <span>Correlation Search SPL</span>
+            <span class="muted" style="font-weight:400;text-transform:none">Left: Original (Live) · Right: Suggested / Proposed Edit</span>
+          </div>
+          <div class="spl-split-grid">
+            <div class="spl-split-col">
+              <label for="ruleSearchOrig" style="margin:0;font-size:.73rem;color:#94a3b8">Original</label>
+              <textarea id="ruleSearchOrig" class="rule-spl-area spl-area-ro" readonly spellcheck="false" placeholder="Load a rule to view original correlation SPL..."></textarea>
+            </div>
+            <div class="spl-split-col">
+              <label for="ruleSearchEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
+              <textarea id="ruleSearchEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested yet. Click Suggest Tune or edit here..."></textarea>
+            </div>
+          </div>
+          <div class="spl-split-head" style="margin-top:.7rem">
+            <span>Drilldown Search SPL <span class="muted" id="ruleDrilldownModeLabel" style="font-weight:400"></span></span>
+            <span class="muted" style="font-weight:400;text-transform:none">Left: Original (Live) · Right: Suggested / Proposed Edit</span>
+          </div>
+          <div class="spl-split-grid">
+            <div class="spl-split-col">
+              <label for="ruleDrilldownOrig" style="margin:0;font-size:.73rem;color:#94a3b8">Original</label>
+              <textarea id="ruleDrilldownOrig" class="rule-spl-area spl-area-ro" readonly spellcheck="false" placeholder="Load a rule to view original drilldown SPL..."></textarea>
+            </div>
+            <div class="spl-split-col">
+              <label for="ruleDrilldownEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
+              <textarea id="ruleDrilldownEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested yet. Click Suggest Tune or edit here..."></textarea>
+            </div>
+          </div>
           <div id="ruleDiffContainer" hidden style="margin-top:.6rem">
             <strong style="font-size:.82rem;color:#e2e8f0">Proposed Changes Diff (Current vs. Proposed)</strong>
             <div id="ruleDiffBody"></div>
@@ -4165,7 +4331,7 @@ async function handleAssignNotable() {
 async function loadRuleDefinition(explicitName) {
   const name = String(explicitName || byId('ruleNameInput').value || '').trim();
   const statusEl = byId('ruleEditorStatus');
-  if (!name) { setStatusMsg(statusEl, 'Enter a correlation search name first.', 'err'); return; }
+  if (!name) { setStatusMsg(statusEl, 'Enter a correlation search name first.', 'err'); return false; }
   byId('ruleNameInput').value = name;
   byId('loadRuleBtn').disabled = true;
   setStatusMsg(statusEl, 'Loading...', '');
@@ -4173,6 +4339,7 @@ async function loadRuleDefinition(explicitName) {
   byId('ruleDiffContainer').hidden = true;
   byId('ruleApprovalBar').hidden = true;
   byId('splModalDiffContainer').hidden = true;
+  byId('tuneBanner').hidden = true;
   try {
     const res = await fetch('/api/rules/definition?name=' + encodeURIComponent(name));
     const data = await res.json();
@@ -4184,20 +4351,94 @@ async function loadRuleDefinition(explicitName) {
     byId('ruleDrilldownModeLabel').textContent = '';
     byId('splModalDdMode').textContent = '';
     byId('splModalMeta').textContent = metaText;
-    byId('ruleSearchEdit').value = data.search || '';
-    byId('ruleDrilldownEdit').value = data.effective_drilldown_search || '';
-    byId('splModalSearchEdit').value = data.search || '';
-    byId('splModalDrilldownEdit').value = data.effective_drilldown_search || '';
+    const origSearch = data.search || '';
+    const origDd = data.effective_drilldown_search || '';
+    byId('ruleSearchOrig').value = origSearch;
+    byId('ruleDrilldownOrig').value = origDd;
+    byId('ruleSearchEdit').value = origSearch;
+    byId('ruleDrilldownEdit').value = origDd;
+    byId('splModalSearchEdit').value = origSearch;
+    byId('splModalDrilldownEdit').value = origDd;
+    autoSizeSplArea(byId('ruleSearchOrig'));
+    autoSizeSplArea(byId('ruleDrilldownOrig'));
     autoSizeSplArea(byId('ruleSearchEdit'));
     autoSizeSplArea(byId('ruleDrilldownEdit'));
     byId('previewRuleDiffBtn').disabled = false;
+    byId('suggestTuneBtn').disabled = false;
     setStatusMsg(statusEl, 'Loaded.', 'ok');
+    return true;
   } catch (err) {
     loadedRuleDef = null;
     byId('previewRuleDiffBtn').disabled = true;
+    byId('suggestTuneBtn').disabled = true;
     setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to load rule definition'), 'err');
+    return false;
   } finally {
     byId('loadRuleBtn').disabled = false;
+  }
+}
+
+async function suggestRuleTune() {
+  const statusEl = byId('ruleEditorStatus');
+  if (!loadedRuleDef) {
+    const ok = await loadRuleDefinition();
+    if (!ok) return;
+  }
+  const assessment = (lastAssessmentContext && lastAssessmentContext.assessment) || {};
+  const banner = byId('tuneBanner');
+  const pill = byId('tuneTargetPill');
+  const rationaleEl = byId('tuneRationaleText');
+  byId('suggestTuneBtn').disabled = true;
+  setStatusMsg(statusEl, 'Generating tuning suggestion...', '');
+  try {
+    const res = await fetch('/api/rules/suggest-tune', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        search_name: loadedRuleDef.title,
+        current_search: loadedRuleDef.search || '',
+        current_drilldown: loadedRuleDef.effective_drilldown_search || '',
+        tuning_recommendation: assessment.tuning_recommendation || '',
+        verdict: assessment.verdict || '',
+        verdict_summary: assessment.verdict_summary || '',
+        closure_note: assessment.closure_note || '',
+        model: byId('modelSelect') ? byId('modelSelect').value : '',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to generate tuning suggestion');
+    const target = String(data.target || 'none').toLowerCase();
+    const labels = {
+      correlation: 'CORRELATION SEARCH',
+      drilldown: 'DRILLDOWN SEARCH',
+      both: 'BOTH SEARCHES',
+      none: 'NO TUNING SUGGESTED',
+    };
+    pill.textContent = labels[target] || 'NO TUNING SUGGESTED';
+    pill.className = 'tune-pill ' + (labels[target] ? target : 'none');
+    rationaleEl.textContent = data.rationale || (target === 'none' ? 'No tuning suggested.' : '');
+    banner.hidden = false;
+    const nextSearch = data.proposed_search != null ? data.proposed_search : (loadedRuleDef.search || '');
+    const nextDd = data.proposed_drilldown != null ? data.proposed_drilldown : (loadedRuleDef.effective_drilldown_search || '');
+    byId('ruleSearchEdit').value = nextSearch;
+    byId('ruleDrilldownEdit').value = nextDd;
+    byId('splModalSearchEdit').value = nextSearch;
+    byId('splModalDrilldownEdit').value = nextDd;
+    autoSizeSplArea(byId('ruleSearchEdit'));
+    autoSizeSplArea(byId('ruleDrilldownEdit'));
+    if (target !== 'none') {
+      setStatusMsg(statusEl, 'Suggestion ready.', 'ok');
+      await previewRuleDiff(false);
+    } else {
+      resetRuleApproval();
+      byId('ruleDiffContainer').hidden = true;
+      byId('ruleApprovalBar').hidden = true;
+      setStatusMsg(statusEl, 'No tuning suggested.', '');
+    }
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to generate tuning suggestion'), 'err');
+  } finally {
+    byId('suggestTuneBtn').disabled = false;
   }
 }
 
@@ -4222,6 +4463,7 @@ async function previewRuleDiff(fromModal) {
         owner: loadedRuleDef.owner,
         proposed_search: proposedSearch,
         proposed_drilldown: proposedDd,
+        current: loadedRuleDef,
       }),
     });
     const data = await res.json();
@@ -4273,6 +4515,10 @@ async function applyRuleUpdate(fromModal) {
     if (!res.ok) throw new Error(data.error || 'Failed to update rule');
     loadedRuleDef.search = proposedSearch;
     loadedRuleDef.effective_drilldown_search = proposedDd;
+    byId('ruleSearchOrig').value = proposedSearch;
+    byId('ruleDrilldownOrig').value = proposedDd;
+    autoSizeSplArea(byId('ruleSearchOrig'));
+    autoSizeSplArea(byId('ruleDrilldownOrig'));
     resetRuleApproval();
     byId('ruleApprovalBar').hidden = true;
     setStatusMsg(statusEl, 'Saved.', 'ok');
@@ -4313,6 +4559,7 @@ byId('openRuleFromNotableBtn').onclick = () => {
   }
 };
 byId('loadRuleBtn').onclick = () => loadRuleDefinition();
+byId('suggestTuneBtn').onclick = () => suggestRuleTune();
 byId('previewRuleDiffBtn').onclick = () => previewRuleDiff(false);
 byId('applyRuleUpdateBtn').onclick = () => applyRuleUpdate(false);
 byId('ruleApproveCheckbox').onchange = syncApprovalButtons;
@@ -4564,11 +4811,16 @@ function updateModelConfigSummary() {
 byId('wsTabConsole').onclick = () => setWorkspaceTab('console');
 byId('wsTabAssessment').onclick = () => setWorkspaceTab('assessment');
 byId('wsTabRule').onclick = () => setWorkspaceTab('rule');
-byId('jumpToRuleEditorBtn').onclick = () => {
+byId('jumpToRuleEditorBtn').onclick = async () => {
   setWorkspaceTab('rule');
   byId('ruleEditorCard').open = true;
   const rn = byId('ruleNameInput').value.trim();
-  if (rn && !loadedRuleDef) loadRuleDefinition(rn);
+  if (rn && (!loadedRuleDef || loadedRuleDef.title !== rn)) {
+    const ok = await loadRuleDefinition(rn);
+    if (ok) await suggestRuleTune();
+  } else if (loadedRuleDef) {
+    await suggestRuleTune();
+  }
 };
 ['modelSelect', 'thinkingEffort', 'conclusionModelSelect'].forEach(id => {
   if (byId(id)) byId(id).addEventListener('change', updateModelConfigSummary);
@@ -4877,12 +5129,32 @@ class Handler(BaseHTTPRequestHandler):
                         proposed_drilldown=body.get("proposed_drilldown"),
                         app=str(body.get("app") or ""),
                         owner=str(body.get("owner") or ""),
+                        current_override=body.get("current") if isinstance(body.get("current"), dict) else None,
                     )
                     self.send_json(HTTPStatus.OK, result)
                 except ValueError as exc:
                     self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except Exception as exc:
                     self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/rules/suggest-tune":
+                body = payload or {}
+                try:
+                    result = self.app.suggest_rule_tune(
+                        search_name=str(body.get("search_name") or ""),
+                        current_search=str(body.get("current_search") or ""),
+                        current_drilldown=str(body.get("current_drilldown") or ""),
+                        tuning_recommendation=str(body.get("tuning_recommendation") or ""),
+                        verdict=str(body.get("verdict") or ""),
+                        verdict_summary=str(body.get("verdict_summary") or ""),
+                        closure_note=str(body.get("closure_note") or ""),
+                        model=str(body.get("model") or ""),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                 return
             if path == "/api/rules/update":
                 body = payload or {}

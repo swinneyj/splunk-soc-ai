@@ -232,6 +232,75 @@ class TestTuningAndRuleEditor(unittest.TestCase):
             finally:
                 app.cleanup()
 
+    def test_saved_search_owner_filter_fallback(self):
+        calls: list[str] = []
+
+        class _StrictOwnerClient:
+            def search(self, name: str, spl: str, earliest: str, latest: str):
+                calls.append(spl)
+                if 'eai:acl.owner="dalton lewis"' in spl:
+                    return runner.SearchResult(name, spl, earliest, latest, [])
+                return runner.SearchResult(name, spl, earliest, latest, [{
+                    "title": "Threat - Interactive Logon",
+                    "eai:acl.app": "SplunkEnterpriseSecuritySuite",
+                    "eai:acl.owner": "dalton lewis",
+                    "search": "index=nix sudo",
+                }])
+
+        found = runner._fetch_saved_search_via_spl(
+            _StrictOwnerClient(),
+            "Threat - Interactive Logon",
+            app="SplunkEnterpriseSecuritySuite",
+            owner="dalton lewis",
+        )
+        self.assertEqual(found["title"], "Threat - Interactive Logon")
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_suggest_rule_tune_heuristic_and_redacted_llm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = web_app.InvestigationWebApp(Path(tmp), environment="lab")
+            try:
+                no_tune = app.suggest_rule_tune(
+                    search_name="Test Rule",
+                    current_search="index=nix sudo",
+                    current_drilldown="index=nix host=$host$",
+                    tuning_recommendation="None required given low rule volume.",
+                )
+                self.assertEqual(no_tune["target"], "none")
+                self.assertEqual(no_tune["proposed_search"], "index=nix sudo")
+
+                captured_prompts: list[str] = []
+
+                class _FakeTuneProvider:
+                    def complete_json(self, system_prompt: str, user_prompt: str):
+                        captured_prompts.append(user_prompt)
+                        import re
+                        host_tok = re.search(r"\[HOST_\d+\]", user_prompt).group(0)
+                        user_tok = re.search(r"\[USER_\d+\]", user_prompt).group(0)
+                        return {
+                            "target": "correlation",
+                            "rationale": f"Exclude routine admin {user_tok} on {host_tok}.",
+                            "proposed_search": f'index=nix sudo NOT (host="{host_tok}" AND user="{user_tok}")',
+                            "proposed_drilldown": "",
+                        }
+
+                tuned = app.suggest_rule_tune(
+                    search_name="Test Rule",
+                    current_search='index=nix sudo host="sat-01.corp.example" user="alice.admin"',
+                    current_drilldown="index=nix host=$host$",
+                    tuning_recommendation="Add scoped exclusion for alice.admin on sat-01.corp.example.",
+                    provider=_FakeTuneProvider(),
+                )
+                self.assertEqual(tuned["target"], "correlation")
+                self.assertIn("sat-01.corp.example", tuned["proposed_search"])
+                self.assertIn("alice.admin", tuned["proposed_search"])
+                self.assertEqual(tuned["proposed_drilldown"], "index=nix host=$host$")
+                # Verify raw identifiers never hit the LLM prompt
+                self.assertNotIn("sat-01.corp.example", captured_prompts[0])
+                self.assertNotIn("alice.admin", captured_prompts[0])
+            finally:
+                app.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

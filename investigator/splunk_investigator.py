@@ -1129,24 +1129,34 @@ def _fetch_saved_search_via_spl(
     clean_name = (search_name or "").strip()
     if not clean_name:
         raise ValueError("search_name is required.")
-    filters = [f'title="{_escape_spl_string(clean_name)}"']
+    title_filter = f'title="{_escape_spl_string(clean_name)}"'
+    # Try progressively broader filters because Splunk REST sometimes returns
+    # eai:acl.owner values (e.g. display names or "nobody") that don't round-trip
+    # cleanly through a strict `where eai:acl.owner="..."` predicate.
+    attempts: list[list[str]] = []
+    if app.strip() and owner.strip():
+        attempts.append([title_filter, f'eai:acl.app="{_escape_spl_string(app.strip())}"', f'eai:acl.owner="{_escape_spl_string(owner.strip())}"'])
     if app.strip():
-        filters.append(f'eai:acl.app="{_escape_spl_string(app.strip())}"')
-    if owner.strip():
-        filters.append(f'eai:acl.owner="{_escape_spl_string(owner.strip())}"')
-    where_clause = " AND ".join(filters)
-    spl = (
-        "| rest /servicesNS/-/-/saved/searches splunk_server=local "
-        f"| where {where_clause} "
-        "| table title eai:acl.app eai:acl.owner search "
-        "action.notable.param.drilldown_search action.notable.param.drilldown_searches "
-        "action.notable.param.drilldown_earliest_offset action.notable.param.drilldown_latest_offset "
-        "updated description disabled"
-    )
-    res = client.search("fetch-saved-search-definition", spl, "-1h", "now")
-    if not res.rows:
+        attempts.append([title_filter, f'eai:acl.app="{_escape_spl_string(app.strip())}"'])
+    attempts.append([title_filter])
+
+    row: dict[str, Any] | None = None
+    for filters in attempts:
+        where_clause = " AND ".join(filters)
+        spl = (
+            "| rest /servicesNS/-/-/saved/searches splunk_server=local "
+            f"| where {where_clause} "
+            "| table title eai:acl.app eai:acl.owner search "
+            "action.notable.param.drilldown_search action.notable.param.drilldown_searches "
+            "action.notable.param.drilldown_earliest_offset action.notable.param.drilldown_latest_offset "
+            "updated description disabled"
+        )
+        res = client.search("fetch-saved-search-definition", spl, "-1h", "now")
+        if res.rows:
+            row = res.rows[0]
+            break
+    if row is None:
         raise SearchError(f"Saved search '{clean_name}' was not found via Splunk REST.")
-    row = res.rows[0]
     singular_dd = str(row.get("action.notable.param.drilldown_search") or "").strip()
     raw_plural = str(row.get("action.notable.param.drilldown_searches") or "").strip()
     plural_list: list[dict[str, Any]] = []
