@@ -1135,18 +1135,26 @@ class InvestigationWebApp:
 
         vault = TokenVault(f"tune-{uuid.uuid4().hex[:10]}")
         try:
-            redacted = redact_payload(
+            # First pass: redact structured SPL so hosts/users discovered there
+            # are registered in the vault before scanning free-text prose fields.
+            redacted_spl = redact_payload(
+                {
+                    "current_correlation_search": current_search,
+                    "current_drilldown_search": current_drilldown,
+                },
+                vault,
+            )
+            redacted_meta = redact_payload(
                 {
                     "search_name": search_name,
                     "verdict": verdict,
                     "verdict_summary": verdict_summary,
                     "closure_note": closure_note,
                     "tuning_recommendation": rec_text,
-                    "current_correlation_search": current_search,
-                    "current_drilldown_search": current_drilldown,
                 },
                 vault,
             )
+            redacted = {**redacted_meta, **redacted_spl}
             system_prompt = (
                 "You are a Splunk Enterprise Security detection engineer. "
                 "Given a redacted investigation summary, tuning recommendation, and the current "
