@@ -286,17 +286,17 @@ class TestTuningAndRuleEditor(unittest.TestCase):
 
                 tuned = app.suggest_rule_tune(
                     search_name="Test Rule",
-                    current_search='index=nix sudo host="sat-01.corp.example" user="alice.admin"',
+                    current_search='index=nix sudo host="sat-01.corp.internal" user="alice.admin"',
                     current_drilldown="index=nix host=$host$",
-                    tuning_recommendation="Add scoped exclusion for alice.admin on sat-01.corp.example.",
+                    tuning_recommendation="Add scoped exclusion for alice.admin on sat-01.corp.internal.",
                     provider=_FakeTuneProvider(),
                 )
                 self.assertEqual(tuned["target"], "correlation")
-                self.assertIn("sat-01.corp.example", tuned["proposed_search"])
+                self.assertIn("sat-01.corp.internal", tuned["proposed_search"])
                 self.assertIn("alice.admin", tuned["proposed_search"])
                 self.assertEqual(tuned["proposed_drilldown"], "index=nix host=$host$")
                 # Verify raw identifiers never hit the LLM prompt
-                self.assertNotIn("sat-01.corp.example", captured_prompts[0])
+                self.assertNotIn("sat-01.corp.internal", captured_prompts[0])
                 self.assertNotIn("alice.admin", captured_prompts[0])
             finally:
                 app.cleanup()

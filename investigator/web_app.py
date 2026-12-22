@@ -1133,7 +1133,7 @@ class InvestigationWebApp:
         from llm.redaction import redact_payload
         from llm.token_vault import TokenVault
 
-        vault = TokenVault()
+        vault = TokenVault(f"tune-{uuid.uuid4().hex[:10]}")
         try:
             redacted = redact_payload(
                 {
