@@ -2018,37 +2018,52 @@ PAGE = r"""<!doctype html>
 <title>Splunk Evidence Investigator — Live Console</title>
 <style>
 :root{
-  --bg:#0b1120;--surface:#111827;--panel:#162032;--border:#263348;
-  --text:#e2e8f0;--muted:#94a3b8;--accent:#38bdf8;--accent-strong:#0284c7;
+  --bg:#070b14;--surface:#0d1424;--panel:#131d31;--panel-hover:#182540;--border:rgba(148,163,184,.16);--border-strong:rgba(148,163,184,.28);
+  --text:rgba(241,245,249,.92);--muted:rgba(148,163,184,.88);--accent:#38bdf8;--accent-strong:#0284c7;
   --ok:#34d399;--warn:#fbbf24;--err:#fb7185;--term-bg:#050914;
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-header{background:linear-gradient(90deg,#0f172a,#172554);border-bottom:1px solid var(--border);padding:1rem 1.5rem;display:flex;flex-wrap:wrap;gap:1rem;align-items:center;justify-content:space-between}
-header h1{margin:0;font-size:1.25rem;letter-spacing:.01em}
-header p{margin:.15rem 0 0;color:var(--muted);font-size:.85rem}
+body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.48 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+header{position:sticky;top:0;z-index:100;background:rgba(11,17,32,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);padding:.55rem 1.25rem;display:flex;flex-wrap:wrap;gap:.85rem;align-items:center;justify-content:space-between}
+header .brand{display:flex;align-items:baseline;gap:.65rem;white-space:nowrap}
+header h1{margin:0;font-size:1.05rem;font-weight:700;letter-spacing:-.01em;color:#f1f5f9}
+header p{margin:0;color:var(--muted);font-size:.76rem}
 .badges{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
-.env-switch{display:flex;flex-direction:column;gap:.15rem;min-width:16rem}
-.env-switch span{font-size:.68rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-weight:700}
-.env-switch select{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--accent);border-radius:6px;padding:.35rem .5rem;font-size:.78rem;font-weight:600}
-.badge{font-size:.75rem;padding:.25rem .6rem;border-radius:999px;border:1px solid var(--border);background:rgba(15,23,42,.8);color:var(--text)}
-.badge.ok{border-color:#065f46;color:#6ee7b7;background:rgba(6,78,59,.35)}
-.badge.warn{border-color:#92400e;color:#fde68a;background:rgba(120,53,15,.35)}
-.badge.ro{border-color:#0369a1;color:#7dd3fc;background:rgba(7,89,133,.35)}
-main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-columns:minmax(360px,460px) minmax(0,1fr);gap:1.25rem;align-items:start}
-main.cve-wide{max-width:1680px;grid-template-columns:minmax(680px,1.35fr) minmax(380px,1fr)}
+.env-switch{display:flex;align-items:center;gap:.45rem;min-width:12rem}
+.env-switch span{font-size:.66rem;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;font-weight:700}
+.env-switch select{width:auto;min-width:9.5rem;background:#090f1d;color:var(--text);border:1px solid var(--border-strong);border-radius:7px;padding:.3rem .55rem;font-size:.78rem;font-weight:600}
+.env-switch select:focus{outline:none;border-color:var(--accent)}
+.badge{font-size:.72rem;padding:.24rem .6rem;border-radius:999px;border:1px solid var(--border);background:rgba(15,23,42,.85);color:var(--text);font-weight:600;white-space:nowrap}
+.badge.ok{border-color:rgba(16,185,129,.4);color:#6ee7b7;background:rgba(6,78,59,.35)}
+.badge.warn{border-color:rgba(245,158,11,.45);color:#fde68a;background:rgba(120,53,15,.35)}
+.badge.ro{border-color:rgba(56,189,248,.4);color:#7dd3fc;background:rgba(7,89,133,.35)}
+main{max-width:1920px;width:100%;margin:0 auto;padding:.9rem 1.25rem 1.5rem;display:grid;grid-template-columns:minmax(360px,430px) minmax(0,1fr);gap:.95rem;align-items:start}
+main.cve-wide{max-width:1920px;grid-template-columns:minmax(680px,1.25fr) minmax(420px,1fr)}
 @media(max-width:1100px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:1rem;box-shadow:0 6px 24px rgba(0,0,0,.25)}
-.card h2{margin:0 0 .75rem;font-size:1rem;color:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
-.card h3{margin:1rem 0 .5rem;font-size:.9rem;color:#cbd5e1}
-.banner-warn{max-width:1360px;width:calc(100% - 2.5rem);background:rgba(120,53,15,.22);border:1px solid #92400e;border-radius:8px;padding:.45rem .85rem;margin:.85rem auto 0;font-size:.82rem;color:#fde68a;display:none}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:.85rem 1rem}
+.card h2{margin:0 0 .65rem;font-size:.92rem;font-weight:700;color:#f1f5f9;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.card h3{margin:.85rem 0 .45rem;font-size:.86rem;color:#cbd5e1}
+.banner-warn{max-width:1920px;width:calc(100% - 2.5rem);background:rgba(120,53,15,.22);border:1px solid rgba(245,158,11,.4);border-radius:8px;padding:.4rem .85rem;margin:.65rem auto 0;font-size:.8rem;color:#fde68a;display:none}
 .banner-warn summary{cursor:pointer;font-weight:600;color:#fde68a;list-style:none}
 .banner-warn summary::-webkit-details-marker{display:none}
-.banner-warn ul{margin:.45rem 0 .2rem 1.1rem;padding:0}
-.tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.4rem;margin-bottom:1rem}
-.tab{background:var(--panel);color:var(--muted);border:1px solid var(--border);padding:.45rem .5rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.82rem;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tab.active{background:var(--accent-strong);color:#fff;border-color:var(--accent)}
+.banner-warn ul{margin:.4rem 0 .15rem 1.1rem;padding:0}
+.tabs{display:flex;flex-wrap:nowrap;gap:.28rem;margin:0;padding:.22rem;background:#090e1a;border:1px solid var(--border);border-radius:8px;overflow-x:auto}
+.tab{background:transparent;color:var(--muted);border:1px solid transparent;padding:.34rem .72rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.78rem;text-align:center;white-space:nowrap;transition:background .12s,color .12s,border-color .12s}
+.tab:hover{color:#f1f5f9;background:rgba(148,163,184,.08)}
+.tab.active{background:var(--accent-strong);color:#fff;border-color:rgba(56,189,248,.5)}
+.ws-tabs{display:flex;gap:.35rem;border-bottom:1px solid var(--border);margin:.6rem 0 .7rem;padding-bottom:.45rem;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.ws-tab-group{display:flex;gap:.3rem;flex-wrap:wrap}
+.ws-tab{background:transparent;color:var(--muted);border:1px solid transparent;border-radius:6px;padding:.32rem .72rem;font-size:.79rem;font-weight:600;cursor:pointer}
+.ws-tab:hover{color:#f1f5f9;background:rgba(148,163,184,.09)}
+.ws-tab.active{background:var(--panel);color:#f8fafc;border-color:var(--border-strong)}
+.ws-tab .ws-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ok);margin-left:.35rem;vertical-align:middle}
+.model-strip{margin:0 0 .65rem;padding:.4rem .6rem;background:#090f1d;border:1px solid var(--border);border-radius:8px}
+.model-strip>summary{cursor:pointer;font-size:.76rem;color:var(--muted);font-weight:600;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:.4rem}
+.model-strip>summary::-webkit-details-marker{display:none}
+.model-strip[open]>summary{margin-bottom:.5rem;color:#e2e8f0}
+.action-toolbar{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin:.55rem 0 .65rem;padding:.5rem .65rem;background:rgba(15,23,42,.75);border:1px solid var(--border);border-radius:8px}
+.action-toolbar .spacer{flex:1}
 label{display:block;font-size:.8rem;color:#cbd5e1;margin:.55rem 0 .2rem;font-weight:600}
 textarea,input[type=text],input[type=file],select{width:100%;max-width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem;font:inherit}
 select{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2102,7 +2117,7 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .dot.err{background:#f43f5e}
 .term-controls{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center}
 .term-controls input[type=text]{width:140px;padding:.22rem .45rem;font-size:.75rem;margin:0}
-.terminal{height:28rem;overflow-y:auto;padding:.75rem .9rem;font:12.5px/1.48 Consolas,"Cascadia Mono",ui-monospace,monospace;background:var(--term-bg);color:#e2e8f0}
+.terminal{height:calc(100vh - 280px);min-height:22rem;max-height:42rem;overflow-y:auto;padding:.75rem .9rem;font:12.5px/1.48 Consolas,"Cascadia Mono",ui-monospace,monospace;background:var(--term-bg);color:#e2e8f0}
 .term-empty{color:#64748b;font-style:italic;padding:.35rem 0}
 .tline{white-space:pre-wrap;word-break:break-word;margin:0}
 .tline .ts{color:#475569;margin-right:.55rem;user-select:none}
@@ -2113,7 +2128,7 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .tline.highlight{color:#34d399;font-weight:600}
 .tline.row{color:#bbf7d0}
 .tline.error{color:#fb7185;font-weight:600}
-.assessment-card{margin-top:1rem;padding:.9rem;border-radius:8px;border:1px solid #065f46;background:rgba(6,78,59,.2);display:none}
+.assessment-card{margin-top:0;padding:.85rem .95rem;border-radius:8px;border:1px solid rgba(16,185,129,.35);background:rgba(6,78,59,.14);display:block}
 .assessment-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.6rem;margin:.6rem 0}
 .kv{background:rgba(15,23,42,.7);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem}
 .kv small{display:block;color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.04em}
@@ -2212,14 +2227,21 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 </head>
 <body>
 <header>
-  <div>
+  <div class="brand">
     <h1>Splunk Evidence Investigator</h1>
-    <p>Read-only autonomous triage</p>
+    <p>Autonomous SOC Triage</p>
   </div>
+  <nav class="tabs" aria-label="Workspace mode">
+    <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
+    <button class="tab" id="notableTab" type="button">Incident Review</button>
+    <button class="tab" id="cveTab" type="button">CVE Hunt</button>
+    <button class="tab" id="historyTab" type="button">Recent runs</button>
+    <button class="tab" id="redactTab" type="button">Redact Text</button>
+  </nav>
   <div class="badges" id="envBadges">
     <label class="env-switch">
       <span>Target</span>
-      <select id="envSelect" title="Switch between Splunk R and Splunk D without restarting"></select>
+      <select id="envSelect" title="Switch between Splunk environments without restarting"></select>
     </label>
     <span class="badge ok" id="autoTriageHeaderPill" hidden>Auto-Triage ON</span>
     <span class="badge" id="badgeRuntime">Checking…</span>
@@ -2230,27 +2252,21 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 
 <main>
   <section class="card">
-    <h2>1. Stage Investigation</h2>
-
-    <div class="tabs">
-      <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
-      <button class="tab" id="notableTab" type="button">Incident Review</button>
-      <button class="tab" id="cveTab" type="button">CVE Hunt</button>
-      <button class="tab" id="historyTab" type="button">Recent runs</button>
-      <button class="tab" id="redactTab" type="button">Redact Text</button>
-    </div>
-
-    <div style="margin-bottom:.75rem">
+    <details class="model-strip" id="modelConfigStrip">
+      <summary>
+        <span>Model Settings</span>
+        <span id="modelConfigSummary" style="color:#7dd3fc;font-weight:600">Loading…</span>
+      </summary>
       <label for="modelSelect" style="margin-top:0">Reasoning model</label>
       <select id="modelSelect" title="Configured reasoning model"></select>
-      <div class="row" style="margin-top:.45rem">
+      <div class="row" style="margin-top:.4rem">
         <div>
           <label for="thinkingEffort" style="margin-top:0">Thinking effort</label>
           <select id="thinkingEffort" title="Reasoning effort passed to supported gateways (auto-falls back if unsupported)">
             <option value="default">Gateway default</option>
-            <option value="low">Low (fast / fewer tokens)</option>
-            <option value="medium" selected>Medium (balanced)</option>
-            <option value="high">High (deep reasoning)</option>
+            <option value="low">Low (fast)</option>
+            <option value="medium" selected>Medium</option>
+            <option value="high">High (deep)</option>
           </select>
         </div>
         <div>
@@ -2260,7 +2276,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           </select>
         </div>
       </div>
-    </div>
+    </details>
 
     <div id="evidencePanel">
       <form id="submission">
@@ -2304,35 +2320,40 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <button id="stageNotable" type="button" disabled>Stage notable for review</button>
         <button id="runNotable" type="button" class="success" disabled>Stage &amp; Run Live</button>
       </div>
-      <div class="auto-triage-box">
-        <label class="check" style="margin:0;color:#e2e8f0;font-weight:600">
-          <input id="autoTriageToggle" type="checkbox">
+      <details class="auto-triage-box">
+        <summary style="cursor:pointer;font-size:.78rem;color:#cbd5e1;font-weight:600;list-style:none;display:flex;justify-content:space-between;align-items:center">
           <span>Auto-triage New notables</span>
-        </label>
-        <div class="auto-triage-grid">
-          <div>
-            <label for="autoTriageInterval">Poll</label>
-            <select id="autoTriageInterval">
-              <option value="300" selected>5 min</option>
-              <option value="600">10 min</option>
-              <option value="900">15 min</option>
-            </select>
-          </div>
-          <div>
-            <label for="autoTriageUrgency">Min urgency</label>
-            <select id="autoTriageUrgency">
-              <option value="medium" selected>Medium+</option>
-              <option value="all">All</option>
-              <option value="high">High+</option>
-            </select>
-          </div>
-          <div>
-            <label for="autoTriageMaxHr">Max/hr</label>
-            <input id="autoTriageMaxHr" type="text" value="10">
+          <span class="muted" id="autoTriageStatusText" style="font-size:.73rem;font-weight:400">Off</span>
+        </summary>
+        <div style="margin-top:.45rem">
+          <label class="check" style="margin:0;color:#e2e8f0;font-weight:600">
+            <input id="autoTriageToggle" type="checkbox">
+            <span>Enable auto-triage polling</span>
+          </label>
+          <div class="auto-triage-grid">
+            <div>
+              <label for="autoTriageInterval">Poll</label>
+              <select id="autoTriageInterval">
+                <option value="300" selected>5 min</option>
+                <option value="600">10 min</option>
+                <option value="900">15 min</option>
+              </select>
+            </div>
+            <div>
+              <label for="autoTriageUrgency">Min urgency</label>
+              <select id="autoTriageUrgency">
+                <option value="medium" selected>Medium+</option>
+                <option value="all">All</option>
+                <option value="high">High+</option>
+              </select>
+            </div>
+            <div>
+              <label for="autoTriageMaxHr">Max/hr</label>
+              <input id="autoTriageMaxHr" type="text" value="10">
+            </div>
           </div>
         </div>
-        <div class="muted" id="autoTriageStatusText" style="margin-top:.35rem;font-size:.75rem">Off</div>
-      </div>
+      </details>
       <label for="notableFamily">Alert family</label>
       <select id="notableFamily"><option value="">All alert families</option></select>
       <label>Select notable</label>
@@ -2525,36 +2546,71 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <span id="contextWindowText">Context: —</span>
     </div>
 
-    <div class="term-shell">
-      <div class="term-bar">
-        <div class="term-title">
-          <span class="dot" id="liveDot"></span>
-          <span>autonomous_investigator.py --live</span>
-        </div>
-        <div class="term-controls">
-          <input type="text" id="termFilter" placeholder="Filter lines…">
-          <button type="button" class="secondary xs" id="copyLogBtn">Copy</button>
-          <button type="button" class="secondary xs" id="downloadLogBtn">Save .log</button>
-        </div>
+    <div class="ws-tabs">
+      <div class="ws-tab-group">
+        <button type="button" class="ws-tab active" id="wsTabConsole">Live Console</button>
+        <button type="button" class="ws-tab" id="wsTabAssessment">Assessment &amp; Actions<span class="ws-dot" id="wsAssessmentDot" hidden></span></button>
+        <button type="button" class="ws-tab" id="wsTabRule">Rule Editor (SPL)</button>
       </div>
-      <div class="terminal" id="activity"><div class="term-empty">Ready. Paste evidence or load a file on the left, then click Stage &amp; Run Live.</div></div>
+      <span class="muted" id="reportPathText" style="font-size:.73rem"></span>
     </div>
 
-    <div class="assessment-card" id="assessmentCard">
-      <h3 style="margin-top:0;color:#6ee7b7">Evidence-Backed Assessment (Read-Only Recommendation)</h3>
-      <div class="assessment-grid" id="assessmentGrid"></div>
-      <label>Verdict summary</label>
-      <pre class="box" id="verdictSummary"></pre>
-      <label>Closure note (copy/paste into ES Incident Review; not applied)</label>
-      <pre class="box" id="closureNote"></pre>
-      <div class="btn-row" style="margin-top:.35rem">
-        <button type="button" class="xs" id="openEditNotableBtn" hidden>Edit / Close Notable in Splunk…</button>
-        <button type="button" class="secondary xs" id="copyClosureBtn">Copy closure note</button>
-        <span class="muted" id="reportPathText" style="align-self:center"></span>
+    <div id="wsPaneConsole">
+      <div class="term-shell" style="margin-top:0">
+        <div class="term-bar">
+          <div class="term-title">
+            <span class="dot" id="liveDot"></span>
+            <span>autonomous_investigator.py --live</span>
+          </div>
+          <div class="term-controls">
+            <input type="text" id="termFilter" placeholder="Filter lines…">
+            <button type="button" class="secondary xs" id="copyLogBtn">Copy</button>
+            <button type="button" class="secondary xs" id="downloadLogBtn">Save .log</button>
+          </div>
+        </div>
+        <div class="terminal" id="activity"><div class="term-empty">Ready. Paste evidence or select a notable on the left, then click Stage &amp; Run Live.</div></div>
       </div>
-      <label>Tuning recommendation</label>
-      <pre class="box" id="tuningRec"></pre>
-      <details class="rule-editor-card" id="ruleEditorCard">
+    </div>
+
+    <div id="wsPaneAssessment" hidden>
+      <div class="action-toolbar">
+        <button type="button" class="xs" id="openEditNotableBtn" hidden style="background:#2563eb;border-color:#3b82f6">Edit / Close Notable…</button>
+        <button type="button" class="secondary xs" id="copyClosureBtn">Copy closure note</button>
+        <button type="button" class="secondary xs" id="jumpToRuleEditorBtn">Tune Rule SPL…</button>
+        <span class="spacer"></span>
+      </div>
+      <div class="assessment-card" id="assessmentCard">
+        <h3 style="margin-top:0;color:#6ee7b7">Evidence-Backed Assessment</h3>
+        <div class="assessment-grid" id="assessmentGrid"><div class="muted" style="padding:.25rem 0">Run an investigation or select a completed run in Recent runs to view the verdict, closure note, and tuning recommendation here.</div></div>
+        <label>Verdict summary</label>
+        <pre class="box" id="verdictSummary" style="max-height:8rem">—</pre>
+        <label>Closure note</label>
+        <pre class="box" id="closureNote" style="max-height:11rem">—</pre>
+        <label>Tuning recommendation</label>
+        <pre class="box" id="tuningRec" style="max-height:10rem">—</pre>
+        <div class="compare-card" id="closureComparisonCard" hidden>
+          <div class="compare-head">
+            <h3 style="margin:0;color:#93c5fd">Prior Analyst Closure vs. Investigator</h3>
+            <span class="pill compare" id="compareMatchPill">COMPARE</span>
+          </div>
+          <div class="compare-grid">
+            <div class="compare-col">
+              <h4>Prior Analyst Closure (Splunk ES)</h4>
+              <div class="muted" id="priorClosureMeta" style="margin-bottom:.4rem"></div>
+              <pre class="box" id="priorClosureComment" style="max-height:10rem;margin:0"></pre>
+            </div>
+            <div class="compare-col">
+              <h4>Autonomous Investigator</h4>
+              <div class="muted" id="aiClosureMeta" style="margin-bottom:.4rem"></div>
+              <pre class="box" id="aiClosureNote" style="max-height:10rem;margin:0"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="wsPaneRule" hidden>
+      <details class="rule-editor-card" id="ruleEditorCard" open style="margin-top:0">
         <summary>
           <span>Rule Search &amp; Drilldown Editor (Guarded REST Update)</span>
           <span class="muted" id="ruleEditorMeta" style="font-size:.75rem;font-weight:400">Load a rule to compare &amp; tune</span>
@@ -2586,24 +2642,6 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <div class="status-msg" id="ruleEditorStatus"></div>
         </div>
       </details>
-      <div class="compare-card" id="closureComparisonCard" hidden>
-        <div class="compare-head">
-          <h3 style="margin:0;color:#93c5fd">Prior Analyst Closure vs. Investigator</h3>
-          <span class="pill compare" id="compareMatchPill">COMPARE</span>
-        </div>
-        <div class="compare-grid">
-          <div class="compare-col">
-            <h4>Prior Analyst Closure (Splunk ES)</h4>
-            <div class="muted" id="priorClosureMeta" style="margin-bottom:.4rem"></div>
-            <pre class="box" id="priorClosureComment" style="max-height:10rem;margin:0"></pre>
-          </div>
-          <div class="compare-col">
-            <h4>Autonomous Investigator</h4>
-            <div class="muted" id="aiClosureMeta" style="margin-bottom:.4rem"></div>
-            <pre class="box" id="aiClosureNote" style="max-height:10rem;margin:0"></pre>
-          </div>
-        </div>
-      </div>
     </div>
 
     <details id="redactedAuditDrawer" hidden style="margin-top:.75rem">
@@ -3334,6 +3372,8 @@ function renderStatus(data) {
 
 function renderAssessment(a, reportPath, submission) {
   byId('assessmentCard').style.display = 'block';
+  if (byId('wsAssessmentDot')) byId('wsAssessmentDot').hidden = false;
+  if (typeof setWorkspaceTab === 'function') setWorkspaceTab('assessment');
   const items = [
     ['Verdict', a.verdict || '-'],
     ['Confidence', a.confidence != null ? Math.round(Number(a.confidence) * 100) + '%' : '-'],
@@ -3967,6 +4007,7 @@ async function initHealth() {
     currentSplunkUser = String(h.splunk_username || '').trim();
     const sel = byId('modelSelect');
     sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
+    byId('modelConfigSummary').textContent = (sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : h.default_model) + ' · ' + byId('thinkingEffort').value;
     applyHealth(h);
   } catch (_) {}
 }
@@ -4248,13 +4289,12 @@ byId('openRuleFromNotableBtn').onclick = () => {
   const idx = byId('notables').value;
   const row = (idx !== '' && rows[idx]) ? rows[idx] : null;
   const ruleName = row ? (row.search_name || row.rule_name || row.rule_title || '') : '';
-  byId('assessmentCard').style.display = 'block';
+  if (typeof setWorkspaceTab === 'function') setWorkspaceTab('rule');
   byId('ruleEditorCard').open = true;
   if (ruleName) {
     byId('ruleNameInput').value = ruleName;
     loadRuleDefinition(ruleName);
   }
-  byId('ruleEditorCard').scrollIntoView({behavior: 'smooth', block: 'center'});
 };
 byId('loadRuleBtn').onclick = () => loadRuleDefinition();
 byId('previewRuleDiffBtn').onclick = () => previewRuleDiff(false);
@@ -4407,6 +4447,43 @@ byId('editNotableSaveBtn').onclick = saveEditNotableModal;
 byId('editNotableCloseBtn').onclick = closeEditNotableModal;
 byId('editNotableCloseTopBtn').onclick = closeEditNotableModal;
 byId('editNotableModal').onclick = ev => { if (ev.target === byId('editNotableModal')) closeEditNotableModal(); };
+
+// --- Right Workspace Tabs & Compact Model Summary ---
+function setWorkspaceTab(name) {
+  const panes = {
+    console: byId('wsPaneConsole'),
+    assessment: byId('wsPaneAssessment'),
+    rule: byId('wsPaneRule'),
+  };
+  const tabs = {
+    console: byId('wsTabConsole'),
+    assessment: byId('wsTabAssessment'),
+    rule: byId('wsTabRule'),
+  };
+  Object.keys(panes).forEach(k => {
+    if (panes[k]) panes[k].hidden = (k !== name);
+    if (tabs[k]) tabs[k].classList.toggle('active', k === name);
+  });
+}
+function updateModelConfigSummary() {
+  const mSel = byId('modelSelect');
+  const eSel = byId('thinkingEffort');
+  const modelLabel = (mSel && mSel.selectedOptions && mSel.selectedOptions[0]) ? mSel.selectedOptions[0].textContent : 'Mock';
+  const effortLabel = (eSel && eSel.value) ? eSel.value : 'medium';
+  if (byId('modelConfigSummary')) byId('modelConfigSummary').textContent = modelLabel + ' · ' + effortLabel;
+}
+byId('wsTabConsole').onclick = () => setWorkspaceTab('console');
+byId('wsTabAssessment').onclick = () => setWorkspaceTab('assessment');
+byId('wsTabRule').onclick = () => setWorkspaceTab('rule');
+byId('jumpToRuleEditorBtn').onclick = () => {
+  setWorkspaceTab('rule');
+  byId('ruleEditorCard').open = true;
+  const rn = byId('ruleNameInput').value.trim();
+  if (rn && !loadedRuleDef) loadRuleDefinition(rn);
+};
+['modelSelect', 'thinkingEffort', 'conclusionModelSelect'].forEach(id => {
+  if (byId(id)) byId(id).addEventListener('change', updateModelConfigSummary);
+});
 </script>
 </body>
 </html>
