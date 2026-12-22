@@ -488,6 +488,9 @@ class RdteSplunkClient:
     def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
         return _fetch_saved_search_via_spl(self, search_name, app=app, owner=owner)
 
+    def list_assignable_users(self) -> list[dict[str, str]]:
+        return _fetch_assignable_users_via_spl(self)
+
     def update_saved_search(
         self,
         search_name: str,
@@ -646,6 +649,9 @@ class SplunkClient:
 
     def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
         return _fetch_saved_search_via_spl(self, search_name, app=app, owner=owner)
+
+    def list_assignable_users(self) -> list[dict[str, str]]:
+        return _fetch_assignable_users_via_spl(self)
 
     def update_saved_search(
         self,
@@ -860,6 +866,9 @@ class CloudEsPythonClient:
     def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
         return _fetch_saved_search_via_spl(self, search_name, app=app, owner=owner)
 
+    def list_assignable_users(self) -> list[dict[str, str]]:
+        return _fetch_assignable_users_via_spl(self)
+
     def update_saved_search(
         self,
         search_name: str,
@@ -924,6 +933,9 @@ class LocalSplunkClient:
 
     def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
         raise SearchError("Reading saved searches requires a connected Splunk environment (lab or cloud-es).")
+
+    def list_assignable_users(self) -> list[dict[str, str]]:
+        return []
 
     def update_saved_search(
         self,
@@ -1088,6 +1100,35 @@ def _fetch_saved_search_via_spl(
         "disabled": str(row.get("disabled") or ""),
         "drilldown_mode": "plural" if (not singular_dd and plural_list) else "singular",
     }
+
+
+def _fetch_assignable_users_via_spl(
+    client: SplunkClient | RdteSplunkClient | CloudEsPythonClient,
+) -> list[dict[str, str]]:
+    """Return assignable Splunk users as [{username, realname, label}] via REST."""
+    spl = (
+        "| rest /services/authentication/users splunk_server=local "
+        "| table title realname "
+        "| dedup title "
+        "| sort realname title"
+    )
+    res = client.search("fetch-assignable-users", spl, "-1h", "now")
+    users: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in res.rows:
+        username = str(row.get("title") or "").strip()
+        if not username or username in seen:
+            continue
+        seen.add(username)
+        realname = str(row.get("realname") or "").strip()
+        label = f"{realname} ({username})" if realname and realname.lower() != username.lower() else username
+        users.append({
+            "username": username,
+            "realname": realname or username,
+            "label": label,
+        })
+    users.sort(key=lambda u: (u["realname"].lower(), u["username"].lower()))
+    return users
 
 
 def create_splunk_client(

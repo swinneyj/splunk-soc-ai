@@ -262,6 +262,7 @@ class InvestigationWebApp:
         self.auto_triage_last_note = "Off"
         self.auto_triage_active_job_id = ""
         self._notables_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._owners_cache: tuple[float, list[dict[str, str]]] | None = None
         self._contracts_cache: tuple[float, list[dict[str, Any]]] | None = None
         self.cve_cache = cve_hunt.CveFeedCache(
             cache_path=self.workspace / "cve_feed_cache.json",
@@ -742,6 +743,7 @@ class InvestigationWebApp:
         self._bind_history_db()
         self._init_history_db()
         self._notables_cache.clear()
+        self._owners_cache = None
         self._contracts_cache = None
         with self.lock:
             keep = {job_id: job for job_id, job in self.jobs.items() if job.state == "running"}
@@ -820,6 +822,26 @@ class InvestigationWebApp:
             })
         self._notables_cache[status_key] = (now, enriched)
         return enriched
+
+    def list_splunk_owners(self, force_refresh: bool = False) -> dict[str, Any]:
+        """Return cached assignable Splunk users from /services/authentication/users."""
+        default_owner = (
+            os.environ.get("SPLUNK_DEFAULT_OWNER")
+            or os.environ.get("SPLUNK_CLOUD_USERNAME")
+            or os.environ.get("SPLUNK_Lab_USERNAME")
+            or os.environ.get("SPLUNK_USER")
+            or self.profile.default_username
+            or ""
+        ).strip()
+        if not investigator.runner.splunk_connected(self.environment):
+            return {"owners": [], "default_owner": default_owner}
+        now = time.monotonic()
+        if not force_refresh and self._owners_cache and (now - self._owners_cache[0]) < 300.0:
+            return {"owners": self._owners_cache[1], "default_owner": default_owner}
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=500)
+        owners = client.list_assignable_users()
+        self._owners_cache = (now, owners)
+        return {"owners": owners, "default_owner": default_owner}
 
     def _record_write_audit(
         self,
@@ -2369,7 +2391,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <div class="assign-row">
           <div>
             <label for="assignOwnerInput" style="font-size:.73rem;margin:0">New owner</label>
-            <input id="assignOwnerInput" type="text" placeholder="username or unassigned">
+            <input id="assignOwnerInput" type="text" list="splunkOwnersList" placeholder="Filter or type username (e.g. justin swinney)">
           </div>
           <div style="max-width:130px">
             <label for="assignStatusSelect" style="font-size:.73rem;margin:0">Status (opt)</label>
@@ -2660,6 +2682,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
   </section>
 </main>
 
+<datalist id="splunkOwnersList"></datalist>
 <div class="spl-modal-backdrop" id="editNotableModal" hidden>
   <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="editNotableTitle" style="width:min(94vw,620px);height:auto;max-height:90vh">
     <div class="spl-modal-head">
@@ -2687,7 +2710,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         </select>
         <label for="editNotableOwner" style="margin:0;color:#cbd5e1;font-size:.86rem">Owner</label>
         <div>
-          <input id="editNotableOwner" type="text" placeholder="username or unassigned" style="margin:0">
+          <input id="editNotableOwner" type="text" list="splunkOwnersList" placeholder="Filter or type username (e.g. justin swinney)" style="margin:0">
           <button type="button" id="editNotableAssignMeBtn" style="background:none;border:none;color:#38bdf8;padding:.2rem 0 0;font-size:.78rem;cursor:pointer;text-decoration:none">Assign to me</button>
         </div>
         <label for="editNotableDisposition" style="margin:0;color:#cbd5e1;font-size:.86rem">Disposition</label>
@@ -3674,7 +3697,7 @@ async function showNotable() {
   if (assignBox) {
     assignBox.hidden = !eventId;
     byId('notableCurrentOwner').textContent = 'Current owner: ' + (row.owner || 'unassigned');
-    byId('assignOwnerInput').value = '';
+    byId('assignOwnerInput').value = defaultOwnerDisplayValue();
     byId('assignCommentInput').value = '';
     byId('assignStatusSelect').value = '';
     byId('assignNotableStatus').textContent = '';
@@ -4009,6 +4032,7 @@ async function initHealth() {
     sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
     byId('modelConfigSummary').textContent = (sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : h.default_model) + ' · ' + byId('thinkingEffort').value;
     applyHealth(h);
+    loadSplunkOwners(false);
   } catch (_) {}
 }
 byId('envSelect').onchange = async () => {
@@ -4118,7 +4142,7 @@ async function handleAssignNotable() {
   const idx = byId('notables').value;
   const row = (idx !== '' && rows[idx]) ? rows[idx] : null;
   const eventId = row ? (row.event_id || row.eventId || '') : '';
-  const owner = (byId('assignOwnerInput').value || '').trim();
+  const owner = resolveOwnerUsername(byId('assignOwnerInput').value);
   const status = (byId('assignStatusSelect').value || '').trim();
   const comment = (byId('assignCommentInput').value || '').trim();
   const statusEl = byId('assignNotableStatus');
@@ -4334,6 +4358,67 @@ document.addEventListener('keydown', ev => {
 
 // --- Edit / Close Notable Modal (mirrors Splunk ES Edit Events) ---
 let currentSplunkUser = '';
+let splunkOwners = [];
+let splunkOwnerLabelToUser = {};
+let splunkOwnerUserToLabel = {};
+
+function _rebuildOwnerLookups(list) {
+  splunkOwners = Array.isArray(list) ? list : [];
+  splunkOwnerLabelToUser = {};
+  splunkOwnerUserToLabel = {};
+  const dl = byId('splunkOwnersList');
+  const opts = ['<option value="unassigned">unassigned</option>'];
+  splunkOwners.forEach(u => {
+    const uname = String(u.username || '').trim();
+    const rname = String(u.realname || '').trim();
+    const label = String(u.label || uname).trim();
+    if (!uname) return;
+    splunkOwnerLabelToUser[label.toLowerCase()] = uname;
+    if (rname) splunkOwnerLabelToUser[rname.toLowerCase()] = uname;
+    splunkOwnerLabelToUser[uname.toLowerCase()] = uname;
+    splunkOwnerUserToLabel[uname.toLowerCase()] = label;
+    opts.push('<option value="' + escapeHtml(label) + '"></option>');
+  });
+  if (dl) dl.innerHTML = opts.join('');
+}
+
+function ownerDisplayForUsername(username) {
+  const key = String(username || '').trim().toLowerCase();
+  if (!key) return '';
+  if (splunkOwnerUserToLabel[key]) return splunkOwnerUserToLabel[key];
+  if (key === 'socjs') return 'justin swinney (socjs)';
+  return String(username || '').trim();
+}
+
+function defaultOwnerDisplayValue() {
+  const me = currentSplunkUser || 'socjs';
+  return ownerDisplayForUsername(me);
+}
+
+function resolveOwnerUsername(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  const lower = text.toLowerCase();
+  if (lower === 'unassigned') return 'unassigned';
+  if (splunkOwnerLabelToUser[lower]) return splunkOwnerLabelToUser[lower];
+  const m = text.match(/\(([^()]+)\)\s*$/);
+  if (m) return m[1].trim();
+  return text;
+}
+
+async function loadSplunkOwners(force) {
+  try {
+    const res = await fetch('/api/splunk/owners' + (force ? '?refresh=1' : ''));
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.default_owner && !currentSplunkUser) currentSplunkUser = String(data.default_owner).trim();
+    _rebuildOwnerLookups(data.owners || []);
+    if (byId('assignOwnerInput') && !byId('assignOwnerInput').value.trim()) {
+      byId('assignOwnerInput').value = defaultOwnerDisplayValue();
+    }
+  } catch (_) {}
+}
+
 let lastAssessmentContext = {notable: null, assessment: null, closureNote: ''};
 let activeEditNotable = null;
 
@@ -4361,7 +4446,11 @@ function openEditNotableModal(notableRow, assessment, closureNote) {
   byId('editNotableStatus').value = STATUS_TO_CODE[recStatus] || '2';
   const curUrg = String(notableRow.urgency || 'medium').trim().toLowerCase();
   byId('editNotableUrgency').value = ['informational','low','medium','high','critical'].includes(curUrg) ? curUrg : 'medium';
-  byId('editNotableOwner').value = String(notableRow.owner || '').trim();
+  const rawCurOwner = String(notableRow.owner || '').trim();
+  byId('editNotableOwner').value = (rawCurOwner && rawCurOwner.toLowerCase() !== 'unassigned')
+    ? ownerDisplayForUsername(rawCurOwner)
+    : defaultOwnerDisplayValue();
+  if (!splunkOwners.length) loadSplunkOwners(false);
   const recDisp = String((assessment && assessment.recommended_disposition) || notableRow.disposition_label || 'undetermined').trim().toLowerCase();
   byId('editNotableDisposition').value = recDisp.startsWith('disposition:') ? recDisp : (DISP_TO_CODE[recDisp] || 'disposition:6');
   byId('editNotableComment').value = activeEditNotable.closureNote;
@@ -4381,7 +4470,7 @@ async function saveEditNotableModal() {
     event_id: activeEditNotable.eventId,
     status: byId('editNotableStatus').value,
     urgency: byId('editNotableUrgency').value,
-    owner: byId('editNotableOwner').value.trim(),
+    owner: resolveOwnerUsername(byId('editNotableOwner').value),
     disposition: byId('editNotableDisposition').value,
     comment: byId('editNotableComment').value.trim(),
   };
@@ -4432,8 +4521,7 @@ byId('openEditNotableFromTabBtn').onclick = () => {
   );
 };
 byId('editNotableAssignMeBtn').onclick = () => {
-  if (currentSplunkUser) byId('editNotableOwner').value = currentSplunkUser;
-  else setStatusMsg(byId('editNotableSaveStatus'), 'No configured Splunk username found; enter your username manually.', '');
+  byId('editNotableOwner').value = defaultOwnerDisplayValue();
 };
 byId('editNotableUseGeneratedBtn').onclick = () => {
   if (activeEditNotable && activeEditNotable.closureNote) {
@@ -4607,6 +4695,13 @@ class Handler(BaseHTTPRequestHandler):
                 status = query.get("status", ["open"])[0]
                 try:
                     self.send_json(HTTPStatus.OK, {"notables": self.app.list_notables(force_refresh=refresh, status=status)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/splunk/owners":
+                refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.list_splunk_owners(force_refresh=refresh))
                 except Exception as exc:
                     self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return

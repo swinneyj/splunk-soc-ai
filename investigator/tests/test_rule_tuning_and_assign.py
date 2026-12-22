@@ -28,6 +28,9 @@ class _FakeSplunkClient:
     def search(self, name: str, spl: str, earliest: str, latest: str):
         return runner.SearchResult(name, spl, earliest, latest, [self.row])
 
+    def list_assignable_users(self):
+        return runner._fetch_assignable_users_via_spl(self)
+
     def get_saved_search(self, search_name: str, app: str = "", owner: str = ""):
         return runner._fetch_saved_search_via_spl(self, search_name, app=app, owner=owner)
 
