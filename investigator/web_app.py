@@ -2255,6 +2255,7 @@ PAGE = r"""<!doctype html>
 *::-webkit-scrollbar-track{background:#090e1a;border-radius:6px}
 *::-webkit-scrollbar-thumb{background:#334155;border-radius:6px;border:1px solid #090e1a}
 *::-webkit-scrollbar-thumb:hover{background:#475569}
+html,body{max-width:100%;overflow-x:hidden}
 body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.48 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 header{position:sticky;top:0;z-index:100;background:rgba(11,17,32,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);padding:.55rem 1.25rem;display:flex;flex-wrap:wrap;gap:.85rem;align-items:center;justify-content:space-between}
 header .brand{display:flex;align-items:baseline;gap:.65rem;white-space:nowrap}
@@ -2269,7 +2270,7 @@ header p{margin:0;color:var(--muted);font-size:.76rem}
 .badge.ok{border-color:rgba(16,185,129,.4);color:#6ee7b7;background:rgba(6,78,59,.35)}
 .badge.warn{border-color:rgba(245,158,11,.45);color:#fde68a;background:rgba(120,53,15,.35)}
 .badge.ro{border-color:rgba(56,189,248,.4);color:#7dd3fc;background:rgba(7,89,133,.35)}
-main{max-width:1920px;width:100%;margin:0 auto;padding:.9rem 1.25rem 1.5rem;display:grid;grid-template-columns:minmax(360px,430px) minmax(0,1fr);gap:.95rem;align-items:start}
+main{max-width:1920px;width:100%;margin:0 auto;padding:.9rem 1.25rem 1.5rem;display:grid;grid-template-columns:minmax(320px,400px) minmax(0,1fr);gap:.95rem;align-items:start;overflow-x:hidden}
 main.cve-wide{max-width:1920px;grid-template-columns:minmax(480px,1fr) minmax(480px,1.05fr)}
 @media(max-width:1280px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
@@ -2370,7 +2371,10 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .history-actions{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;justify-content:flex-end}
 .pill.tuning{background:rgba(245,158,11,.18);color:#fde68a;border:1px solid rgba(245,158,11,.45)}
 .history-item:hover,.notable-item:hover{border-color:rgba(56,189,248,.55);background:#122038}
-.history-item.active,.notable-item.active{border-color:var(--accent);border-left:3px solid var(--accent);background:#162a4a;box-shadow:inset 0 0 0 1px rgba(56,189,248,.22)}
+.history-item.active,.notable-item.active{border-color:#38bdf8;border-left:4px solid #38bdf8;background:linear-gradient(90deg,rgba(14,116,144,.28),rgba(22,42,74,.9));box-shadow:0 0 0 1px rgba(56,189,248,.45)}
+.history-item.active strong,.notable-item.active strong{color:#7dd3fc}
+.pill.viewing{display:none;background:rgba(56,189,248,.22);color:#bae6fd;border:1px solid rgba(56,189,248,.6)}
+.history-item.active .pill.viewing,.notable-item.active .pill.viewing{display:inline-block}
 .pill{font-size:.7rem;padding:.12rem .45rem;border-radius:999px;font-weight:700;text-transform:uppercase}
 .pill.running{background:#0369a1;color:#e0f2fe}
 .pill.completed{background:#065f46;color:#d1fae5}
@@ -4083,6 +4087,7 @@ async function loadHistory() {
     '<span><strong>' + (j.auto_triaged ? '[AUTO] ' : '') + (j.archived ? '[ARCHIVED] ' : '') + (j.demo ? '[DEMO] ' : '') + escapeHtml(j.label || j.type) + '</strong><br><span class="muted">' + escapeHtml(j.alert_family || j.type) + ' · ' + escapeHtml(j.model) + ' · ' + escapeHtml(j.elapsed_seconds) + 's</span></span>' +
     '</span>' +
     '<span class="history-actions">' +
+    '<span class="pill viewing">VIEWING</span>' +
     (j.has_tuning_suggestion ? '<span class="pill tuning">TUNING</span>' : '') +
     '<span class="pill ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
     '<button class="secondary xs archive-run" type="button" data-id="' + escapeHtml(j.id) + '" data-archived="' + (j.archived ? '1' : '0') + '">' + (j.archived ? 'Unarchive' : 'Archive') + '</button>' +
@@ -4101,12 +4106,13 @@ async function loadHistory() {
   list.querySelectorAll('.history-item').forEach(el => {
     el.onclick = async () => {
       const id = el.dataset.id;
+      jobId = id;
+      list.querySelectorAll('.history-item').forEach(n => n.classList.toggle('active', n === el));
       const r = await fetch('/api/submissions/' + id);
       if (!r.ok) return;
       const d = await r.json();
       closeStream();
       clearTerminal();
-      jobId = id;
       renderStatus(d);
       if (d.submission && d.submission.type === 'cve_hunt' && d.submission.result) {
         renderCveResult(d.submission.result);
