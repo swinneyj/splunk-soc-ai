@@ -623,6 +623,73 @@ class SplunkClient:
     def _quote(path: Path) -> str:
         return "'" + str(path).replace("'", "''") + "'"
 
+    def _post_splunkd(self, path: str, data: dict[str, str]) -> dict[str, Any]:
+        clean_path = "/" + path.lstrip("/")
+        wrapper = (
+            "$ErrorActionPreference='Stop'; "
+            "$params = @{ "
+            "RestPostPath = $env:SPLUNK_INVESTIGATOR_POST_PATH; "
+            "RestPostBodyJson = $env:SPLUNK_INVESTIGATOR_POST_BODY; "
+            "NoFile = $true "
+            "}; "
+            "if (-not [string]::IsNullOrWhiteSpace($env:SPLUNK_INVESTIGATOR_USERNAME)) { "
+            "$params['Username'] = $env:SPLUNK_INVESTIGATOR_USERNAME "
+            "}; "
+            "if (-not [string]::IsNullOrWhiteSpace($env:SPLUNK_INVESTIGATOR_BASE_URL)) { "
+            "$params['BaseUrl'] = $env:SPLUNK_INVESTIGATOR_BASE_URL "
+            "}; "
+            "$raw = & $env:SPLUNK_INVESTIGATOR_SCRIPT @params; "
+            "if ($null -eq $raw) { $raw = '{}' }; "
+            "$text = if ($raw -is [string]) { $raw } else { ($raw | Out-String) }; "
+            "$base64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text)); "
+            "[Console]::Out.WriteLine('__SPLUNK_INVESTIGATOR_B64__' + $base64)"
+        )
+        environment = {
+            **os.environ,
+            "SPLUNK_INVESTIGATOR_SCRIPT": str(self.script),
+            "SPLUNK_INVESTIGATOR_POST_PATH": clean_path,
+            "SPLUNK_INVESTIGATOR_POST_BODY": json.dumps(data),
+        }
+        if self.username:
+            environment["SPLUNK_INVESTIGATOR_USERNAME"] = self.username
+        else:
+            environment.pop("SPLUNK_INVESTIGATOR_USERNAME", None)
+        base_url = (self.profile.base_url if self.profile else "") or os.environ.get("SPLUNK_CLOUD_ES_URL", "").strip()
+        if base_url:
+            environment["SPLUNK_INVESTIGATOR_BASE_URL"] = base_url
+        try:
+            completed = subprocess.run(
+                ["powershell.exe", "-NonInteractive", "-Command", wrapper],
+                text=True,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                env=environment,
+                timeout=SEARCH_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise SearchError(
+                "powershell.exe is not available in this runtime. Direct Cloud ES REST writes "
+                "require Windows PowerShell 5.1 with Invoke-CloudEsSplunkRest.ps1 or Python Cloud ES credentials."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise SearchError(f"Splunk REST POST {clean_path} timed out after {SEARCH_TIMEOUT_SECONDS}s.") from exc
+        if completed.returncode:
+            message = completed.stderr.strip() or completed.stdout.strip() or "PowerShell REST POST failed"
+            raise SearchError(message)
+        marker = "__SPLUNK_INVESTIGATOR_B64__"
+        encoded = ""
+        for line in completed.stdout.splitlines():
+            if line.startswith(marker):
+                encoded = line[len(marker):].strip()
+        raw = base64.b64decode(encoded).decode("utf-8", errors="replace") if encoded else ""
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": raw[:1000]}
+        return parsed if isinstance(parsed, dict) else {"result": parsed}
+
     def assign_notable(
         self,
         event_id: str,
@@ -642,10 +709,18 @@ class SplunkClient:
         disposition: str | None = None,
         comment: str | None = None,
     ) -> dict[str, Any]:
-        raise SearchError(
-            "Direct notable updates via REST POST requires the Python Cloud ES transport "
-            "(SPLUNK_CLOUD_TOKEN or SPLUNK_CLOUD_USERNAME/PASSWORD) or Lab Splunk."
+        form = _build_notable_update_form(
+            event_id,
+            owner=owner,
+            status=status,
+            urgency=urgency,
+            disposition=disposition,
+            comment=comment,
         )
+        response = self._post_splunkd("/services/notable_update", form)
+        if response.get("success") is False:
+            raise SearchError(str(response.get("message") or "Splunk notable_update returned success=false."))
+        return response
 
     def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
         return _fetch_saved_search_via_spl(self, search_name, app=app, owner=owner)
@@ -660,10 +735,11 @@ class SplunkClient:
         app: str,
         updates: dict[str, str],
     ) -> dict[str, Any]:
-        raise SearchError(
-            "Direct saved-search updates via REST POST require the Python Cloud ES transport "
-            "(SPLUNK_CLOUD_TOKEN or SPLUNK_CLOUD_USERNAME/PASSWORD) or Lab Splunk."
-        )
+        clean_updates = _validate_saved_search_updates(updates)
+        ns_owner = urllib.parse.quote(owner.strip() or "nobody", safe="")
+        ns_app = urllib.parse.quote(app.strip() or "SplunkEnterpriseSecuritySuite", safe="")
+        ns_name = urllib.parse.quote(search_name.strip(), safe="")
+        return self._post_splunkd(f"/servicesNS/{ns_owner}/{ns_app}/saved/searches/{ns_name}", clean_updates)
 
 
 class CloudEsPythonClient:
