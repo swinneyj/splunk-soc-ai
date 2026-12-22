@@ -1130,7 +1130,7 @@ class InvestigationWebApp:
                 "source": "offline",
             }
 
-        from llm.redactor import redact_payload
+        from llm.redaction import redact_payload
         from llm.token_vault import TokenVault
 
         vault = TokenVault()
