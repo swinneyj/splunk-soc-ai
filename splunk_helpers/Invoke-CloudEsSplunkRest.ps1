@@ -270,7 +270,7 @@ function Invoke-SplunkRestPost {
     $resp = Invoke-WebRequest -Uri $postUrl -Method Post `
         -Body $formBody -ContentType "application/x-www-form-urlencoded" `
         -Headers $apiHeaders -Certificate $Ctx.Cert -WebSession $Ctx.Session `
-        -UseBasicParsing -TimeoutSec 120 -MaximumRedirection 5
+        -UseBasicParsing -DisableKeepAlive -TimeoutSec 120 -MaximumRedirection 5
 
     if ($resp.BaseResponse.ResponseUri.AbsoluteUri -match "my\.policy|/account/login" -or $resp.Headers["Server"] -eq "BigIP") {
         throw "SESSION_EXPIRED"

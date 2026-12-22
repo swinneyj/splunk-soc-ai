@@ -600,7 +600,15 @@ class SplunkClient:
             if not completed.returncode:
                 break
             message = completed.stderr.strip() or completed.stdout.strip() or "PowerShell invocation failed"
-            if "Could not create SSL/TLS secure channel" not in message or attempt == 3:
+            lower_msg = message.lower()
+            is_transient = any(m in lower_msg for m in (
+                "could not create ssl/tls secure channel",
+                "underlying connection was closed",
+                "unexpected error occurred on a receive",
+                "unexpected error occurred on a send",
+                "forcibly closed by the remote host",
+            ))
+            if not is_transient or attempt == 3:
                 raise SearchError(message)
             print(f"Transient CAC/TLS connection failure; retrying search ({attempt}/3)...", file=sys.stderr, flush=True)
             time.sleep(attempt * 3)
@@ -657,27 +665,39 @@ class SplunkClient:
         base_url = (self.profile.base_url if self.profile else "") or os.environ.get("SPLUNK_CLOUD_ES_URL", "").strip()
         if base_url:
             environment["SPLUNK_INVESTIGATOR_BASE_URL"] = base_url
-        try:
-            completed = subprocess.run(
-                ["powershell.exe", "-NonInteractive", "-Command", wrapper],
-                text=True,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                env=environment,
-                timeout=SEARCH_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise SearchError(
-                "powershell.exe is not available in this runtime. Direct Cloud ES REST writes "
-                "require Windows PowerShell 5.1 with Invoke-CloudEsSplunkRest.ps1 or Python Cloud ES credentials."
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise SearchError(f"Splunk REST POST {clean_path} timed out after {SEARCH_TIMEOUT_SECONDS}s.") from exc
-        if completed.returncode:
+        transient_markers = (
+            "could not create ssl/tls secure channel",
+            "underlying connection was closed",
+            "unexpected error occurred on a receive",
+            "unexpected error occurred on a send",
+            "forcibly closed by the remote host",
+        )
+        completed = None
+        for attempt in range(1, 4):
+            try:
+                completed = subprocess.run(
+                    ["powershell.exe", "-NonInteractive", "-Command", wrapper],
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=environment,
+                    timeout=SEARCH_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise SearchError(
+                    "powershell.exe is not available in this runtime. Direct Cloud ES REST writes "
+                    "require Windows PowerShell 5.1 with Invoke-CloudEsSplunkRest.ps1 or Python Cloud ES credentials."
+                ) from exc
+            except subprocess.TimeoutExpired as exc:
+                raise SearchError(f"Splunk REST POST {clean_path} timed out after {SEARCH_TIMEOUT_SECONDS}s.") from exc
+            if not completed.returncode:
+                break
             message = completed.stderr.strip() or completed.stdout.strip() or "PowerShell REST POST failed"
-            raise SearchError(message)
+            if not any(m in message.lower() for m in transient_markers) or attempt == 3:
+                raise SearchError(message)
+            time.sleep(0.5 * attempt)
         marker = "__SPLUNK_INVESTIGATOR_B64__"
         encoded = ""
         for line in completed.stdout.splitlines():
