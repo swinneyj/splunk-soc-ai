@@ -209,9 +209,13 @@ class InvestigationSession:
             decision.max_rows = int(raw_response.get("max_rows") or getattr(playbook, "max_rows_per_query", 200))
         else:
             conclusion = dict(raw_response.get("conclusion") or {})
-            # Restore identifiers only into the analyst-local closure note.
+            # Restore identifiers only into analyst-local conclusion fields
+            # (closure note and tuning recommendation). Gemini never receives
+            # raw identifiers; restoration happens strictly in memory locally.
             if "closure_note" in conclusion:
                 conclusion["closure_note"] = self.vault.restore(str(conclusion["closure_note"]))
+            if "tuning_recommendation" in conclusion:
+                conclusion["tuning_recommendation"] = self.vault.restore(str(conclusion["tuning_recommendation"]))
             decision.conclusion = conclusion
         self.trace.append({
             "event": "decision",

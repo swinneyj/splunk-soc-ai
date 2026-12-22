@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import difflib
 import json
 import os
 import platform
@@ -322,6 +323,19 @@ class InvestigationWebApp:
                     search_name TEXT NOT NULL DEFAULT '',
                     host TEXT NOT NULL DEFAULT '',
                     job_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS splunk_write_audit (
+                    id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    before_json TEXT NOT NULL,
+                    after_json TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 )
             """)
@@ -663,6 +677,13 @@ class InvestigationWebApp:
             "registered_contracts": contracts,
             "models": (models := available_models()),
             "default_model": default_model_id(models),
+            "splunk_username": (
+                os.environ.get("SPLUNK_CLOUD_USERNAME")
+                or os.environ.get("SPLUNK_Lab_USERNAME")
+                or os.environ.get("SPLUNK_USER")
+                or self.profile.default_username
+                or ""
+            ).strip(),
             "notes": notes,
         }
 
@@ -799,6 +820,274 @@ class InvestigationWebApp:
             })
         self._notables_cache[status_key] = (now, enriched)
         return enriched
+
+    def _record_write_audit(
+        self,
+        action: str,
+        target: str,
+        before: dict[str, Any],
+        after: dict[str, Any],
+        response: dict[str, Any],
+        status: str = "applied",
+    ) -> str:
+        audit_id = str(uuid.uuid4())
+        with self._db_lock:
+            with contextlib.closing(sqlite3.connect(self._history_db)) as conn, conn:
+                conn.execute(
+                    """
+                    INSERT INTO splunk_write_audit
+                        (id, environment, action, target, before_json, after_json, response_json, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        audit_id,
+                        self.environment,
+                        action,
+                        target,
+                        json.dumps(before, default=str),
+                        json.dumps(after, default=str),
+                        json.dumps(response, default=str),
+                        status,
+                        _utc_iso(),
+                    ),
+                )
+        return audit_id
+
+    def assign_notable(
+        self,
+        event_id: str,
+        owner: str,
+        status: str = "",
+        comment: str = "",
+    ) -> dict[str, Any]:
+        """Explicitly assign a Splunk ES notable via POST /services/notable_update."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Assigning notables requires a Splunk environment. "
+                "Switch Target to Lab Splunk or Enterprise Cloud ES."
+            )
+        clean_id = (event_id or "").strip()
+        clean_owner = (owner or "").strip()
+        clean_status = (status or "").strip()
+        clean_comment = (comment or "").strip()
+        if not clean_id:
+            raise ValueError("event_id is required.")
+        if not clean_owner:
+            raise ValueError("owner is required.")
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
+        response = client.assign_notable(
+            clean_id,
+            clean_owner,
+            status=clean_status or None,
+            comment=clean_comment,
+        )
+        # Invalidate cached notables so the updated owner appears on next load.
+        self._notables_cache.clear()
+        audit_id = self._record_write_audit(
+            action="assign_notable",
+            target=clean_id,
+            before={"event_id": clean_id},
+            after={"owner": clean_owner, "status": clean_status, "comment": clean_comment},
+            response=response,
+        )
+        return {
+            "ok": True,
+            "audit_id": audit_id,
+            "event_id": clean_id,
+            "owner": clean_owner,
+            "status": clean_status,
+            "response": response,
+        }
+
+    def update_notable(
+        self,
+        event_id: str,
+        *,
+        owner: str | None = None,
+        status: str | None = None,
+        urgency: str | None = None,
+        disposition: str | None = None,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly update/close a Splunk ES notable via POST /services/notable_update."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Updating notables requires a Splunk environment. "
+                "Switch Target to Lab Splunk or Enterprise Cloud ES."
+            )
+        clean_id = (event_id or "").strip()
+        if not clean_id:
+            raise ValueError("event_id is required.")
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
+        response = client.update_notable(
+            clean_id,
+            owner=owner,
+            status=status,
+            urgency=urgency,
+            disposition=disposition,
+            comment=comment,
+        )
+        self._notables_cache.clear()
+        after = {
+            k: v
+            for k, v in {
+                "owner": (owner or "").strip(),
+                "status": (status or "").strip(),
+                "urgency": (urgency or "").strip(),
+                "disposition": (disposition or "").strip(),
+                "comment": (comment or "").strip(),
+            }.items()
+            if v
+        }
+        audit_id = self._record_write_audit(
+            action="update_notable",
+            target=clean_id,
+            before={"event_id": clean_id},
+            after=after,
+            response=response,
+        )
+        return {
+            "ok": True,
+            "audit_id": audit_id,
+            "event_id": clean_id,
+            "updated": after,
+            "response": response,
+        }
+
+    def get_rule_definition(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
+        """Fetch live correlation search and drilldown search definition from Splunk REST."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Reading rule definitions requires a Splunk environment. "
+                "Switch Target to Lab Splunk or Enterprise Cloud ES."
+            )
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
+        return client.get_saved_search(search_name, app=app, owner=owner)
+
+    @staticmethod
+    def _build_rule_diff_payload(
+        current: dict[str, Any],
+        proposed_search: str | None,
+        proposed_drilldown: str | None,
+    ) -> dict[str, Any]:
+        changes: list[dict[str, Any]] = []
+        updates: dict[str, str] = {}
+        current_search = str(current.get("search") or "")
+        current_dd = str(current.get("effective_drilldown_search") or "")
+        dd_mode = str(current.get("drilldown_mode") or "singular")
+
+        if proposed_search is not None and proposed_search != current_search:
+            diff_lines = list(difflib.unified_diff(
+                current_search.splitlines(keepends=False),
+                proposed_search.splitlines(keepends=False),
+                fromfile="current/search",
+                tofile="proposed/search",
+                lineterm="",
+                n=3,
+            ))
+            changes.append({
+                "field": "search",
+                "label": "Correlation Search SPL",
+                "before": current_search,
+                "after": proposed_search,
+                "diff": diff_lines,
+            })
+            updates["search"] = proposed_search
+
+        if proposed_drilldown is not None and proposed_drilldown != current_dd:
+            diff_lines = list(difflib.unified_diff(
+                current_dd.splitlines(keepends=False),
+                proposed_drilldown.splitlines(keepends=False),
+                fromfile="current/drilldown_search",
+                tofile="proposed/drilldown_search",
+                lineterm="",
+                n=3,
+            ))
+            if dd_mode == "plural" and isinstance(current.get("drilldown_searches"), list) and current["drilldown_searches"]:
+                new_plural = [dict(item) for item in current["drilldown_searches"]]
+                new_plural[0]["search"] = proposed_drilldown
+                updates["action.notable.param.drilldown_searches"] = json.dumps(new_plural)
+                target_field = "action.notable.param.drilldown_searches"
+            else:
+                updates["action.notable.param.drilldown_search"] = proposed_drilldown
+                target_field = "action.notable.param.drilldown_search"
+            changes.append({
+                "field": target_field,
+                "label": "Drilldown Search SPL",
+                "before": current_dd,
+                "after": proposed_drilldown,
+                "diff": diff_lines,
+            })
+
+        return {
+            "title": current.get("title", ""),
+            "app": current.get("app", ""),
+            "owner": current.get("owner", ""),
+            "drilldown_mode": dd_mode,
+            "has_changes": bool(changes),
+            "changes": changes,
+            "updates": updates,
+        }
+
+    def preview_rule_diff(
+        self,
+        search_name: str,
+        proposed_search: str | None = None,
+        proposed_drilldown: str | None = None,
+        app: str = "",
+        owner: str = "",
+    ) -> dict[str, Any]:
+        """Compute unified diff between the live Splunk saved search and proposed edits."""
+        current = self.get_rule_definition(search_name, app=app, owner=owner)
+        diff_payload = self._build_rule_diff_payload(current, proposed_search, proposed_drilldown)
+        return {
+            "current": current,
+            **diff_payload,
+        }
+
+    def apply_rule_update(
+        self,
+        search_name: str,
+        proposed_search: str | None = None,
+        proposed_drilldown: str | None = None,
+        app: str = "",
+        owner: str = "",
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        """Guardrailed write: apply approved correlation/drilldown SPL updates to Splunk."""
+        if not approved:
+            raise ValueError("Explicit analyst approval (approved=true) is required before modifying a Splunk rule.")
+        current = self.get_rule_definition(search_name, app=app, owner=owner)
+        diff_payload = self._build_rule_diff_payload(current, proposed_search, proposed_drilldown)
+        if not diff_payload["has_changes"]:
+            raise ValueError("No changes detected between the current Splunk rule and proposed values.")
+        if proposed_search is not None and not proposed_search.strip():
+            raise ValueError("Correlation search SPL cannot be empty.")
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
+        resolved_app = str(current.get("app") or app or "SplunkEnterpriseSecuritySuite")
+        resolved_owner = str(current.get("owner") or owner or "nobody")
+        response = client.update_saved_search(
+            str(current.get("title") or search_name),
+            resolved_owner,
+            resolved_app,
+            diff_payload["updates"],
+        )
+        audit_id = self._record_write_audit(
+            action="update_saved_search",
+            target=f"{resolved_owner}/{resolved_app}/{current.get('title') or search_name}",
+            before={c["field"]: c["before"] for c in diff_payload["changes"]},
+            after={c["field"]: c["after"] for c in diff_payload["changes"]},
+            response=response,
+        )
+        return {
+            "ok": True,
+            "audit_id": audit_id,
+            "title": current.get("title") or search_name,
+            "app": resolved_app,
+            "owner": resolved_owner,
+            "changes": diff_payload["changes"],
+            "response": response,
+        }
 
     def list_recent_cves(self, tab: str = "priority", force_refresh: bool = False) -> dict[str, Any]:
         """Return cached CISA KEV / NVD emergent CVE feed rows."""
@@ -1887,6 +2176,38 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .sev-badge.LOW{background:#047857;color:#d1fae5}
 .tline.cve-block{display:block;margin:.2rem 0;line-height:1.45;white-space:pre-wrap;word-break:break-word}
 .tline.cve-block .ts{margin-right:.5rem}
+.assign-box{margin-top:.65rem;padding:.6rem .75rem;border:1px solid #1e3a5f;background:#0b1322;border-radius:8px}
+.assign-row{display:flex;gap:.45rem;align-items:end;flex-wrap:wrap;margin-top:.35rem}
+.assign-row>div{flex:1;min-width:110px}
+.assign-row input,.assign-row select{margin-top:.2rem}
+.rule-editor-card{margin-top:.85rem;border:1px solid #1e3a5f;background:#09111f;border-radius:10px;padding:.75rem .9rem}
+.rule-editor-card>summary{cursor:pointer;font-weight:700;color:#93c5fd;font-size:.9rem;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.rule-editor-card>summary::-webkit-details-marker{display:none}
+.rule-spl-area{width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.78rem;line-height:1.45;background:#050a14;color:#e2e8f0;border:1px solid #26354d;border-radius:8px;padding:.6rem .7rem;resize:vertical;min-height:4.5rem;white-space:pre;overflow-wrap:normal;overflow-x:auto;tab-size:2;box-sizing:border-box}
+.rule-spl-area:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 2px rgba(56,189,248,.18)}
+.diff-view{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.76rem;line-height:1.42;background:#050a14;border:1px solid #26354d;border-radius:8px;padding:.55rem .7rem;overflow:auto;max-height:18rem;margin:.35rem 0 .6rem}
+.diff-line{white-space:pre-wrap;word-break:break-word;padding:0 .35rem;border-radius:3px}
+.diff-add{background:rgba(16,185,129,.16);color:#6ee7b7}
+.diff-del{background:rgba(244,63,94,.16);color:#fda4af}
+.diff-hunk{color:#93c5fd;font-weight:600;margin-top:.2rem}
+.diff-ctx{color:#94a3b8}
+.approval-bar{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;margin-top:.65rem;padding:.55rem .7rem;border:1px solid #3f3f46;background:#0d1424;border-radius:8px}
+.approval-bar label{margin:0;display:flex;align-items:center;gap:.45rem;color:#fcd34d;font-size:.82rem;font-weight:600;cursor:pointer}
+.btn-approve{background:#059669;color:#ecfdf5;border:1px solid #10b981;font-weight:700}
+.btn-approve:disabled{background:#1f2937;color:#6b7280;border-color:#374151;cursor:not-allowed}
+.spl-modal-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.82);z-index:9999;display:flex;align-items:center;justify-content:center;padding:1rem}
+.spl-modal-backdrop[hidden]{display:none}
+.spl-modal{width:min(96vw,1440px);height:92vh;display:flex;flex-direction:column;background:#0b1220;border:1px solid #334155;border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,.6);overflow:hidden}
+.spl-modal-head{display:flex;align-items:center;justify-content:space-between;gap:.75rem;padding:.7rem 1rem;border-bottom:1px solid #1e293b;background:#0f172a}
+.spl-modal-body{flex:1;overflow:auto;padding:.9rem 1rem;display:flex;flex-direction:column;gap:.75rem}
+.spl-modal-grid{display:grid;grid-template-columns:1fr 1fr;gap:.85rem;flex:1;min-height:0}
+@media(max-width:980px){.spl-modal-grid{grid-template-columns:1fr}}
+.spl-modal-col{display:flex;flex-direction:column;gap:.4rem;min-height:0}
+.spl-modal-col textarea{flex:1;min-height:14rem}
+.spl-modal-foot{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;padding:.7rem 1rem;border-top:1px solid #1e293b;background:#0f172a}
+.status-msg{font-size:.78rem;margin-top:.35rem}
+.status-msg.ok{color:#6ee7b7}
+.status-msg.err{color:#fda4af}
 </style>
 </head>
 <body>
@@ -2019,6 +2340,38 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <div class="notable-list" id="notablesList"><span class="muted">— click Load —</span></div>
       <div id="notableContractBadge" class="muted" style="margin:.4rem 0"></div>
       <pre class="box" id="notableDetails">No notable selected.</pre>
+      <div class="assign-box" id="notableAssignBox" hidden>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem">
+          <strong style="font-size:.82rem;color:#93c5fd">Assign Notable (REST API)</strong>
+          <span class="muted" id="notableCurrentOwner" style="font-size:.74rem"></span>
+        </div>
+        <div class="assign-row">
+          <div>
+            <label for="assignOwnerInput" style="font-size:.73rem;margin:0">New owner</label>
+            <input id="assignOwnerInput" type="text" placeholder="username or unassigned">
+          </div>
+          <div style="max-width:130px">
+            <label for="assignStatusSelect" style="font-size:.73rem;margin:0">Status (opt)</label>
+            <select id="assignStatusSelect">
+              <option value="">Keep current</option>
+              <option value="2">In Progress</option>
+              <option value="3">Pending</option>
+              <option value="4">Resolved</option>
+              <option value="5">Closed</option>
+            </select>
+          </div>
+          <div style="flex:1.5;min-width:150px">
+            <label for="assignCommentInput" style="font-size:.73rem;margin:0">Comment (opt)</label>
+            <input id="assignCommentInput" type="text" placeholder="Assignment note...">
+          </div>
+          <button type="button" class="xs" id="assignNotableBtn" style="margin-bottom:2px">Assign</button>
+        </div>
+        <div class="status-msg" id="assignNotableStatus"></div>
+      </div>
+      <div class="btn-row" id="notableRuleActionRow" hidden style="margin-top:.4rem">
+        <button type="button" class="xs" id="openEditNotableFromTabBtn">Edit / Close Event…</button>
+        <button type="button" class="secondary xs" id="openRuleFromNotableBtn">Inspect / Tune Rule SPL…</button>
+      </div>
       <details id="sopPreviewWrap" hidden>
         <summary>Matching Advisory SOP preview</summary>
         <pre class="box" id="sopPreview"></pre>
@@ -2195,11 +2548,44 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <label>Closure note (copy/paste into ES Incident Review; not applied)</label>
       <pre class="box" id="closureNote"></pre>
       <div class="btn-row" style="margin-top:.35rem">
+        <button type="button" class="xs" id="openEditNotableBtn" hidden>Edit / Close Notable in Splunk…</button>
         <button type="button" class="secondary xs" id="copyClosureBtn">Copy closure note</button>
         <span class="muted" id="reportPathText" style="align-self:center"></span>
       </div>
       <label>Tuning recommendation</label>
       <pre class="box" id="tuningRec"></pre>
+      <details class="rule-editor-card" id="ruleEditorCard">
+        <summary>
+          <span>Rule Search &amp; Drilldown Editor (Guarded REST Update)</span>
+          <span class="muted" id="ruleEditorMeta" style="font-size:.75rem;font-weight:400">Load a rule to compare &amp; tune</span>
+        </summary>
+        <div style="margin-top:.65rem">
+          <div class="btn-row" style="margin-top:0;align-items:center;flex-wrap:wrap">
+            <input id="ruleNameInput" type="text" placeholder="Correlation search name (exact title)" style="flex:1;min-width:220px;margin:0">
+            <button type="button" class="xs" id="loadRuleBtn">Load Rule</button>
+            <button type="button" class="secondary xs" id="formatRuleSplBtn">Format SPL</button>
+            <button type="button" class="secondary xs" id="expandRuleModalBtn">Expand View</button>
+            <button type="button" class="secondary xs" id="previewRuleDiffBtn" disabled>Preview Diff</button>
+          </div>
+          <div class="muted" id="ruleEditorPath" style="font-size:.74rem;margin:.35rem 0"></div>
+          <label for="ruleSearchEdit" style="margin-top:.35rem">Correlation search SPL (<code>search</code>)</label>
+          <textarea id="ruleSearchEdit" class="rule-spl-area" spellcheck="false" placeholder="Load a correlation search from Splunk to view or edit..."></textarea>
+          <label for="ruleDrilldownEdit" style="margin-top:.55rem">Drilldown search SPL <span class="muted" id="ruleDrilldownModeLabel" style="font-weight:400"></span></label>
+          <textarea id="ruleDrilldownEdit" class="rule-spl-area" spellcheck="false" placeholder="Drilldown SPL (singular or first entry of plural drilldown_searches)..."></textarea>
+          <div id="ruleDiffContainer" hidden style="margin-top:.6rem">
+            <strong style="font-size:.82rem;color:#e2e8f0">Proposed Changes Diff (Current vs. Proposed)</strong>
+            <div id="ruleDiffBody"></div>
+          </div>
+          <div class="approval-bar" id="ruleApprovalBar" hidden>
+            <label>
+              <input type="checkbox" id="ruleApproveCheckbox">
+              <span>I have reviewed the diff above and approve modifying this Splunk saved search.</span>
+            </label>
+            <button type="button" class="btn-approve xs" id="applyRuleUpdateBtn" disabled>Approve &amp; Apply to Splunk</button>
+          </div>
+          <div class="status-msg" id="ruleEditorStatus"></div>
+        </div>
+      </details>
       <div class="compare-card" id="closureComparisonCard" hidden>
         <div class="compare-head">
           <h3 style="margin:0;color:#93c5fd">Prior Analyst Closure vs. Investigator</h3>
@@ -2864,6 +3250,23 @@ function renderAssessment(a, reportPath, submission) {
 
   const compCard = byId('closureComparisonCard');
   const notable = (submission && submission.type === 'notable' && submission.notable) ? submission.notable : null;
+  lastAssessmentContext = {
+    notable: notable,
+    assessment: a || null,
+    closureNote: String((a && a.closure_note) || '').trim(),
+  };
+  const editBtn = byId('openEditNotableBtn');
+  if (editBtn) {
+    const eid = notable ? (notable.event_id || notable.eventId || '') : '';
+    editBtn.hidden = !eid;
+  }
+  const activeRuleName = notable ? String(notable.search_name || notable.rule_name || notable.rule_title || '').trim() : '';
+  if (activeRuleName && byId('ruleNameInput')) {
+    byId('ruleNameInput').value = activeRuleName;
+    if (byId('ruleEditorMeta') && !loadedRuleDef) {
+      byId('ruleEditorMeta').textContent = 'Ready: ' + activeRuleName;
+    }
+  }
   const priorStatus = notable ? String(notable.status_label || notable.status || '').trim() : '';
   const priorDisp = notable ? String(notable.disposition_label || '').trim() : '';
   const priorOwner = notable ? String(notable.owner || '').trim() : '';
@@ -3128,7 +3531,22 @@ async function showNotable() {
     : 'No playbook.json yet; a conservative local playbook will be auto-generated from Turn-0 metadata on launch.';
   byId('stageNotable').disabled = false;
   byId('runNotable').disabled = false;
+  const eventId = row.event_id || row.eventId || '';
+  const assignBox = byId('notableAssignBox');
+  if (assignBox) {
+    assignBox.hidden = !eventId;
+    byId('notableCurrentOwner').textContent = 'Current owner: ' + (row.owner || 'unassigned');
+    byId('assignOwnerInput').value = '';
+    byId('assignCommentInput').value = '';
+    byId('assignStatusSelect').value = '';
+    byId('assignNotableStatus').textContent = '';
+    byId('assignNotableStatus').className = 'status-msg';
+  }
   const ruleName = row.search_name || row.rule_name || row.rule_title || '';
+  const ruleActionRow = byId('notableRuleActionRow');
+  if (ruleActionRow) {
+    ruleActionRow.hidden = !ruleName;
+  }
   if (ruleName) {
     const res = await fetch('/api/sop?rule=' + encodeURIComponent(ruleName));
     if (res.ok) {
@@ -3448,6 +3866,7 @@ async function initHealth() {
   try {
     const res = await fetch('/api/health');
     const h = await res.json();
+    currentSplunkUser = String(h.splunk_username || '').trim();
     const sel = byId('modelSelect');
     sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
     applyHealth(h);
@@ -3475,7 +3894,519 @@ byId('envSelect').onchange = async () => {
 };
 initHealth();
 loadHistory();
+// --- Notable Assignment & Guarded Rule Search/Drilldown Editor ---
+let loadedRuleDef = null;
+let lastRuleDiffHasChanges = false;
+
+function autoSizeSplArea(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  const maxPx = 420;
+  el.style.height = Math.min(Math.max(el.scrollHeight + 4, 72), maxPx) + 'px';
+}
+
+function formatSplPretty(spl) {
+  const src = String(spl || '').trim();
+  if (!src) return '';
+  let out = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    if (ch === '|' && !inSingle && !inDouble) {
+      out = out.replace(/[ \t]+$/, '');
+      if (out.length && !out.endsWith('\n')) out += '\n';
+      out += '| ';
+      while (i + 1 < src.length && (src[i + 1] === ' ' || src[i + 1] === '\t')) i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function setStatusMsg(el, text, kind) {
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'status-msg' + (kind ? ' ' + kind : '');
+}
+
+function renderDiffHtml(changes) {
+  if (!changes || !changes.length) {
+    return '<div class="muted" style="padding:.4rem 0">No differences detected between live Splunk rule and proposed SPL.</div>';
+  }
+  return changes.map(ch => {
+    const lines = (ch.diff || []).map(line => {
+      let cls = 'diff-ctx';
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) cls = 'diff-hunk';
+      else if (line.startsWith('+')) cls = 'diff-add';
+      else if (line.startsWith('-')) cls = 'diff-del';
+      return '<div class="diff-line ' + cls + '">' + escapeHtml(line) + '</div>';
+    }).join('');
+    return '<div style="margin-top:.4rem"><div class="muted" style="font-size:.76rem;font-weight:600">' +
+      escapeHtml(ch.label || ch.field) + ' <code>(' + escapeHtml(ch.field) + ')</code></div>' +
+      '<div class="diff-view">' + lines + '</div></div>';
+  }).join('');
+}
+
+function resetRuleApproval() {
+  lastRuleDiffHasChanges = false;
+  byId('ruleApproveCheckbox').checked = false;
+  byId('applyRuleUpdateBtn').disabled = true;
+  byId('splModalApproveCheckbox').checked = false;
+  byId('splModalApplyBtn').disabled = true;
+}
+
+function syncApprovalButtons() {
+  byId('applyRuleUpdateBtn').disabled = !(lastRuleDiffHasChanges && byId('ruleApproveCheckbox').checked);
+  byId('splModalApplyBtn').disabled = !(lastRuleDiffHasChanges && byId('splModalApproveCheckbox').checked);
+}
+
+async function handleAssignNotable() {
+  const idx = byId('notables').value;
+  const row = (idx !== '' && rows[idx]) ? rows[idx] : null;
+  const eventId = row ? (row.event_id || row.eventId || '') : '';
+  const owner = (byId('assignOwnerInput').value || '').trim();
+  const status = (byId('assignStatusSelect').value || '').trim();
+  const comment = (byId('assignCommentInput').value || '').trim();
+  const statusEl = byId('assignNotableStatus');
+  if (!eventId) { setStatusMsg(statusEl, 'Select a notable first.', 'err'); return; }
+  if (!owner) { setStatusMsg(statusEl, 'Enter a username (or "unassigned").', 'err'); return; }
+  byId('assignNotableBtn').disabled = true;
+  setStatusMsg(statusEl, 'Assigning notable via REST API...', '');
+  try {
+    const res = await fetch('/api/notables/assign', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({event_id: eventId, owner, status, comment}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Assignment failed');
+    row.owner = owner;
+    byId('notableCurrentOwner').textContent = 'Current owner: ' + owner;
+    byId('notableDetails').textContent = JSON.stringify(row, null, 2);
+    setStatusMsg(statusEl, 'Assigned to ' + owner + ' (audit ' + String(data.audit_id || '').slice(0, 8) + ').', 'ok');
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Assignment failed'), 'err');
+  } finally {
+    byId('assignNotableBtn').disabled = false;
+  }
+}
+
+async function loadRuleDefinition(explicitName) {
+  const name = String(explicitName || byId('ruleNameInput').value || '').trim();
+  const statusEl = byId('ruleEditorStatus');
+  if (!name) { setStatusMsg(statusEl, 'Enter a correlation search name first.', 'err'); return; }
+  byId('ruleNameInput').value = name;
+  byId('loadRuleBtn').disabled = true;
+  setStatusMsg(statusEl, 'Fetching live rule definition from Splunk...', '');
+  resetRuleApproval();
+  byId('ruleDiffContainer').hidden = true;
+  byId('ruleApprovalBar').hidden = true;
+  byId('splModalDiffContainer').hidden = true;
+  try {
+    const res = await fetch('/api/rules/definition?name=' + encodeURIComponent(name));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to load rule definition');
+    loadedRuleDef = data;
+    const metaText = data.owner + ' / ' + data.app + ' / ' + data.title;
+    byId('ruleEditorMeta').textContent = metaText;
+    byId('ruleEditorPath').textContent = 'Namespace: /servicesNS/' + data.owner + '/' + data.app + '/saved/searches/' + data.title + (data.updated ? ' · Updated: ' + data.updated : '');
+    const modeNote = data.drilldown_mode === 'plural' ? '(plural drilldown_searches[0])' : '(singular drilldown_search)';
+    byId('ruleDrilldownModeLabel').textContent = modeNote;
+    byId('splModalDdMode').textContent = modeNote;
+    byId('splModalMeta').textContent = metaText;
+    byId('ruleSearchEdit').value = data.search || '';
+    byId('ruleDrilldownEdit').value = data.effective_drilldown_search || '';
+    byId('splModalSearchEdit').value = data.search || '';
+    byId('splModalDrilldownEdit').value = data.effective_drilldown_search || '';
+    autoSizeSplArea(byId('ruleSearchEdit'));
+    autoSizeSplArea(byId('ruleDrilldownEdit'));
+    byId('previewRuleDiffBtn').disabled = false;
+    setStatusMsg(statusEl, 'Loaded live rule from Splunk. Edit SPL and click Preview Diff.', 'ok');
+  } catch (err) {
+    loadedRuleDef = null;
+    byId('previewRuleDiffBtn').disabled = true;
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to load rule definition'), 'err');
+  } finally {
+    byId('loadRuleBtn').disabled = false;
+  }
+}
+
+async function previewRuleDiff(fromModal) {
+  const statusEl = fromModal ? byId('splModalStatus') : byId('ruleEditorStatus');
+  if (!loadedRuleDef) { setStatusMsg(statusEl, 'Load a rule first.', 'err'); return; }
+  const proposedSearch = fromModal ? byId('splModalSearchEdit').value : byId('ruleSearchEdit').value;
+  const proposedDd = fromModal ? byId('splModalDrilldownEdit').value : byId('ruleDrilldownEdit').value;
+  byId('ruleSearchEdit').value = proposedSearch;
+  byId('ruleDrilldownEdit').value = proposedDd;
+  byId('splModalSearchEdit').value = proposedSearch;
+  byId('splModalDrilldownEdit').value = proposedDd;
+  setStatusMsg(statusEl, 'Computing diff against live Splunk rule...', '');
+  resetRuleApproval();
+  try {
+    const res = await fetch('/api/rules/diff', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        search_name: loadedRuleDef.title,
+        app: loadedRuleDef.app,
+        owner: loadedRuleDef.owner,
+        proposed_search: proposedSearch,
+        proposed_drilldown: proposedDd,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to compute diff');
+    const html = renderDiffHtml(data.changes || []);
+    byId('ruleDiffBody').innerHTML = html;
+    byId('splModalDiffBody').innerHTML = html;
+    byId('ruleDiffContainer').hidden = false;
+    byId('splModalDiffContainer').hidden = false;
+    lastRuleDiffHasChanges = Boolean(data.has_changes);
+    byId('ruleApprovalBar').hidden = !data.has_changes;
+    syncApprovalButtons();
+    setStatusMsg(
+      statusEl,
+      data.has_changes ? 'Diff ready. Check approval box to enable Apply.' : 'No changes detected.',
+      data.has_changes ? '' : 'ok'
+    );
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to compute diff'), 'err');
+  }
+}
+
+async function applyRuleUpdate(fromModal) {
+  const statusEl = fromModal ? byId('splModalStatus') : byId('ruleEditorStatus');
+  const approved = fromModal ? byId('splModalApproveCheckbox').checked : byId('ruleApproveCheckbox').checked;
+  if (!loadedRuleDef || !approved || !lastRuleDiffHasChanges) {
+    setStatusMsg(statusEl, 'Review the diff and check the approval box first.', 'err');
+    return;
+  }
+  const proposedSearch = byId('ruleSearchEdit').value;
+  const proposedDd = byId('ruleDrilldownEdit').value;
+  byId('applyRuleUpdateBtn').disabled = true;
+  byId('splModalApplyBtn').disabled = true;
+  setStatusMsg(statusEl, 'Applying approved update to Splunk REST...', '');
+  try {
+    const res = await fetch('/api/rules/update', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        search_name: loadedRuleDef.title,
+        app: loadedRuleDef.app,
+        owner: loadedRuleDef.owner,
+        proposed_search: proposedSearch,
+        proposed_drilldown: proposedDd,
+        approved: true,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update rule');
+    loadedRuleDef.search = proposedSearch;
+    loadedRuleDef.effective_drilldown_search = proposedDd;
+    resetRuleApproval();
+    byId('ruleApprovalBar').hidden = true;
+    setStatusMsg(statusEl, 'Updated in Splunk (audit ' + String(data.audit_id || '').slice(0, 8) + ').', 'ok');
+    setStatusMsg(byId('ruleEditorStatus'), 'Updated in Splunk (audit ' + String(data.audit_id || '').slice(0, 8) + ').', 'ok');
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to update rule'), 'err');
+    syncApprovalButtons();
+  }
+}
+
+function openSplExpandModal() {
+  byId('splModalSearchEdit').value = byId('ruleSearchEdit').value;
+  byId('splModalDrilldownEdit').value = byId('ruleDrilldownEdit').value;
+  byId('splModalStatus').textContent = '';
+  byId('splModalTitle').textContent = loadedRuleDef ? ('Expanded SPL Editor — ' + loadedRuleDef.title) : 'Expanded Rule SPL Editor';
+  byId('splExpandModal').hidden = false;
+}
+
+function closeSplExpandModal() {
+  if (byId('splExpandModal').hidden) return;
+  byId('ruleSearchEdit').value = byId('splModalSearchEdit').value;
+  byId('ruleDrilldownEdit').value = byId('splModalDrilldownEdit').value;
+  autoSizeSplArea(byId('ruleSearchEdit'));
+  autoSizeSplArea(byId('ruleDrilldownEdit'));
+  byId('splExpandModal').hidden = true;
+}
+
+byId('assignNotableBtn').onclick = handleAssignNotable;
+byId('openRuleFromNotableBtn').onclick = () => {
+  const idx = byId('notables').value;
+  const row = (idx !== '' && rows[idx]) ? rows[idx] : null;
+  const ruleName = row ? (row.search_name || row.rule_name || row.rule_title || '') : '';
+  byId('assessmentCard').style.display = 'block';
+  byId('ruleEditorCard').open = true;
+  if (ruleName) {
+    byId('ruleNameInput').value = ruleName;
+    loadRuleDefinition(ruleName);
+  }
+  byId('ruleEditorCard').scrollIntoView({behavior: 'smooth', block: 'center'});
+};
+byId('loadRuleBtn').onclick = () => loadRuleDefinition();
+byId('previewRuleDiffBtn').onclick = () => previewRuleDiff(false);
+byId('applyRuleUpdateBtn').onclick = () => applyRuleUpdate(false);
+byId('ruleApproveCheckbox').onchange = syncApprovalButtons;
+byId('formatRuleSplBtn').onclick = () => {
+  byId('ruleSearchEdit').value = formatSplPretty(byId('ruleSearchEdit').value);
+  byId('ruleDrilldownEdit').value = formatSplPretty(byId('ruleDrilldownEdit').value);
+  autoSizeSplArea(byId('ruleSearchEdit'));
+  autoSizeSplArea(byId('ruleDrilldownEdit'));
+};
+byId('expandRuleModalBtn').onclick = openSplExpandModal;
+byId('splModalCloseBtn').onclick = closeSplExpandModal;
+byId('splModalFormatBtn').onclick = () => {
+  byId('splModalSearchEdit').value = formatSplPretty(byId('splModalSearchEdit').value);
+  byId('splModalDrilldownEdit').value = formatSplPretty(byId('splModalDrilldownEdit').value);
+};
+byId('splModalDiffBtn').onclick = () => previewRuleDiff(true);
+byId('splModalApplyBtn').onclick = () => applyRuleUpdate(true);
+byId('splModalApproveCheckbox').onchange = syncApprovalButtons;
+byId('splExpandModal').onclick = ev => { if (ev.target === byId('splExpandModal')) closeSplExpandModal(); };
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') {
+    closeSplExpandModal();
+    closeEditNotableModal();
+  }
+});
+['ruleSearchEdit', 'ruleDrilldownEdit'].forEach(id => {
+  byId(id).addEventListener('input', () => {
+    autoSizeSplArea(byId(id));
+    resetRuleApproval();
+  });
+});
+['splModalSearchEdit', 'splModalDrilldownEdit'].forEach(id => {
+  byId(id).addEventListener('input', resetRuleApproval);
+});
+
+// --- Edit / Close Notable Modal (mirrors Splunk ES Edit Events) ---
+let currentSplunkUser = '';
+let lastAssessmentContext = {notable: null, assessment: null, closureNote: ''};
+let activeEditNotable = null;
+
+const STATUS_TO_CODE = {
+  'new': '1', 'in progress': '2', 'pending': '3', 'resolved': '4', 'closed': '5',
+  '1': '1', '2': '2', '3': '3', '4': '4', '5': '5',
+};
+const DISP_TO_CODE = {
+  'true positive - suspicious activity': 'disposition:1',
+  'benign positive - suspicious but expected': 'disposition:2',
+  'false positive - incorrect analytic logic': 'disposition:3',
+  'false positive - inaccurate data': 'disposition:4',
+  'other': 'disposition:5',
+  'undetermined': 'disposition:6',
+};
+
+function openEditNotableModal(notableRow, assessment, closureNote) {
+  if (!notableRow) return;
+  const eventId = notableRow.event_id || notableRow.eventId || '';
+  if (!eventId) return;
+  activeEditNotable = {row: notableRow, eventId, closureNote: String(closureNote || '').trim()};
+  const title = notableRow._display_title || notableRow.search_name || notableRow.rule_title || eventId;
+  byId('editNotableBanner').textContent = '1 event(s) selected — ' + title;
+  const recStatus = String((assessment && assessment.recommended_status) || notableRow.status_label || notableRow.status || '2').trim().toLowerCase();
+  byId('editNotableStatus').value = STATUS_TO_CODE[recStatus] || '2';
+  const curUrg = String(notableRow.urgency || 'medium').trim().toLowerCase();
+  byId('editNotableUrgency').value = ['informational','low','medium','high','critical'].includes(curUrg) ? curUrg : 'medium';
+  byId('editNotableOwner').value = String(notableRow.owner || '').trim();
+  const recDisp = String((assessment && assessment.recommended_disposition) || notableRow.disposition_label || 'undetermined').trim().toLowerCase();
+  byId('editNotableDisposition').value = recDisp.startsWith('disposition:') ? recDisp : (DISP_TO_CODE[recDisp] || 'disposition:6');
+  byId('editNotableComment').value = activeEditNotable.closureNote;
+  byId('editNotableUseGeneratedBtn').disabled = !activeEditNotable.closureNote;
+  setStatusMsg(byId('editNotableSaveStatus'), '', '');
+  byId('editNotableModal').hidden = false;
+}
+
+function closeEditNotableModal() {
+  byId('editNotableModal').hidden = true;
+}
+
+async function saveEditNotableModal() {
+  if (!activeEditNotable || !activeEditNotable.eventId) return;
+  const statusEl = byId('editNotableSaveStatus');
+  const payload = {
+    event_id: activeEditNotable.eventId,
+    status: byId('editNotableStatus').value,
+    urgency: byId('editNotableUrgency').value,
+    owner: byId('editNotableOwner').value.trim(),
+    disposition: byId('editNotableDisposition').value,
+    comment: byId('editNotableComment').value.trim(),
+  };
+  byId('editNotableSaveBtn').disabled = true;
+  setStatusMsg(statusEl, 'Saving changes to Splunk ES via REST API...', '');
+  try {
+    const res = await fetch('/api/notables/update', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update notable');
+    const row = activeEditNotable.row;
+    const statusLabel = byId('editNotableStatus').selectedOptions[0].textContent;
+    const dispLabel = byId('editNotableDisposition').selectedOptions[0].textContent;
+    row.status = payload.status;
+    row.status_label = statusLabel;
+    row.urgency = payload.urgency;
+    if (payload.owner) row.owner = payload.owner;
+    row.disposition_label = dispLabel;
+    if (payload.comment) row.comment = payload.comment;
+    setStatusMsg(statusEl, 'Saved to Splunk ES (' + statusLabel + ', audit ' + String(data.audit_id || '').slice(0, 8) + ').', 'ok');
+    if (byId('notables').value !== '' && rows[byId('notables').value]) {
+      byId('notableDetails').textContent = JSON.stringify(rows[byId('notables').value], null, 2);
+      byId('notableCurrentOwner').textContent = 'Current owner: ' + (row.owner || 'unassigned');
+    }
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to update notable'), 'err');
+  } finally {
+    byId('editNotableSaveBtn').disabled = false;
+  }
+}
+
+byId('openEditNotableBtn').onclick = () => {
+  openEditNotableModal(lastAssessmentContext.notable, lastAssessmentContext.assessment, lastAssessmentContext.closureNote);
+};
+byId('openEditNotableFromTabBtn').onclick = () => {
+  const idx = byId('notables').value;
+  const row = (idx !== '' && rows[idx]) ? rows[idx] : null;
+  if (!row) return;
+  const sameNotable = lastAssessmentContext.notable &&
+    (lastAssessmentContext.notable.event_id || lastAssessmentContext.notable.eventId) === (row.event_id || row.eventId);
+  openEditNotableModal(
+    row,
+    sameNotable ? lastAssessmentContext.assessment : null,
+    sameNotable ? lastAssessmentContext.closureNote : ''
+  );
+};
+byId('editNotableAssignMeBtn').onclick = () => {
+  if (currentSplunkUser) byId('editNotableOwner').value = currentSplunkUser;
+  else setStatusMsg(byId('editNotableSaveStatus'), 'No configured Splunk username found; enter your username manually.', '');
+};
+byId('editNotableUseGeneratedBtn').onclick = () => {
+  if (activeEditNotable && activeEditNotable.closureNote) {
+    byId('editNotableComment').value = activeEditNotable.closureNote;
+  }
+};
+byId('editNotableClearCommentBtn').onclick = () => {
+  byId('editNotableComment').value = '';
+};
+byId('editNotableSaveBtn').onclick = saveEditNotableModal;
+byId('editNotableCloseBtn').onclick = closeEditNotableModal;
+byId('editNotableCloseTopBtn').onclick = closeEditNotableModal;
+byId('editNotableModal').onclick = ev => { if (ev.target === byId('editNotableModal')) closeEditNotableModal(); };
 </script>
+<div class="spl-modal-backdrop" id="editNotableModal" hidden>
+  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="editNotableTitle" style="width:min(94vw,620px);height:auto;max-height:90vh">
+    <div class="spl-modal-head">
+      <strong id="editNotableTitle" style="color:#f8fafc;font-size:1.05rem">Edit Events</strong>
+      <button type="button" class="secondary xs" id="editNotableCloseTopBtn">×</button>
+    </div>
+    <div class="spl-modal-body" style="gap:.65rem">
+      <div class="muted" id="editNotableBanner" style="font-size:.82rem;padding:.45rem .65rem;background:#0f172a;border:1px solid #1e293b;border-radius:6px">1 event(s) selected.</div>
+      <div style="display:grid;grid-template-columns:120px 1fr;gap:.65rem .85rem;align-items:center">
+        <label for="editNotableStatus" style="margin:0;color:#cbd5e1;font-size:.86rem">Status</label>
+        <select id="editNotableStatus" style="margin:0">
+          <option value="1">New</option>
+          <option value="2">In Progress</option>
+          <option value="3">Pending</option>
+          <option value="4">Resolved</option>
+          <option value="5">Closed</option>
+        </select>
+        <label for="editNotableUrgency" style="margin:0;color:#cbd5e1;font-size:.86rem">Urgency</label>
+        <select id="editNotableUrgency" style="margin:0">
+          <option value="informational">Informational</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="critical">Critical</option>
+        </select>
+        <label for="editNotableOwner" style="margin:0;color:#cbd5e1;font-size:.86rem">Owner</label>
+        <div>
+          <input id="editNotableOwner" type="text" placeholder="username or unassigned" style="margin:0">
+          <button type="button" id="editNotableAssignMeBtn" style="background:none;border:none;color:#38bdf8;padding:.2rem 0 0;font-size:.78rem;cursor:pointer;text-decoration:none">Assign to me</button>
+        </div>
+        <label for="editNotableDisposition" style="margin:0;color:#cbd5e1;font-size:.86rem">Disposition</label>
+        <select id="editNotableDisposition" style="margin:0">
+          <option value="disposition:6">Undetermined</option>
+          <option value="disposition:1">True Positive - Suspicious Activity</option>
+          <option value="disposition:2">Benign Positive - Suspicious But Expected</option>
+          <option value="disposition:3">False Positive - Incorrect Analytic Logic</option>
+          <option value="disposition:4">False Positive - Inaccurate Data</option>
+          <option value="disposition:5">Other</option>
+        </select>
+        <label for="editNotableComment" style="margin:0;align-self:start;padding-top:.4rem;color:#cbd5e1;font-size:.86rem">Comment</label>
+        <div>
+          <textarea id="editNotableComment" class="rule-spl-area" rows="5" placeholder="Enter closure notes or modify the generated note..." style="white-space:pre-wrap;min-height:7.5rem;font-family:inherit;font-size:.82rem"></textarea>
+          <div class="btn-row" style="margin-top:.3rem;gap:.4rem">
+            <button type="button" class="secondary xs" id="editNotableUseGeneratedBtn">Use Generated Closure Note</button>
+            <button type="button" class="secondary xs" id="editNotableClearCommentBtn">Clear</button>
+          </div>
+        </div>
+      </div>
+      <div class="status-msg" id="editNotableSaveStatus"></div>
+    </div>
+    <div class="spl-modal-foot" style="justify-content:flex-end;gap:.55rem">
+      <button type="button" class="secondary xs" id="editNotableCloseBtn">Close</button>
+      <button type="button" class="xs" id="editNotableSaveBtn" style="background:#2563eb;border-color:#3b82f6;color:#fff;font-weight:600;padding:.45rem 1rem">Save Changes</button>
+    </div>
+  </div>
+</div>
+<div class="spl-modal-backdrop" id="splExpandModal" hidden>
+  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="splModalTitle">
+    <div class="spl-modal-head">
+      <div>
+        <strong id="splModalTitle" style="color:#e2e8f0;font-size:.95rem">Expanded Rule SPL Editor</strong>
+        <div class="muted" id="splModalMeta" style="font-size:.75rem"></div>
+      </div>
+      <div class="btn-row" style="margin:0">
+        <button type="button" class="secondary xs" id="splModalFormatBtn">Format SPL</button>
+        <button type="button" class="secondary xs" id="splModalDiffBtn">Preview Diff</button>
+        <button type="button" class="secondary xs" id="splModalCloseBtn">Close (Esc)</button>
+      </div>
+    </div>
+    <div class="spl-modal-body">
+      <div class="spl-modal-grid">
+        <div class="spl-modal-col">
+          <label for="splModalSearchEdit" style="margin:0">Correlation Search SPL (<code>search</code>)</label>
+          <textarea id="splModalSearchEdit" class="rule-spl-area" spellcheck="false"></textarea>
+        </div>
+        <div class="spl-modal-col">
+          <label for="splModalDrilldownEdit" style="margin:0">Drilldown Search SPL <span class="muted" id="splModalDdMode" style="font-weight:400"></span></label>
+          <textarea id="splModalDrilldownEdit" class="rule-spl-area" spellcheck="false"></textarea>
+        </div>
+      </div>
+      <div id="splModalDiffContainer" hidden>
+        <strong style="font-size:.82rem;color:#e2e8f0">Unified Diff (Current Splunk Value vs. Proposed)</strong>
+        <div id="splModalDiffBody"></div>
+      </div>
+    </div>
+    <div class="spl-modal-foot">
+      <label style="margin:0;display:flex;align-items:center;gap:.45rem;color:#fcd34d;font-size:.82rem;font-weight:600;cursor:pointer">
+        <input type="checkbox" id="splModalApproveCheckbox">
+        <span>I have reviewed the diff and approve modifying this Splunk saved search.</span>
+      </label>
+      <div style="display:flex;align-items:center;gap:.6rem">
+        <span class="status-msg" id="splModalStatus" style="margin:0"></span>
+        <button type="button" class="btn-approve xs" id="splModalApplyBtn" disabled>Approve &amp; Apply to Splunk</button>
+      </div>
+    </div>
+  </div>
+</div>
 </body>
 </html>
 """
@@ -3601,6 +4532,17 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
+            if path == "/api/rules/definition":
+                rule_name = query.get("name", [""])[0]
+                app = query.get("app", [""])[0]
+                owner = query.get("owner", [""])[0]
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.get_rule_definition(rule_name, app=app, owner=owner))
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
             if path == "/api/cves/recent":
                 tab = query.get("tab", ["priority"])[0]
                 refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
@@ -3720,6 +4662,70 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/notable-submissions":
                 job_id = self.app.stage_notable(payload)
                 self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
+                return
+            if path == "/api/notables/assign":
+                try:
+                    result = self.app.assign_notable(
+                        str((payload or {}).get("event_id") or ""),
+                        str((payload or {}).get("owner") or ""),
+                        status=str((payload or {}).get("status") or ""),
+                        comment=str((payload or {}).get("comment") or ""),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/notables/update":
+                body = payload or {}
+                try:
+                    result = self.app.update_notable(
+                        str(body.get("event_id") or ""),
+                        owner=body.get("owner"),
+                        status=body.get("status"),
+                        urgency=body.get("urgency"),
+                        disposition=body.get("disposition"),
+                        comment=body.get("comment"),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/rules/diff":
+                body = payload or {}
+                try:
+                    result = self.app.preview_rule_diff(
+                        str(body.get("search_name") or ""),
+                        proposed_search=body.get("proposed_search"),
+                        proposed_drilldown=body.get("proposed_drilldown"),
+                        app=str(body.get("app") or ""),
+                        owner=str(body.get("owner") or ""),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/rules/update":
+                body = payload or {}
+                try:
+                    result = self.app.apply_rule_update(
+                        str(body.get("search_name") or ""),
+                        proposed_search=body.get("proposed_search"),
+                        proposed_drilldown=body.get("proposed_drilldown"),
+                        app=str(body.get("app") or ""),
+                        owner=str(body.get("owner") or ""),
+                        approved=bool(body.get("approved") is True),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
             match_cve = re.fullmatch(r"/api/cves/([A-Za-z0-9-]+)/investigate", path)
             if match_cve:

@@ -429,6 +429,78 @@ class RdteSplunkClient:
             _print_live_search_rows(rows, elapsed)
         return SearchResult(name, spl, earliest, latest, rows)
 
+    def _post_splunkd(self, path: str, data: dict[str, str]) -> dict[str, Any]:
+        opener, csrf = self._ensure_session()
+        base = self.profile.base_url.rstrip("/")
+        clean_path = "/" + path.lstrip("/")
+        url = f"{base}/en-US/splunkd/__raw{clean_path}"
+        payload = {"output_mode": "json", **data}
+        try:
+            raw = self._open(
+                opener,
+                url,
+                data=payload,
+                headers={"X-Requested-With": "XMLHttpRequest", "X-Splunk-Form-Key": csrf},
+            ).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:400] if exc.fp else ""
+            raise SearchError(f"Lab Splunk POST {clean_path} failed with HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise SearchError(f"Lab Splunk POST {clean_path} failed: {exc.reason}") from exc
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": raw[:1000]}
+        return parsed if isinstance(parsed, dict) else {"result": parsed}
+
+    def assign_notable(
+        self,
+        event_id: str,
+        owner: str,
+        status: str | None = None,
+        comment: str = "",
+    ) -> dict[str, Any]:
+        return self.update_notable(event_id, owner=owner, status=status, comment=comment)
+
+    def update_notable(
+        self,
+        event_id: str,
+        *,
+        owner: str | None = None,
+        status: str | None = None,
+        urgency: str | None = None,
+        disposition: str | None = None,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        form = _build_notable_update_form(
+            event_id,
+            owner=owner,
+            status=status,
+            urgency=urgency,
+            disposition=disposition,
+            comment=comment,
+        )
+        response = self._post_splunkd("/services/notable_update", form)
+        if response.get("success") is False:
+            raise SearchError(str(response.get("message") or "Splunk notable_update returned success=false."))
+        return response
+
+    def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
+        return _fetch_saved_search_via_spl(self, search_name, app=app, owner=owner)
+
+    def update_saved_search(
+        self,
+        search_name: str,
+        owner: str,
+        app: str,
+        updates: dict[str, str],
+    ) -> dict[str, Any]:
+        clean_updates = _validate_saved_search_updates(updates)
+        ns_owner = urllib.parse.quote(owner.strip() or "nobody", safe="")
+        ns_app = urllib.parse.quote(app.strip() or "SplunkEnterpriseSecuritySuite", safe="")
+        ns_name = urllib.parse.quote(search_name.strip(), safe="")
+        return self._post_splunkd(f"/servicesNS/{ns_owner}/{ns_app}/saved/searches/{ns_name}", clean_updates)
+
 
 class SplunkClient:
     """Bounded, read-only bridge to the CAC-aware PowerShell Cloud ES REST client."""
@@ -547,6 +619,45 @@ class SplunkClient:
     @staticmethod
     def _quote(path: Path) -> str:
         return "'" + str(path).replace("'", "''") + "'"
+
+    def assign_notable(
+        self,
+        event_id: str,
+        owner: str,
+        status: str | None = None,
+        comment: str = "",
+    ) -> dict[str, Any]:
+        return self.update_notable(event_id, owner=owner, status=status, comment=comment)
+
+    def update_notable(
+        self,
+        event_id: str,
+        *,
+        owner: str | None = None,
+        status: str | None = None,
+        urgency: str | None = None,
+        disposition: str | None = None,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        raise SearchError(
+            "Direct notable updates via REST POST requires the Python Cloud ES transport "
+            "(SPLUNK_CLOUD_TOKEN or SPLUNK_CLOUD_USERNAME/PASSWORD) or Lab Splunk."
+        )
+
+    def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
+        return _fetch_saved_search_via_spl(self, search_name, app=app, owner=owner)
+
+    def update_saved_search(
+        self,
+        search_name: str,
+        owner: str,
+        app: str,
+        updates: dict[str, str],
+    ) -> dict[str, Any]:
+        raise SearchError(
+            "Direct saved-search updates via REST POST require the Python Cloud ES transport "
+            "(SPLUNK_CLOUD_TOKEN or SPLUNK_CLOUD_USERNAME/PASSWORD) or Lab Splunk."
+        )
 
 
 class CloudEsPythonClient:
@@ -682,6 +793,86 @@ class CloudEsPythonClient:
             _print_live_search_rows(rows, elapsed)
         return SearchResult(name, spl, earliest, latest, rows)
 
+    def _post_splunkd(self, path: str, data: dict[str, str]) -> dict[str, Any]:
+        base = self.profile.base_url.rstrip("/")
+        clean_path = "/" + path.lstrip("/")
+        url = f"{base}{clean_path}"
+        encoded = urllib.parse.urlencode({"output_mode": "json", **data}).encode("utf-8")
+        headers = {
+            **self._headers(),
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        }
+        request = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
+        handlers: list[urllib.request.BaseHandler] = []
+        if self.profile.base_url.lower().startswith("https://"):
+            ssl_ctx = ssl.create_default_context() if self.profile.verify_tls else ssl._create_unverified_context()
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+        opener = urllib.request.build_opener(*handlers)
+        try:
+            with opener.open(request, timeout=self.timeout) as response:
+                raw = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:400] if exc.fp else ""
+            raise SearchError(f"Cloud ES POST {clean_path} failed with HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise SearchError(f"Cloud ES POST {clean_path} failed: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise SearchError(f"Cloud ES POST {clean_path} timed out after {self.timeout}s.") from exc
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": raw[:1000]}
+        return parsed if isinstance(parsed, dict) else {"result": parsed}
+
+    def assign_notable(
+        self,
+        event_id: str,
+        owner: str,
+        status: str | None = None,
+        comment: str = "",
+    ) -> dict[str, Any]:
+        return self.update_notable(event_id, owner=owner, status=status, comment=comment)
+
+    def update_notable(
+        self,
+        event_id: str,
+        *,
+        owner: str | None = None,
+        status: str | None = None,
+        urgency: str | None = None,
+        disposition: str | None = None,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        form = _build_notable_update_form(
+            event_id,
+            owner=owner,
+            status=status,
+            urgency=urgency,
+            disposition=disposition,
+            comment=comment,
+        )
+        response = self._post_splunkd("/services/notable_update", form)
+        if response.get("success") is False:
+            raise SearchError(str(response.get("message") or "Splunk notable_update returned success=false."))
+        return response
+
+    def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
+        return _fetch_saved_search_via_spl(self, search_name, app=app, owner=owner)
+
+    def update_saved_search(
+        self,
+        search_name: str,
+        owner: str,
+        app: str,
+        updates: dict[str, str],
+    ) -> dict[str, Any]:
+        clean_updates = _validate_saved_search_updates(updates)
+        ns_owner = urllib.parse.quote(owner.strip() or "nobody", safe="")
+        ns_app = urllib.parse.quote(app.strip() or "SplunkEnterpriseSecuritySuite", safe="")
+        ns_name = urllib.parse.quote(search_name.strip(), safe="")
+        return self._post_splunkd(f"/servicesNS/{ns_owner}/{ns_app}/saved/searches/{ns_name}", clean_updates)
+
 
 def cloud_es_python_configured() -> bool:
     """True when the cross-platform Python Cloud ES transport has credentials."""
@@ -709,6 +900,194 @@ class LocalSplunkClient:
             "Splunk is not selected. Switch the Target dropdown to Lab Splunk "
             "(splunk-lab) or Enterprise Cloud ES (cloudes) before running Splunk searches."
         )
+
+    def assign_notable(
+        self,
+        event_id: str,
+        owner: str,
+        status: str | None = None,
+        comment: str = "",
+    ) -> dict[str, Any]:
+        raise SearchError("Assigning notables requires a connected Splunk environment (lab or cloud-es).")
+
+    def update_notable(
+        self,
+        event_id: str,
+        *,
+        owner: str | None = None,
+        status: str | None = None,
+        urgency: str | None = None,
+        disposition: str | None = None,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        raise SearchError("Updating notables requires a connected Splunk environment (lab or cloud-es).")
+
+    def get_saved_search(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
+        raise SearchError("Reading saved searches requires a connected Splunk environment (lab or cloud-es).")
+
+    def update_saved_search(
+        self,
+        search_name: str,
+        owner: str,
+        app: str,
+        updates: dict[str, str],
+    ) -> dict[str, Any]:
+        raise SearchError("Updating saved searches requires a connected Splunk environment (lab or cloud-es).")
+
+
+ALLOWED_SAVED_SEARCH_UPDATE_FIELDS = frozenset({
+    "search",
+    "action.notable.param.drilldown_search",
+    "action.notable.param.drilldown_searches",
+    "action.notable.param.drilldown_earliest_offset",
+    "action.notable.param.drilldown_latest_offset",
+})
+
+
+def _escape_spl_string(value: str) -> str:
+    return (value or "").replace("\\", "\\\\").replace('"', '\\"')
+
+
+NOTABLE_STATUS_MAP: dict[str, str] = {
+    "new": "1",
+    "in progress": "2",
+    "pending": "3",
+    "resolved": "4",
+    "closed": "5",
+}
+
+NOTABLE_DISPOSITION_MAP: dict[str, str] = {
+    "true positive - suspicious activity": "disposition:1",
+    "benign positive - suspicious but expected": "disposition:2",
+    "false positive - incorrect analytic logic": "disposition:3",
+    "false positive - inaccurate data": "disposition:4",
+    "other": "disposition:5",
+    "undetermined": "disposition:6",
+}
+
+VALID_NOTABLE_URGENCIES = frozenset({"informational", "low", "medium", "high", "critical"})
+
+
+def _normalize_notable_status(status: str) -> str:
+    raw = (status or "").strip()
+    if raw in {"1", "2", "3", "4", "5"}:
+        return raw
+    mapped = NOTABLE_STATUS_MAP.get(raw.lower())
+    if mapped:
+        return mapped
+    raise ValueError(f"Unsupported notable status '{raw}'. Use 1-5 or New/In Progress/Pending/Resolved/Closed.")
+
+
+def _normalize_notable_disposition(disposition: str) -> str:
+    raw = (disposition or "").strip()
+    if raw.lower().startswith("disposition:"):
+        return raw
+    mapped = NOTABLE_DISPOSITION_MAP.get(raw.lower())
+    if mapped:
+        return mapped
+    raise ValueError(f"Unsupported notable disposition '{raw}'.")
+
+
+def _build_notable_update_form(
+    event_id: str,
+    owner: str | None = None,
+    status: str | None = None,
+    urgency: str | None = None,
+    disposition: str | None = None,
+    comment: str | None = None,
+) -> dict[str, str]:
+    clean_event_id = (event_id or "").strip()
+    if not clean_event_id:
+        raise ValueError("event_id is required to update a notable.")
+    form: dict[str, str] = {"ruleUIDs": clean_event_id}
+    if owner is not None and owner.strip():
+        form["newOwner"] = owner.strip()
+    if status is not None and str(status).strip():
+        form["status"] = _normalize_notable_status(str(status))
+    if urgency is not None and str(urgency).strip():
+        clean_urgency = str(urgency).strip().lower()
+        if clean_urgency not in VALID_NOTABLE_URGENCIES:
+            raise ValueError(f"Unsupported notable urgency '{urgency}'.")
+        form["urgency"] = clean_urgency
+    if disposition is not None and str(disposition).strip():
+        form["disposition"] = _normalize_notable_disposition(str(disposition))
+    if comment is not None and str(comment).strip():
+        form["comment"] = str(comment).strip()
+    if len(form) == 1:
+        raise ValueError("At least one field (owner, status, urgency, disposition, or comment) must be provided.")
+    return form
+
+
+def _validate_saved_search_updates(updates: dict[str, str]) -> dict[str, str]:
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("At least one saved search field must be provided for update.")
+    cleaned: dict[str, str] = {}
+    for key, value in updates.items():
+        if key not in ALLOWED_SAVED_SEARCH_UPDATE_FIELDS:
+            raise ValueError(f"Field '{key}' is not permitted for saved-search update.")
+        text = "" if value is None else str(value)
+        if key == "search" and not text.strip():
+            raise ValueError("Correlation search SPL ('search') cannot be empty.")
+        cleaned[key] = text
+    return cleaned
+
+
+def _fetch_saved_search_via_spl(
+    client: SplunkClient | RdteSplunkClient | CloudEsPythonClient,
+    search_name: str,
+    app: str = "",
+    owner: str = "",
+) -> dict[str, Any]:
+    clean_name = (search_name or "").strip()
+    if not clean_name:
+        raise ValueError("search_name is required.")
+    filters = [f'title="{_escape_spl_string(clean_name)}"']
+    if app.strip():
+        filters.append(f'eai:acl.app="{_escape_spl_string(app.strip())}"')
+    if owner.strip():
+        filters.append(f'eai:acl.owner="{_escape_spl_string(owner.strip())}"')
+    where_clause = " AND ".join(filters)
+    spl = (
+        "| rest /servicesNS/-/-/saved/searches splunk_server=local "
+        f"| where {where_clause} "
+        "| table title eai:acl.app eai:acl.owner search "
+        "action.notable.param.drilldown_search action.notable.param.drilldown_searches "
+        "action.notable.param.drilldown_earliest_offset action.notable.param.drilldown_latest_offset "
+        "updated description disabled"
+    )
+    res = client.search("fetch-saved-search-definition", spl, "-1h", "now")
+    if not res.rows:
+        raise SearchError(f"Saved search '{clean_name}' was not found via Splunk REST.")
+    row = res.rows[0]
+    singular_dd = str(row.get("action.notable.param.drilldown_search") or "").strip()
+    raw_plural = str(row.get("action.notable.param.drilldown_searches") or "").strip()
+    plural_list: list[dict[str, Any]] = []
+    if raw_plural:
+        try:
+            parsed = json.loads(raw_plural)
+            if isinstance(parsed, list):
+                plural_list = [item for item in parsed if isinstance(item, dict)]
+        except json.JSONDecodeError:
+            plural_list = []
+    effective_dd = singular_dd
+    if not effective_dd and plural_list:
+        effective_dd = str(plural_list[0].get("search") or "").strip()
+    return {
+        "title": str(row.get("title") or clean_name),
+        "app": str(row.get("eai:acl.app") or app or "SplunkEnterpriseSecuritySuite"),
+        "owner": str(row.get("eai:acl.owner") or owner or "nobody"),
+        "search": str(row.get("search") or ""),
+        "drilldown_search": singular_dd,
+        "drilldown_searches_raw": raw_plural,
+        "drilldown_searches": plural_list,
+        "effective_drilldown_search": effective_dd,
+        "drilldown_earliest_offset": str(row.get("action.notable.param.drilldown_earliest_offset") or ""),
+        "drilldown_latest_offset": str(row.get("action.notable.param.drilldown_latest_offset") or ""),
+        "updated": str(row.get("updated") or ""),
+        "description": str(row.get("description") or ""),
+        "disabled": str(row.get("disabled") or ""),
+        "drilldown_mode": "plural" if (not singular_dd and plural_list) else "singular",
+    }
 
 
 def create_splunk_client(
