@@ -824,15 +824,8 @@ class InvestigationWebApp:
         return enriched
 
     def list_splunk_owners(self, force_refresh: bool = False) -> dict[str, Any]:
-        """Return cached assignable Splunk users from /services/authentication/users."""
-        default_owner = (
-            os.environ.get("SPLUNK_DEFAULT_OWNER")
-            or os.environ.get("SPLUNK_CLOUD_USERNAME")
-            or os.environ.get("SPLUNK_Lab_USERNAME")
-            or os.environ.get("SPLUNK_USER")
-            or self.profile.default_username
-            or ""
-        ).strip()
+        """Return cached assignable Splunk ES notable owners."""
+        default_owner = (os.environ.get("SPLUNK_DEFAULT_OWNER") or "justin swinney").strip()
         if not investigator.runner.splunk_connected(self.environment):
             return {"owners": [], "default_owner": default_owner}
         now = time.monotonic()
@@ -4382,17 +4375,23 @@ function _rebuildOwnerLookups(list) {
   if (dl) dl.innerHTML = opts.join('');
 }
 
+let defaultOwnerTarget = 'justin swinney';
+
 function ownerDisplayForUsername(username) {
   const key = String(username || '').trim().toLowerCase();
   if (!key) return '';
   if (splunkOwnerUserToLabel[key]) return splunkOwnerUserToLabel[key];
-  if (key === 'socjs') return 'justin swinney (socjs)';
+  // Match against realname or label too (e.g. "justin swinney")
+  const hit = splunkOwners.find(u =>
+    String(u.realname || '').trim().toLowerCase() === key ||
+    String(u.label || '').trim().toLowerCase() === key
+  );
+  if (hit) return String(hit.label || hit.username).trim();
   return String(username || '').trim();
 }
 
 function defaultOwnerDisplayValue() {
-  const me = currentSplunkUser || 'socjs';
-  return ownerDisplayForUsername(me);
+  return ownerDisplayForUsername(defaultOwnerTarget || 'justin swinney');
 }
 
 function resolveOwnerUsername(raw) {
@@ -4411,10 +4410,13 @@ async function loadSplunkOwners(force) {
     const res = await fetch('/api/splunk/owners' + (force ? '?refresh=1' : ''));
     if (!res.ok) return;
     const data = await res.json();
-    if (data.default_owner && !currentSplunkUser) currentSplunkUser = String(data.default_owner).trim();
+    if (data.default_owner) defaultOwnerTarget = String(data.default_owner).trim();
     _rebuildOwnerLookups(data.owners || []);
-    if (byId('assignOwnerInput') && !byId('assignOwnerInput').value.trim()) {
-      byId('assignOwnerInput').value = defaultOwnerDisplayValue();
+    if (byId('assignOwnerInput')) {
+      const cur = byId('assignOwnerInput').value.trim();
+      if (!cur || cur.toLowerCase() === 'socjs') {
+        byId('assignOwnerInput').value = defaultOwnerDisplayValue();
+      }
     }
   } catch (_) {}
 }

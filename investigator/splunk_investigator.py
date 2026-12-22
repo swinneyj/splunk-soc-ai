@@ -1102,26 +1102,26 @@ def _fetch_saved_search_via_spl(
     }
 
 
-def _fetch_assignable_users_via_spl(
-    client: SplunkClient | RdteSplunkClient | CloudEsPythonClient,
-) -> list[dict[str, str]]:
-    """Return assignable Splunk users as [{username, realname, label}] via REST."""
-    spl = (
-        "| rest /services/authentication/users splunk_server=local "
-        "| table title realname "
-        "| dedup title "
-        "| sort realname title"
-    )
-    res = client.search("fetch-assignable-users", spl, "-1h", "now")
+def _parse_owner_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
     users: list[dict[str, str]] = []
     seen: set[str] = set()
-    for row in res.rows:
-        username = str(row.get("title") or "").strip()
-        if not username or username in seen:
+    for row in rows:
+        username = str(
+            row.get("title")
+            or row.get("owner")
+            or row.get("name")
+            or row.get("value")
+            or ""
+        ).strip()
+        if not username or username.lower() == "unassigned" or username in seen:
             continue
         seen.add(username)
-        realname = str(row.get("realname") or "").strip()
-        label = f"{realname} ({username})" if realname and realname.lower() != username.lower() else username
+        realname = str(row.get("realname") or row.get("label") or "").strip()
+        label = (
+            f"{realname} ({username})"
+            if realname and realname.lower() != username.lower()
+            else (realname or username)
+        )
         users.append({
             "username": username,
             "realname": realname or username,
@@ -1129,6 +1129,59 @@ def _fetch_assignable_users_via_spl(
         })
     users.sort(key=lambda u: (u["realname"].lower(), u["username"].lower()))
     return users
+
+
+def _fetch_assignable_users_via_spl(
+    client: SplunkClient | RdteSplunkClient | CloudEsPythonClient,
+) -> list[dict[str, str]]:
+    """Return assignable Splunk ES notable owners as [{username, realname, label}].
+
+    Tries in order:
+      1. ``/services/notable_owners`` — the ES Incident Review endpoint (returns
+         all assignable users even without admin ``list_users`` capability).
+      2. ``/services/authentication/users`` — standard Splunk users list.
+      3. Distinct owners seen in recent ``notable`` events as a guaranteed fallback
+         when the API auth account can only see itself.
+    """
+    candidates = [
+        (
+            "fetch-es-notable-owners",
+            "| rest /services/notable_owners splunk_server=local | table title realname label name owner value",
+            "-1h",
+        ),
+        (
+            "fetch-assignable-users",
+            "| rest /services/authentication/users splunk_server=local | table title realname | dedup title | sort realname title",
+            "-1h",
+        ),
+    ]
+    best: list[dict[str, str]] = []
+    for search_name, spl, earliest in candidates:
+        try:
+            res = client.search(search_name, spl, earliest, "now")
+            parsed = _parse_owner_rows(res.rows)
+            if len(parsed) > len(best):
+                best = parsed
+            if len(best) > 1:
+                return best
+        except Exception:
+            continue
+    # Fallback: merge owners observed on recent notable events so non-admin API
+    # accounts still show the real SOC team instead of only themselves (e.g. socjs).
+    try:
+        res = client.search(
+            "fetch-recent-notable-owners",
+            '`notable` | search owner=* | stats count by owner | where owner!="" AND lower(owner)!="unassigned" | sort owner',
+            "-30d",
+            "now",
+        )
+        merged = {u["username"].lower(): u for u in best}
+        for u in _parse_owner_rows(res.rows):
+            merged.setdefault(u["username"].lower(), u)
+        best = sorted(merged.values(), key=lambda u: (u["realname"].lower(), u["username"].lower()))
+    except Exception:
+        pass
+    return best
 
 
 def create_splunk_client(
