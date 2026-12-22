@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import autonomous_investigator as investigator
+import cve_hunt
 
 MAX_METADATA_LENGTH = 1_000
 MAX_CONCURRENT_JOBS = 4
@@ -123,10 +124,22 @@ def available_models() -> list[dict[str, str]]:
     return models
 
 
+def _is_tool_model_entry(item: dict[str, str]) -> bool:
+    combined = f"{item.get('id', '')} {item.get('label', '')}".lower()
+    return any(tok in combined for tok in ("withtools", "with-tools", "with_tools", "with tools", "with tool"))
+
+
 def default_model_id(models: list[dict[str, str]] | None = None) -> str:
     items = models if models is not None else available_models()
-    if items and items[0]["id"] != "mock":
-        return items[0]["id"]
+    if items:
+        for preferred in ("gemini-4-neon", "neon"):
+            for item in items:
+                mid = item["id"].lower()
+                mlabel = item.get("label", "").lower()
+                if (mid == preferred or preferred in mid or preferred in mlabel) and not _is_tool_model_entry(item):
+                    return item["id"]
+        if items[0]["id"] != "mock":
+            return items[0]["id"]
     return DEFAULT_MODEL
 
 
@@ -186,6 +199,7 @@ class Job:
     job_id: str = ""
     submission: Submission | None = None
     notable: dict[str, Any] | None = None
+    cve_hunt: dict[str, Any] | None = None
     demo: bool = False
     model: str = DEFAULT_MODEL
     environment: str = "cloud-es"
@@ -248,6 +262,10 @@ class InvestigationWebApp:
         self.auto_triage_active_job_id = ""
         self._notables_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._contracts_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self.cve_cache = cve_hunt.CveFeedCache(
+            cache_path=self.workspace / "cve_feed_cache.json",
+            auto_start=False,
+        )
         self._bind_history_db()
         self._init_history_db()
         self._load_persisted_jobs()
@@ -316,15 +334,20 @@ class InvestigationWebApp:
             job = self.jobs.get(job_id)
             if not job:
                 return
-            submission = ({"type": "notable", "notable": job.notable} if job.notable else {
-                "type": "ad_hoc_evidence",
-                "source_name": job.submission.source_name if job.submission else "",
-                "evidence": job.submission.evidence if job.submission else "",
-                "earliest": job.submission.earliest if job.submission else "",
-                "latest": job.submission.latest if job.submission else "",
-                "host": job.submission.host if job.submission else "",
-                "user": job.submission.user if job.submission else "",
-            })
+            if job.cve_hunt:
+                submission = {"type": "cve_hunt", **job.cve_hunt}
+            elif job.notable:
+                submission = {"type": "notable", "notable": job.notable}
+            else:
+                submission = {
+                    "type": "ad_hoc_evidence",
+                    "source_name": job.submission.source_name if job.submission else "",
+                    "evidence": job.submission.evidence if job.submission else "",
+                    "earliest": job.submission.earliest if job.submission else "",
+                    "latest": job.submission.latest if job.submission else "",
+                    "host": job.submission.host if job.submission else "",
+                    "user": job.submission.user if job.submission else "",
+                }
             elapsed = job.persisted_elapsed_seconds
             if job.started_at is not None:
                 end = job.finished_at if job.finished_at is not None else time.monotonic()
@@ -410,7 +433,9 @@ class InvestigationWebApp:
             with self.lock:
                 if job_id in self.jobs:
                     continue
-            if submission.get("type") == "notable":
+            if submission.get("type") == "cve_hunt":
+                job = Job(job_id=job_id, cve_hunt=submission, model=model, environment=self.environment)
+            elif submission.get("type") == "notable":
                 job = Job(job_id=job_id, notable=submission.get("notable") or {}, model=model, environment=self.environment)
             else:
                 sub = Submission(submission.get("evidence", ""), submission.get("source_name", "pasted-evidence.log"),
@@ -491,6 +516,7 @@ class InvestigationWebApp:
         self._closed = True
         self._stop_event.set()
         self._auto_triage_wake.set()
+        self.cve_cache.stop()
         with self.lock:
             processes = [job.process for job in self.jobs.values() if job.process and job.process.poll() is None]
         for proc in processes:
@@ -773,6 +799,113 @@ class InvestigationWebApp:
             })
         self._notables_cache[status_key] = (now, enriched)
         return enriched
+
+    def list_recent_cves(self, tab: str = "priority", force_refresh: bool = False) -> dict[str, Any]:
+        """Return cached CISA KEV / NVD emergent CVE feed rows."""
+        return self.cve_cache.get_recent(tab=tab, force_refresh=force_refresh)
+
+    def lookup_cve(self, cve_id: str) -> dict[str, Any]:
+        """Look up a single CVE from cache or live NVD API 2.0."""
+        return self.cve_cache.lookup_cve(cve_id)
+
+    def investigate_cve(self, cve_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run the parallel 3-query Emergent CVE Hunt against the active Splunk target."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Emergent CVE Hunt requires a Splunk environment. "
+                "Switch Target to Splunk R or Splunk D."
+            )
+        product_keyword = str(payload.get("product_keyword") or "").strip()
+        version_range = str(payload.get("version_range") or "").strip()
+        uri_or_pattern = str(payload.get("uri_or_pattern") or "").strip()
+        lookback_days = int(payload.get("lookback_days") or 7)
+        model_name = str(payload.get("model") or DEFAULT_MODEL)
+        cve_meta = self.cve_cache.find_cve(cve_id)
+        is_os_cve = bool(payload.get("is_os_cve")) or bool((cve_meta or {}).get("is_os_cve"))
+        max_rows = int(investigator.GLOBAL_POLICY["execution_limits"]["max_rows_per_query"])
+
+        def _client_factory() -> Any:
+            return investigator.runner.create_splunk_client(self.environment, max_rows=max_rows)
+
+        result = cve_hunt.run_cve_investigation(
+            cve_id=cve_id,
+            product_keyword=product_keyword,
+            splunk_client_factory=_client_factory,
+            version_range=version_range,
+            uri_or_pattern=uri_or_pattern,
+            lookback_days=lookback_days,
+            is_os_cve=is_os_cve,
+            cve_meta=cve_meta,
+            model_name=model_name,
+        )
+        # Persist CVE Hunting run into web_recent_runs so it appears alongside Incident Review.
+        verdict = result.get("verdict") or {}
+        rpt = result.get("executive_report") or {}
+        meta = result.get("report_meta") or {}
+        queries = result.get("queries") or {}
+        log_lines: list[tuple[str, str]] = [
+            ("cmd", f'cve_hunt --cve {result.get("cve_id")} --keyword "{result.get("product_keyword")}" --lookback {lookback_days}d'),
+            ("banner", f'=== SPLUNK QUERY RESULTS ({result.get("elapsed_ms", 0)} ms) ==='),
+        ]
+        for label, qkey in (
+            ("Q1 Confirmed (tenable:sc:vuln)", "q1_confirmed"),
+            ("Q1b Plugin Coverage (tenable:sc:plugin)", "q1_plugins"),
+            ("Q2 Inventory Pivot (20811/22869/10107/22964)", "q2_inventory"),
+            ("Q3 Active Exploitation (citrix/f5_bigip/nix, 72h)", "q3_exploitation"),
+        ):
+            qobj = queries.get(qkey) or {}
+            if qobj:
+                status_txt = "skipped (OS CVE)" if qobj.get("skipped") else f'{qobj.get("count", 0)} rows'
+                log_lines.append(("highlight", f"{label}: {status_txt}"))
+                if qobj.get("spl"):
+                    log_lines.append(("spl", f'  SPL: {qobj["spl"]}'))
+        for qk, qerr in (result.get("query_errors") or {}).items():
+            log_lines.append(("error", f"Query error [{qk}]: {qerr}"))
+        if verdict.get("plugin_coverage_note"):
+            log_lines.append(("meta", f'Plugin Coverage: {verdict["plugin_coverage_note"]}'))
+        log_lines.append(("banner", "=== VERDICT & EXECUTIVE REPORT ==="))
+        log_lines.append(("meta", f'TokenVault redaction: {meta.get("redacted_token_count", 0)} tokens masked before LLM ({meta.get("provider", "deterministic")})'))
+        log_lines.append(("highlight", f'Verdict: {verdict.get("exposure_status", "")}'))
+        if rpt.get("executive_summary"):
+            log_lines.append(("row", f'Summary: {rpt["executive_summary"]}'))
+        for act in (rpt.get("prioritized_actions") or []):
+            log_lines.append(("meta", f"Next action: {act}"))
+
+        ts_now = _local_clock()
+        events = [
+            {"seq": idx, "ts": ts_now, "kind": kind, "text": text}
+            for idx, (kind, text) in enumerate(log_lines, start=1)
+        ]
+        job_id = str(uuid.uuid4())
+        cve_record = {
+            "cve_id": result.get("cve_id", cve_id),
+            "product_keyword": result.get("product_keyword", product_keyword),
+            "version_range": version_range,
+            "uri_or_pattern": uri_or_pattern,
+            "lookback_days": lookback_days,
+            "severity": verdict.get("severity", "LOW"),
+            "exposure_status": verdict.get("exposure_status", ""),
+            "result": result,
+        }
+        job = Job(
+            job_id=job_id,
+            cve_hunt=cve_record,
+            model=str(meta.get("provider") or model_name),
+            environment=self.environment,
+        )
+        job.state = "completed"
+        job.stage = str(verdict.get("exposure_status") or f"Completed {cve_record['cve_id']}")
+        job.progress_percent = 100
+        job.persisted_elapsed_seconds = round(float(result.get("elapsed_ms", 0)) / 1000.0, 1)
+        job.activity = [text for _, text in log_lines]
+        job.events = events
+        job.next_seq = len(events) + 1
+        job.output = json.dumps(result, indent=2)
+        with self.lock:
+            self._register_job_locked(job_id, job)
+        self._persist_job(job_id)
+        result["job_id"] = job_id
+        return result
 
     def stage_notable(self, notable: dict[str, Any]) -> str:
         if not investigator.runner.splunk_connected(self.environment):
@@ -1173,6 +1306,33 @@ class InvestigationWebApp:
         summaries: list[dict[str, Any]] = []
         for job_id in ids:
             status = self.job_status(job_id)
+            sub_type = status["submission"]["type"]
+            if sub_type == "cve_hunt":
+                workflow = "CVE Hunting"
+                alert_family = "CVE Hunting"
+                cve_sub = status["submission"]
+                label = f"{cve_sub.get('cve_id', 'CVE')} ({cve_sub.get('product_keyword', '')})"
+            elif sub_type == "notable":
+                workflow = "Incident Review"
+                alert_family = (
+                    status["submission"]["notable"].get("search_name")
+                    or status["submission"]["notable"].get("rule_name")
+                    or status["submission"]["notable"].get("rule_title")
+                    or "Notable"
+                )
+                label = (
+                    status["submission"]["notable"].get("rule_title")
+                    or status["submission"]["notable"].get("search_name")
+                    or status["submission"]["notable"].get("event_id")
+                )
+            elif sub_type == "threat_hunt":
+                workflow = "Threat Hunting"
+                alert_family = "Threat Hunting"
+                label = status["submission"].get("label") or "Threat Hunt"
+            else:
+                workflow = "Ad hoc evidence"
+                alert_family = "Ad hoc evidence"
+                label = status["submission"]["source_name"]
             summaries.append({
                 "id": status["id"],
                 "state": status["state"],
@@ -1184,23 +1344,11 @@ class InvestigationWebApp:
                 "archived": status["archived"],
                 "created_at": status["created_at"],
                 "elapsed_seconds": status["elapsed_seconds"],
-                "type": status["submission"]["type"],
+                "type": sub_type,
+                "workflow": workflow,
                 "environment": status["environment"],
-                "alert_family": (
-                    status["submission"]["notable"].get("search_name")
-                    or status["submission"]["notable"].get("rule_name")
-                    or status["submission"]["notable"].get("rule_title")
-                    or "Notable"
-                    if status["submission"]["type"] == "notable"
-                    else "Ad hoc evidence"
-                ),
-                "label": (
-                    status["submission"]["notable"].get("rule_title")
-                    or status["submission"]["notable"].get("search_name")
-                    or status["submission"]["notable"].get("event_id")
-                    if status["submission"]["type"] == "notable"
-                    else status["submission"]["source_name"]
-                ),
+                "alert_family": alert_family,
+                "label": label,
             })
         return summaries
 
@@ -1259,14 +1407,17 @@ class InvestigationWebApp:
                 "elapsed_seconds": elapsed,
                 "token_usage": job.token_usage,
                 "submission": (
-                    {"type": "notable", "notable": job.notable}
-                    if job.notable else {
-                        "type": "ad_hoc_evidence", "source_name": job.submission.source_name,
-                        "byte_count": len(job.submission.evidence.encode("utf-8")),
-                        "earliest": job.submission.earliest, "latest": job.submission.latest,
-                        "host": job.submission.host, "user": job.submission.user,
-                        "unredacted_local_copy_retained": bool(job.submission.local_evidence_path),
-                    }
+                    {"type": "cve_hunt", **job.cve_hunt}
+                    if job.cve_hunt else (
+                        {"type": "notable", "notable": job.notable}
+                        if job.notable else {
+                            "type": "ad_hoc_evidence", "source_name": job.submission.source_name,
+                            "byte_count": len(job.submission.evidence.encode("utf-8")),
+                            "earliest": job.submission.earliest, "latest": job.submission.latest,
+                            "host": job.submission.host, "user": job.submission.user,
+                            "unredacted_local_copy_retained": bool(job.submission.local_evidence_path),
+                        }
+                    )
                 ),
             }
 
@@ -1596,6 +1747,8 @@ header p{margin:.15rem 0 0;color:var(--muted);font-size:.85rem}
 .badge.warn{border-color:#92400e;color:#fde68a;background:rgba(120,53,15,.35)}
 .badge.ro{border-color:#0369a1;color:#7dd3fc;background:rgba(7,89,133,.35)}
 main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-columns:minmax(360px,460px) minmax(0,1fr);gap:1.25rem;align-items:start}
+main.cve-wide{max-width:1680px;grid-template-columns:minmax(680px,1.35fr) minmax(380px,1fr)}
+@media(max-width:1100px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:1rem;box-shadow:0 6px 24px rgba(0,0,0,.25)}
 .card h2{margin:0 0 .75rem;font-size:1rem;color:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
@@ -1686,6 +1839,54 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .pill.review{background:#334155;color:#e2e8f0}
 details{margin-top:.75rem}
 summary{cursor:pointer;color:var(--muted);font-size:.82rem}
+.cve-table-wrap{max-height:26rem;overflow:auto;border:1px solid var(--border);border-radius:6px;background:#0b1220;margin-top:.5rem}
+.cve-table{width:100%;border-collapse:collapse;font-size:.82rem}
+.cve-table th,.cve-table td{padding:.5rem .65rem;border-bottom:1px solid rgba(51,65,85,.5);text-align:left;vertical-align:top}
+.cve-table th{position:sticky;top:0;background:#111c2f;color:var(--muted);font-weight:700;cursor:pointer;user-select:none;white-space:nowrap}
+.cve-table td.cve-nowrap{white-space:nowrap}
+.cve-table tr:hover td{background:rgba(56,189,248,.08);cursor:pointer}
+.cve-search-row{display:flex;gap:.5rem;margin-top:.5rem;align-items:center}
+.cve-search-row input{flex:1;margin:0;width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.45rem .65rem;font:inherit;font-size:.82rem}
+.cve-search-row input:focus{outline:none;border-color:var(--accent)}
+.kev-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#7f1d1d;color:#fecaca}
+.os-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#78350f;color:#fde68a;margin-left:.25rem}
+.cvss-pill{display:inline-block;padding:.1rem .4rem;border-radius:999px;font-size:.66rem;font-weight:700;background:#1e293b;color:#e2e8f0}
+.cve-modal-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.75);display:flex;align-items:center;justify-content:center;z-index:1000;padding:1rem}
+.cve-modal-backdrop[hidden]{display:none}
+.cve-modal{background:#0f172a;border:1px solid var(--border);border-radius:10px;max-width:520px;width:100%;padding:1.1rem;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+.cve-modal input[type="number"]{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.45rem .65rem;font:inherit;font-size:.82rem}
+.cve-modal input[type="number"]:focus{outline:none;border-color:var(--accent)}
+.cve-modal h3{margin:0 0 .35rem;font-size:1rem}
+.cve-report{margin-top:.9rem;padding:1rem 1.1rem;border-radius:10px;border:1px solid var(--border);background:rgba(11,18,32,.92)}
+.cve-report.sev-CRITICAL{border-color:#e11d48;background:rgba(136,19,55,.14)}
+.cve-report.sev-HIGH{border-color:#d97706;background:rgba(120,53,15,.14)}
+.cve-report.sev-MEDIUM{border-color:#0284c7;background:rgba(12,74,110,.14)}
+.cve-report.sev-LOW{border-color:#059669;background:rgba(6,78,59,.14)}
+.cve-report-head{display:flex;justify-content:space-between;align-items:flex-start;gap:.75rem;flex-wrap:wrap;padding-bottom:.65rem;border-bottom:1px solid rgba(51,65,85,.55)}
+.cve-kpi-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.5rem;margin:.75rem 0}
+@media(max-width:720px){.cve-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.cve-kpi{background:rgba(15,23,42,.85);border:1px solid var(--border);border-radius:7px;padding:.5rem .65rem}
+.cve-kpi small{display:block;color:var(--muted);font-size:.66rem;text-transform:uppercase;letter-spacing:.04em;margin-bottom:.15rem}
+.cve-kpi strong{font-size:.86rem;color:#f8fafc;display:block;line-height:1.25}
+.cve-kpi span{display:block;font-size:.7rem;color:var(--muted)}
+.cve-section{margin-top:.75rem;padding-top:.65rem;border-top:1px solid rgba(51,65,85,.4)}
+.cve-section h4{margin:0 0 .3rem;font-size:.74rem;text-transform:uppercase;letter-spacing:.05em;color:#93c5fd}
+.cve-section p{margin:0;font-size:.82rem;line-height:1.5;color:#e2e8f0}
+.cve-section ul{margin:.25rem 0 0;padding-left:1.15rem;font-size:.81rem;line-height:1.45;color:#e2e8f0}
+.cve-section li{margin-bottom:.25rem}
+.cve-two-col{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-top:.75rem;padding-top:.65rem;border-top:1px solid rgba(51,65,85,.4)}
+.cve-two-col .cve-section{margin-top:0;padding-top:0;border-top:none}
+@media(max-width:720px){.cve-two-col{grid-template-columns:1fr}}
+.cve-accordion{margin-top:.55rem;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,.55);padding:.4rem .6rem}
+.cve-accordion>summary{cursor:pointer;font-size:.78rem;font-weight:600;color:#cbd5e1;user-select:none;padding:.15rem 0}
+.cve-accordion[open]>summary{margin-bottom:.4rem}
+.sev-badge{display:inline-block;padding:.12rem .48rem;border-radius:999px;font-size:.68rem;font-weight:700;letter-spacing:.04em;margin-right:.4rem}
+.sev-badge.CRITICAL{background:#be123c;color:#ffe4e6}
+.sev-badge.HIGH{background:#b45309;color:#fef3c7}
+.sev-badge.MEDIUM{background:#0369a1;color:#e0f2fe}
+.sev-badge.LOW{background:#047857;color:#d1fae5}
+.tline.cve-block{display:block;margin:.2rem 0;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+.tline.cve-block .ts{margin-right:.5rem}
 </style>
 </head>
 <body>
@@ -1713,6 +1914,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     <div class="tabs">
       <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
       <button class="tab" id="notableTab" type="button">Incident Review</button>
+      <button class="tab" id="cveTab" type="button">CVE Hunt</button>
       <button class="tab" id="historyTab" type="button">Recent runs</button>
       <button class="tab" id="redactTab" type="button">Redact Text</button>
     </div>
@@ -1724,9 +1926,9 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <div>
           <label for="thinkingEffort" style="margin-top:0">Thinking effort</label>
           <select id="thinkingEffort" title="Reasoning effort passed to supported gateways (auto-falls back if unsupported)">
-            <option value="default" selected>Gateway default</option>
+            <option value="default">Gateway default</option>
             <option value="low">Low (fast / fewer tokens)</option>
-            <option value="medium">Medium (balanced)</option>
+            <option value="medium" selected>Medium (balanced)</option>
             <option value="high">High (deep reasoning)</option>
           </select>
         </div>
@@ -1823,9 +2025,81 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       </details>
     </div>
 
+    <div id="cvePanel" hidden>
+      <p class="muted" style="margin-top:0;font-size:.8rem">Proactive Day-0 hunt from cached CISA KEV + NVD API 2.0 feeds. Runs Q1/Q2/Q3 in parallel (read-only) and redacts hosts/IPs before any LLM report call.</p>
+      <div class="btn-row" style="margin-top:0;align-items:center;flex-wrap:wrap">
+        <button id="cvePriorityTabBtn" type="button" class="xs">Priority (KEV)</button>
+        <button id="cveEmergingTabBtn" type="button" class="secondary xs">All Emerging (NVD)</button>
+        <button id="cveRefreshBtn" type="button" class="secondary xs">Refresh Feed</button>
+        <button id="cveManualBtn" type="button" class="secondary xs">Manual CVE...</button>
+      </div>
+      <div class="cve-search-row">
+        <input id="cveSearchInput" type="text" placeholder="Search CVE number (e.g. 125632 or 2026-125632) or product keyword...">
+        <button id="cveSearchClear" type="button" class="secondary xs">Clear</button>
+      </div>
+      <div class="muted" id="cveFeedStatus" style="font-size:.73rem;margin-top:.35rem">Click a tab or Refresh Feed to load CVEs.</div>
+      <details id="cveListAccordion" class="cve-accordion" open>
+        <summary id="cveListAccordionLabel">CVE List (click to collapse / expand)</summary>
+        <div class="cve-table-wrap" style="margin-top:.2rem">
+          <table class="cve-table">
+            <thead>
+              <tr>
+                <th data-sort="cve_id">CVE ID</th>
+                <th data-sort="impact_summary">Impact Summary</th>
+                <th data-sort="score">KEV / CVSS</th>
+                <th data-sort="published">Published</th>
+              </tr>
+            </thead>
+            <tbody id="cveTableBody">
+              <tr><td colspan="4" class="muted">No CVEs loaded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <div id="cveResultArea"></div>
+    </div>
+
+    <div id="cveModalBackdrop" class="cve-modal-backdrop" hidden>
+      <div class="cve-modal">
+        <h3 id="cveModalTitle">Confirm CVE Hunt Parameters</h3>
+        <p class="muted" id="cveModalSummary" style="margin:0 0 .65rem;font-size:.79rem"></p>
+        <div id="cveModalOsWarn" class="muted" hidden style="padding:.45rem .6rem;border:1px solid #d97706;border-radius:6px;background:rgba(120,53,15,.22);color:#fde68a;font-size:.77rem;margin-bottom:.6rem">
+          OS / Kernel CVE detected — Q2 software inventory pivot (plugin 20811/22869) will be skipped automatically to avoid matching every host.
+        </div>
+        <label for="cveModalId">CVE ID</label>
+        <input id="cveModalId" type="text" placeholder="CVE-2026-12345">
+        <label for="cveModalKeyword">Product keyword (required for Q2 pivot)</label>
+        <input id="cveModalKeyword" type="text" placeholder="e.g. tomcat, openssl, nodejs">
+        <div class="row">
+          <div>
+            <label for="cveModalVersion">Affected version range (optional)</label>
+            <input id="cveModalVersion" type="text" placeholder="e.g. < 9.0.125">
+          </div>
+          <div>
+            <label for="cveModalDays">Lookback days (Q1/Q2)</label>
+            <input id="cveModalDays" type="number" min="1" max="30" value="7">
+          </div>
+        </div>
+        <label for="cveModalUri">Optional exploit URI / indicator pattern (Q3, last 72h)</label>
+        <input id="cveModalUri" type="text" placeholder="e.g. /manager/html (leave blank for CVE ID only)">
+        <div id="cveModalError" hidden style="margin-top:.55rem;padding:.45rem .6rem;border:1px solid #e11d48;border-radius:6px;background:rgba(136,19,55,.25);color:#fecdd3;font-size:.79rem"></div>
+        <div class="btn-row" style="margin-top:.85rem;justify-content:flex-end">
+          <button id="cveModalCancel" type="button" class="secondary">Cancel</button>
+          <button id="cveModalRun" type="button">Run Investigation</button>
+        </div>
+      </div>
+    </div>
+
     <div id="historyPanel" hidden>
       <div class="btn-row" style="margin-top:0;margin-bottom:.45rem;align-items:center">
         <button id="refreshHistory" type="button" class="secondary xs">Refresh list</button>
+        <select id="historyWorkflowFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
+          <option value="all" selected>All workflows</option>
+          <option value="Incident Review">Incident Review</option>
+          <option value="CVE Hunting">CVE Hunting</option>
+          <option value="Threat Hunting">Threat Hunting</option>
+          <option value="Ad hoc evidence">Ad hoc evidence</option>
+        </select>
         <select id="historyFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
           <option value="all" selected>All runs</option>
           <option value="auto">Auto-triaged</option>
@@ -1990,16 +2264,376 @@ const tokenUsageText = byId('tokenUsageText');
 const contextWindowText = byId('contextWindowText');
 
 function setActiveTab(tab) {
-  ['evidence', 'notable', 'history', 'redact'].forEach(name => {
+  ['evidence', 'notable', 'cve', 'history', 'redact'].forEach(name => {
     byId(name + 'Tab').classList.toggle('active', name === tab);
     byId(name + 'Panel').hidden = name !== tab;
   });
+  const mainEl = document.querySelector('main');
+  if (mainEl) mainEl.classList.toggle('cve-wide', tab === 'cve');
   if (tab === 'history') loadHistory();
+  if (tab === 'cve' && !cveLoadedOnce) loadCveFeed('priority', false);
 }
 byId('evidenceTab').onclick = () => setActiveTab('evidence');
 byId('notableTab').onclick = () => setActiveTab('notable');
+byId('cveTab').onclick = () => setActiveTab('cve');
 byId('historyTab').onclick = () => setActiveTab('history');
 byId('redactTab').onclick = () => setActiveTab('redact');
+
+let cveCurrentTab = 'priority';
+let cveLoadedOnce = false;
+let cveRowsCache = [];
+let cveSortKey = 'published';
+let cveSortAsc = false;
+let cveModalIsOs = false;
+let cveFilterQuery = '';
+
+function escHtml(val) {
+  return String(val == null ? '' : val)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function renderCveTable() {
+  const tbody = byId('cveTableBody');
+  const q = (cveFilterQuery || '').trim().toLowerCase();
+  const filtered = q
+    ? cveRowsCache.filter(r => {
+        const hay = [r.cve_id, r.impact_summary, r.vendor, r.product, r.suggested_keyword]
+          .map(x => String(x || '').toLowerCase()).join(' ');
+        return hay.includes(q);
+      })
+    : cveRowsCache;
+  if (!filtered.length) {
+    const rawQ = (cveFilterQuery || '').trim().toUpperCase();
+    const curYear = String(new Date().getUTCFullYear());
+    const normCve = /^\d{4}-\d{4,}$/.test(rawQ)
+      ? ('CVE-' + rawQ)
+      : (/^CVE-\d{4}-\d{4,}$/.test(rawQ)
+        ? rawQ
+        : (/^\d{4,}$/.test(rawQ) ? ('CVE-' + curYear + '-' + rawQ) : ''));
+    if (normCve) {
+      tbody.innerHTML = '<tr><td colspan="4" class="muted">'
+        + escHtml(normCve) + ' is not in this cached tab. '
+        + '<button type="button" class="xs" id="cveLookupBtn">Lookup ' + escHtml(normCve) + ' live in NVD</button> '
+        + '<button type="button" class="secondary xs" id="cveManualDirectBtn">Hunt manually</button>'
+        + '</td></tr>';
+      const lbtn = byId('cveLookupBtn');
+      if (lbtn) lbtn.onclick = () => lookupCveLive(normCve);
+      const mbtn = byId('cveManualDirectBtn');
+      if (mbtn) mbtn.onclick = () => openCveModal({cve_id: normCve});
+      return;
+    }
+    tbody.innerHTML = q
+      ? '<tr><td colspan="4" class="muted">No cached CVEs match "' + escHtml(cveFilterQuery.trim()) + '". Use Manual CVE... to hunt it directly.</td></tr>'
+      : '<tr><td colspan="4" class="muted">No CVEs in cache for this tab. Try Refresh Feed or Manual CVE.</td></tr>';
+    return;
+  }
+  const rows = [...filtered].sort((a, b) => {
+    if (cveSortKey === 'score') {
+      const av = (a.is_kev ? 100 : 0) + (Number(a.cvss_score) || 0);
+      const bv = (b.is_kev ? 100 : 0) + (Number(b.cvss_score) || 0);
+      return cveSortAsc ? av - bv : bv - av;
+    }
+    const av = String(a[cveSortKey] || '');
+    const bv = String(b[cveSortKey] || '');
+    return cveSortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+  });
+  tbody.innerHTML = rows.map(r => {
+    const badges = [
+      r.is_kev ? '<span class="kev-pill">KEV</span>' : '',
+      r.cvss_score != null ? '<span class="cvss-pill">CVSS ' + escHtml(r.cvss_score) + '</span>' : '',
+      r.is_os_cve ? '<span class="os-pill">OS</span>' : '',
+    ].filter(Boolean).join(' ');
+    const pub = String(r.published || '').slice(0, 10);
+    return '<tr data-cve="' + escHtml(r.cve_id) + '">'
+      + '<td class="cve-nowrap"><strong>' + escHtml(r.cve_id) + '</strong></td>'
+      + '<td>' + escHtml(r.impact_summary) + '</td>'
+      + '<td class="cve-nowrap">' + (badges || '—') + '</td>'
+      + '<td class="cve-nowrap">' + escHtml(pub) + '</td>'
+      + '</tr>';
+  }).join('');
+  tbody.querySelectorAll('tr[data-cve]').forEach(tr => {
+    tr.onclick = () => {
+      const item = cveRowsCache.find(x => x.cve_id === tr.dataset.cve);
+      openCveModal(item || {cve_id: tr.dataset.cve});
+    };
+  });
+}
+
+async function lookupCveLive(cveId) {
+  byId('cveFeedStatus').textContent = 'Looking up ' + cveId + ' live in NVD...';
+  try {
+    const res = await fetch('/api/cves/lookup?cve_id=' + encodeURIComponent(cveId));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'CVE lookup failed');
+    openCveModal(data);
+    byId('cveFeedStatus').textContent = 'Loaded ' + cveId + ' from NVD.';
+  } catch (err) {
+    byId('cveFeedStatus').textContent = 'Live lookup: ' + err.message + ' — you can still hunt it with Manual CVE.';
+    openCveModal({cve_id: cveId});
+  }
+}
+
+function formatRefreshTimestamp(isoStr) {
+  if (!isoStr) return 'not yet';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 19).replace('T', ' ') + ' UTC';
+  const utc = d.toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+  try {
+    const est = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hour12: false, timeZoneName: 'short',
+    }).format(d);
+    return utc + ' (' + est + ')';
+  } catch (_) {
+    return utc;
+  }
+}
+
+async function loadCveFeed(tab, force) {
+  cveCurrentTab = tab || cveCurrentTab;
+  byId('cvePriorityTabBtn').classList.toggle('secondary', cveCurrentTab !== 'priority');
+  byId('cveEmergingTabBtn').classList.toggle('secondary', cveCurrentTab !== 'emerging');
+  byId('cveFeedStatus').textContent = force ? 'Refreshing CISA KEV + NVD feeds...' : 'Loading cached CVEs...';
+  try {
+    const res = await fetch('/api/cves/recent?tab=' + encodeURIComponent(cveCurrentTab) + (force ? '&refresh=1' : ''));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to load CVE feed');
+    cveLoadedOnce = true;
+    cveRowsCache = data.cves || [];
+    const ts = formatRefreshTimestamp(data.last_refreshed);
+    let msg = 'Showing ' + cveRowsCache.length + ' CVEs (KEV: ' + (data.priority_count || 0) + ', NVD: ' + (data.emerging_count || 0) + ') · Last refresh: ' + ts;
+    if (data.last_error) msg += ' · Note: ' + data.last_error;
+    byId('cveFeedStatus').textContent = msg;
+    const accLabel = byId('cveListAccordionLabel');
+    if (accLabel) {
+      accLabel.textContent = (cveCurrentTab === 'priority' ? 'Priority (KEV)' : 'All Emerging (NVD)') + ' — ' + cveRowsCache.length + ' CVEs (click to toggle)';
+    }
+    renderCveTable();
+  } catch (err) {
+    byId('cveFeedStatus').textContent = 'Error: ' + err.message;
+  }
+}
+
+function openCveModal(item) {
+  const isManual = !item || !item.cve_id;
+  cveModalIsOs = Boolean(item && item.is_os_cve);
+  byId('cveModalTitle').textContent = isManual ? 'Manual Emergent CVE Hunt' : ('Confirm Hunt: ' + item.cve_id);
+  byId('cveModalSummary').textContent = isManual
+    ? 'Enter a CVE ID and product keyword to run Q1/Q2/Q3 against Splunk.'
+    : (item.impact_summary || '');
+  byId('cveModalId').value = item && item.cve_id ? item.cve_id : '';
+  byId('cveModalId').disabled = !isManual;
+  byId('cveModalKeyword').value = item && item.suggested_keyword ? item.suggested_keyword : '';
+  byId('cveModalVersion').value = item && item.affected_versions ? item.affected_versions : '';
+  byId('cveModalUri').value = '';
+  byId('cveModalOsWarn').hidden = !cveModalIsOs;
+  const errBox = byId('cveModalError');
+  if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+  byId('cveModalKeyword').style.borderColor = '';
+  byId('cveModalId').style.borderColor = '';
+  byId('cveModalBackdrop').hidden = false;
+}
+
+function formatDurationMs(ms) {
+  const secs = Math.round((Number(ms) || 0) / 1000);
+  if (secs < 60) return secs + 's';
+  return Math.floor(secs / 60) + 'm ' + String(secs % 60).padStart(2, '0') + 's';
+}
+
+function renderCveResult(data) {
+  const v = data.verdict || {};
+  const s = v.stats || {};
+  const rpt = data.executive_report || {};
+  const meta = data.report_meta || {};
+  const errs = data.query_errors || {};
+  const errKeys = Object.keys(errs);
+  const sev = v.severity || 'LOW';
+  const versions = (v.version_summary || []).map(row =>
+    '<tr><td class="cve-nowrap"><code>' + escHtml(row.detected_version) + '</code></td>'
+    + '<td class="cve-nowrap">' + escHtml(row.host_count) + '</td>'
+    + '<td class="cve-nowrap">' + escHtml(String(row.classification || '').replace(/_/g, ' ')) + '</td>'
+    + '<td>' + escHtml((row.sample_hosts || row.sample_ips || []).slice(0, 3).join(', ')) + '</td></tr>'
+  ).join('');
+  const steps = (rpt.remediation_steps || []).map(x => '<li>' + escHtml(x) + '</li>').join('');
+  const actions = (rpt.prioritized_actions || []).map(x => '<li>' + escHtml(x) + '</li>').join('');
+  byId('cveResultArea').innerHTML =
+    '<div class="cve-report sev-' + escHtml(sev) + '">'
+    + '<div class="cve-report-head">'
+    + '<div><span class="sev-badge ' + escHtml(sev) + '">' + escHtml(sev) + '</span>'
+    + '<strong style="font-size:.95rem">' + escHtml(data.cve_id) + '</strong>'
+    + '<div class="muted" style="font-size:.8rem;margin-top:.15rem">' + escHtml(v.exposure_status || '') + '</div></div>'
+    + '<span class="pill review">' + escHtml(formatDurationMs(data.elapsed_ms)) + ' · ' + escHtml(meta.redacted_token_count || 0) + ' tokens redacted</span>'
+    + '</div>'
+    + '<div class="cve-kpi-grid">'
+    + '<div class="cve-kpi"><small>Q1 Confirmed</small><strong>' + escHtml(s.q1_hits || 0) + ' hits</strong><span>' + escHtml(s.q1_unique_hosts || 0) + ' hosts</span></div>'
+    + '<div class="cve-kpi"><small>Tenable Plugins</small><strong>' + escHtml(s.q1_plugins_count || 0) + '</strong><span>in sc:plugin</span></div>'
+    + '<div class="cve-kpi"><small>Q2 Inventory</small><strong>' + escHtml(s.q2_hits || 0) + ' hits</strong><span>' + escHtml(s.q2_unique_hosts || 0) + ' hosts</span></div>'
+    + '<div class="cve-kpi"><small>Q3 Active (72h)</small><strong>' + escHtml(s.q3_hits || 0) + ' hits</strong><span>WAF/IPS/nix</span></div>'
+    + '<div class="cve-kpi"><small>Needs Verify</small><strong>' + escHtml(s.q2_needs_verification || 0) + '</strong><span>hosts</span></div>'
+    + '</div>'
+    + (v.plugin_coverage_note ? '<div class="muted" style="font-size:.78rem;padding:.4rem .6rem;background:rgba(15,23,42,.65);border-radius:6px;border:1px solid rgba(51,65,85,.45)"><strong>Plugin Coverage:</strong> ' + escHtml(v.plugin_coverage_note) + '</div>' : '')
+    + (errKeys.length ? '<div class="muted" style="color:#fb7185;font-size:.76rem;margin-top:.45rem">Query errors: ' + escHtml(JSON.stringify(errs)) + '</div>' : '')
+    + '<div class="cve-two-col">'
+    + '<div class="cve-section"><h4>Executive Summary</h4><p>' + escHtml(rpt.executive_summary || '') + '</p></div>'
+    + '<div class="cve-section"><h4>Business Impact</h4><p>' + escHtml(rpt.business_impact || '') + '</p></div>'
+    + '</div>'
+    + '<div class="cve-section"><h4>Exposed Assets</h4><p>' + escHtml(rpt.exposed_assets_summary || '') + '</p></div>'
+    + (versions ? '<div class="cve-section"><h4>Version Breakdown</h4><div class="cve-table-wrap" style="max-height:11rem;margin-top:.35rem"><table class="cve-table"><thead><tr><th>Version</th><th>Hosts</th><th>Status</th><th>Sample Hosts</th></tr></thead><tbody>' + versions + '</tbody></table></div></div>' : '')
+    + (steps ? '<div class="cve-section"><h4>Remediation Steps</h4><ul>' + steps + '</ul></div>' : '')
+    + (actions ? '<div class="cve-section"><h4>Recommended Next Actions</h4><ul>' + actions + '</ul></div>' : '')
+    + '</div>';
+}
+
+byId('cvePriorityTabBtn').onclick = () => loadCveFeed('priority', false);
+byId('cveEmergingTabBtn').onclick = () => loadCveFeed('emerging', false);
+byId('cveRefreshBtn').onclick = () => loadCveFeed(cveCurrentTab, true);
+function normalizeCveInput(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  const yr = String(new Date().getUTCFullYear());
+  if (/^\d{4}-\d{4,}$/.test(s)) return 'CVE-' + s;
+  if (/^CVE-\d{4}-\d{4,}$/.test(s)) return s;
+  if (/^\d{4,}$/.test(s)) return 'CVE-' + yr + '-' + s;
+  return s;
+}
+
+byId('cveManualBtn').onclick = () => {
+  const prefill = normalizeCveInput(byId('cveSearchInput').value || '');
+  openCveModal(/^CVE-\d{4}-\d{4,}$/.test(prefill) ? {cve_id: prefill} : null);
+};
+byId('cveSearchInput').addEventListener('input', e => {
+  cveFilterQuery = e.target.value || '';
+  renderCveTable();
+});
+byId('cveSearchClear').onclick = () => {
+  cveFilterQuery = '';
+  byId('cveSearchInput').value = '';
+  renderCveTable();
+};
+byId('cveModalCancel').onclick = () => { byId('cveModalBackdrop').hidden = true; };
+document.querySelectorAll('#cvePanel th[data-sort]').forEach(th => {
+  th.onclick = () => {
+    const k = th.dataset.sort;
+    if (cveSortKey === k) cveSortAsc = !cveSortAsc;
+    else { cveSortKey = k; cveSortAsc = false; }
+    renderCveTable();
+  };
+});
+function cveConsoleLine(kind, text) {
+  const term = byId('activity');
+  if (!term) return;
+  const now = new Date();
+  const ts = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
+  const div = document.createElement('div');
+  div.className = 'tline cve-block ' + (kind || 'meta');
+  div.innerHTML = '<span class="ts">' + ts + '</span>' + escHtml(text);
+  term.appendChild(div);
+  term.scrollTop = term.scrollHeight;
+}
+
+function setCveConsoleState(state, stageText, modeText, pct, live) {
+  const pill = byId('statePill');
+  if (pill) {
+    pill.textContent = state.toUpperCase();
+    pill.className = 'pill ' + (state === 'running' ? 'running' : state === 'completed' ? 'completed' : state === 'failed' ? 'failed' : 'review');
+  }
+  const st = byId('stage'); if (st) st.textContent = stageText;
+  const sm = byId('streamMode'); if (sm) sm.textContent = modeText;
+  const br = byId('bar'); if (br) br.style.width = (pct || 0) + '%';
+  const dot = byId('liveDot'); if (dot) dot.classList.toggle('live', Boolean(live));
+}
+
+byId('cveModalRun').onclick = async () => {
+  const cveId = normalizeCveInput(byId('cveModalId').value || '');
+  const keyword = (byId('cveModalKeyword').value || '').trim();
+  const versionRange = (byId('cveModalVersion').value || '').trim();
+  const uriPattern = (byId('cveModalUri').value || '').trim();
+  const lookbackDays = Number(byId('cveModalDays').value) || 7;
+  const errBox = byId('cveModalError');
+  byId('cveModalKeyword').style.borderColor = '';
+  byId('cveModalId').style.borderColor = '';
+  if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+  if (!cveId || !keyword) {
+    const missing = !cveId ? 'CVE ID' : 'Product keyword (e.g. samba, tomcat, openssl)';
+    if (errBox) {
+      errBox.textContent = 'Please enter ' + missing + ' before running.';
+      errBox.hidden = false;
+    }
+    const focusEl = !cveId ? byId('cveModalId') : byId('cveModalKeyword');
+    focusEl.style.borderColor = '#e11d48';
+    focusEl.focus();
+    return;
+  }
+  byId('cveModalRun').disabled = true;
+  byId('cveResultArea').innerHTML = '<div class="cve-report" style="margin-top:.6rem"><strong>Running parallel Splunk queries</strong> (Q1, tenable:sc:plugin, Q2, Q3) for ' + escHtml(cveId) + '...</div>';
+  byId('cveModalBackdrop').hidden = true;
+  const acc = byId('cveListAccordion');
+  if (acc) acc.open = false;
+  byId('cveResultArea').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+
+  const term = byId('activity');
+  if (term) term.innerHTML = '';
+  const startedMs = Date.now();
+  if (byId('elapsedEl')) byId('elapsedEl').textContent = '00:00';
+  const timerId = setInterval(() => {
+    const secs = Math.floor((Date.now() - startedMs) / 1000);
+    const el = byId('elapsedEl');
+    if (el) el.textContent = String(Math.floor(secs / 60)).padStart(2, '0') + ':' + String(secs % 60).padStart(2, '0');
+  }, 500);
+  setCveConsoleState('running', 'Hunting ' + cveId + ' (' + keyword + ') — Q1, plugin check, Q2, Q3 in parallel...', 'CVE Hunt', 25, true);
+  cveConsoleLine('cmd', 'cve_hunt --cve ' + cveId + ' --keyword "' + keyword + '" --lookback ' + lookbackDays + 'd' + (uriPattern ? ' --uri "' + uriPattern + '"' : ''));
+  cveConsoleLine('meta', 'Dispatching 4 read-only Splunk REST searches (jobs/export) in parallel:');
+  cveConsoleLine('spl', '  [Q1 Confirmed]   index=tenable sourcetype=tenable:sc:vuln state=open cve="*' + cveId.toLowerCase() + '*"');
+  cveConsoleLine('spl', '  [Q1b Plugins]    index=tenable sourcetype=tenable:sc:plugin cve="*' + cveId.toLowerCase() + '*"');
+  cveConsoleLine('spl', cveModalIsOs ? '  [Q2 Inventory]   skipped (OS / kernel CVE)' : ('  [Q2 Inventory]   index=tenable pluginID IN (20811, 22869, 10107, 22964) "' + keyword + '"'));
+  cveConsoleLine('spl', '  [Q3 Exploits]    index IN (citrix, f5_bigip, nix) ' + (uriPattern ? ('("' + cveId + '" OR "' + uriPattern + '")') : ('"' + cveId + '"')) + ' (72h)');
+  cveConsoleLine('meta', 'Waiting for Splunk REST export responses...');
+  try {
+    const res = await fetch('/api/cves/' + encodeURIComponent(cveId) + '/investigate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        product_keyword: keyword,
+        version_range: versionRange,
+        uri_or_pattern: uriPattern,
+        lookback_days: lookbackDays,
+        is_os_cve: cveModalIsOs,
+        model: byId('modelSelect').value || 'mock',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Investigation failed');
+    renderCveResult(data);
+    const q = data.queries || {};
+    const v = data.verdict || {};
+    const s = v.stats || {};
+    const meta = data.report_meta || {};
+    const rpt = data.executive_report || {};
+    cveConsoleLine('banner', '=== SPLUNK QUERY RESULTS (' + data.elapsed_ms + ' ms) ===');
+    [['Q1 Confirmed (tenable:sc:vuln)', q.q1_confirmed], ['Q1b Plugin Coverage (tenable:sc:plugin)', q.q1_plugins], ['Q2 Inventory Pivot (20811/22869/10107/22964)', q.q2_inventory], ['Q3 Active Exploitation (citrix/f5_bigip/nix, 72h)', q.q3_exploitation]].forEach(([label, obj]) => {
+      if (!obj) return;
+      cveConsoleLine('highlight', label + ': ' + (obj.skipped ? 'skipped (OS CVE)' : ((obj.count || 0) + ' rows')));
+      if (obj.spl) cveConsoleLine('spl', '  SPL: ' + obj.spl);
+    });
+    Object.entries(data.query_errors || {}).forEach(([k, msg]) => cveConsoleLine('error', 'Query error [' + k + ']: ' + msg));
+    if (v.plugin_coverage_note) cveConsoleLine('meta', 'Plugin Coverage: ' + v.plugin_coverage_note);
+    cveConsoleLine('banner', '=== VERDICT & EXECUTIVE REPORT ===');
+    cveConsoleLine('meta', 'TokenVault redaction: ' + (meta.redacted_token_count || 0) + ' tokens masked before LLM (' + (meta.provider || 'deterministic') + ')');
+    cveConsoleLine(v.severity === 'CRITICAL' ? 'error' : 'highlight', 'Verdict: ' + (v.exposure_status || ''));
+    if (rpt.executive_summary) cveConsoleLine('row', 'Summary: ' + rpt.executive_summary);
+    (rpt.prioritized_actions || []).forEach(a => cveConsoleLine('meta', 'Next action: ' + a));
+    if (byId('result')) byId('result').textContent = JSON.stringify(data, null, 2);
+    setCveConsoleState('completed', v.exposure_status || ('Completed ' + cveId), 'Done', 100, false);
+  } catch (err) {
+    byId('cveResultArea').innerHTML = '<div class="cve-report sev-CRITICAL"><strong>Error:</strong> ' + escHtml(err.message) + '</div>';
+    cveConsoleLine('error', 'CVE Hunt failed: ' + err.message);
+    setCveConsoleState('failed', 'CVE Hunt failed: ' + err.message, 'Error', 100, false);
+  } finally {
+    clearInterval(timerId);
+    byId('cveModalRun').disabled = false;
+  }
+};
 
 byId('redactBtn').onclick = async () => {
   const raw = byId('redactInput').value || '';
@@ -2561,10 +3195,12 @@ async function loadHistory() {
   if (prevFam && famCounts[prevFam]) famSel.value = prevFam;
 
   const list = byId('historyList');
+  const workflowVal = (byId('historyWorkflowFilter') && byId('historyWorkflowFilter').value) || 'all';
   const filterVal = (byId('historyFilter') && byId('historyFilter').value) || 'all';
   const archiveVal = (byId('historyArchiveFilter') && byId('historyArchiveFilter').value) || 'active';
   const familyVal = famSel.value || '';
   const visibleJobs = allJobs.filter(j => {
+    if (workflowVal !== 'all' && (j.workflow || 'Ad hoc evidence') !== workflowVal) return false;
     if (filterVal === 'auto' && !j.auto_triaged) return false;
     if (filterVal === 'manual' && j.auto_triaged) return false;
     if (archiveVal === 'active' && j.archived) return false;
@@ -2613,6 +3249,9 @@ async function loadHistory() {
       clearTerminal();
       jobId = id;
       renderStatus(d);
+      if (d.submission && d.submission.type === 'cve_hunt' && d.submission.result) {
+        renderCveResult(d.submission.result);
+      }
       if (d.state === 'running') connectStream(id);
     };
   });
@@ -2653,6 +3292,7 @@ async function loadHistory() {
   });
 }
 byId('refreshHistory').onclick = loadHistory;
+byId('historyWorkflowFilter').onchange = loadHistory;
 byId('historyFilter').onchange = loadHistory;
 byId('historyArchiveFilter').onchange = loadHistory;
 byId('historyFamilyFilter').onchange = loadHistory;
@@ -2731,20 +3371,38 @@ byId('autoTriageMaxHr').onchange = saveAutoTriage;
 loadAutoTriage();
 setInterval(() => { if (byId('autoTriageToggle').checked) loadAutoTriage(); }, 15000);
 
+function pickPreferredModel(models, targetToken, avoidTools, fallbackId) {
+  const list = models || [];
+  const norm = s => String(s || '').toLowerCase();
+  const isToolModel = m => {
+    const id = norm(m.id);
+    const label = norm(m.label);
+    return id.includes('withtools') || id.includes('with-tools') || id.includes('with_tools')
+      || label.includes('with tools') || label.includes('withtools') || label.includes('with tool');
+  };
+  const exact = list.find(m => norm(m.id) === norm(targetToken));
+  if (exact && (!avoidTools || !isToolModel(exact))) return exact.id;
+  const match = list.find(m => norm(m.id).includes(norm(targetToken)) && (!avoidTools || !isToolModel(m)));
+  if (match) return match.id;
+  const labelMatch = list.find(m => norm(m.label).includes(norm(targetToken)) && (!avoidTools || !isToolModel(m)));
+  if (labelMatch) return labelMatch.id;
+  return fallbackId;
+}
+
 function applyHealth(h) {
   const sel = byId('modelSelect');
-  if (sel && !(sel.options && sel.options.length)) {
-    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
-  } else if (sel && (!sel.options || !sel.options.length) && h.models) {
-    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
-  }
   if (sel && h.models && sel.options.length === 0) {
-    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
+    const defaultReasoning = pickPreferredModel(h.models, 'gemini-4-neon', true, '')
+      || pickPreferredModel(h.models, 'neon', true, '')
+      || h.default_model;
+    sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === defaultReasoning ? ' selected' : '') + '>' + m.label + '</option>').join('');
+    if (defaultReasoning) sel.value = defaultReasoning;
   }
   const cSel = byId('conclusionModelSelect');
   if (cSel && h.models && cSel.options.length <= 1) {
-    cSel.innerHTML = '<option value="" selected>Same as reasoning</option>' +
-      (h.models || []).map(m => '<option value="' + m.id + '">' + m.label + '</option>').join('');
+    const defaultConclusion = pickPreferredModel(h.models, 'hydrogen', true, '');
+    cSel.innerHTML = '<option value=""' + (!defaultConclusion ? ' selected' : '') + '>Same as reasoning</option>' +
+      (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === defaultConclusion ? ' selected' : '') + '>' + m.label + '</option>').join('');
   }
   const envSel = byId('envSelect');
   const current = (h.environment && h.environment.id) || '';
@@ -2943,6 +3601,20 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
+            if path == "/api/cves/recent":
+                tab = query.get("tab", ["priority"])[0]
+                refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+                self.send_json(HTTPStatus.OK, self.app.list_recent_cves(tab=tab, force_refresh=refresh))
+                return
+            if path == "/api/cves/lookup":
+                cve_id = query.get("cve_id", [""])[0]
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.lookup_cve(cve_id))
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except KeyError as exc:
+                    self.send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
             if path == "/api/submissions":
                 self.send_json(HTTPStatus.OK, {"jobs": self.app.list_jobs()})
                 return
@@ -3049,6 +3721,10 @@ class Handler(BaseHTTPRequestHandler):
                 job_id = self.app.stage_notable(payload)
                 self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
                 return
+            match_cve = re.fullmatch(r"/api/cves/([A-Za-z0-9-]+)/investigate", path)
+            if match_cve:
+                self.send_json(HTTPStatus.OK, self.app.investigate_cve(match_cve.group(1), payload or {}))
+                return
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
         except (KeyError, ValueError, json.JSONDecodeError) as exc:
             self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -3065,6 +3741,7 @@ def main() -> int:
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535.")
     Handler.app = InvestigationWebApp(Path(__file__).parent, args.environment)
+    Handler.app.cve_cache.start_background_refresh()
     server = ReuseThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Splunk Evidence Investigator [{args.environment}]: http://{args.host}:{args.port}", flush=True)
     try:

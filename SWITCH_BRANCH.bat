@@ -27,6 +27,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "elseif ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $branches.Count) { $target = $branches[[int]$choice - 1] } " ^
   "else { Write-Host 'Invalid selection.' -ForegroundColor Red; exit 1 }; " ^
   "Write-Host ('Switching to ' + $target + '...') -ForegroundColor Cyan; " ^
+  "$dirty = git status --porcelain --untracked-files=no; " ^
+  "if ($dirty) { " ^
+  "  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'; " ^
+  "  $msg = ('auto-stash before switching from ' + $current + ' to ' + $target + ' (' + $stamp + ')'); " ^
+  "  Write-Host ('Local changes detected - auto-stashing: ' + $msg) -ForegroundColor Yellow; " ^
+  "  git stash push -m $msg; " ^
+  "  if ($LASTEXITCODE -ne 0) { Write-Host 'Auto-stash failed.' -ForegroundColor Red; exit $LASTEXITCODE }; " ^
+  "  Write-Host 'Saved! Use \"git stash list\" / \"git stash pop\" later if you need them back.' -ForegroundColor DarkYellow; " ^
+  "}; " ^
   "git checkout -B $target ('origin/' + $target); " ^
   "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
 if errorlevel 1 (
