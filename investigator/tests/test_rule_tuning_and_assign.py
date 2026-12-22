@@ -267,7 +267,8 @@ class TestTuningAndRuleEditor(unittest.TestCase):
                     tuning_recommendation="None required given low rule volume.",
                 )
                 self.assertEqual(no_tune["target"], "none")
-                self.assertEqual(no_tune["proposed_search"], "index=nix sudo")
+                self.assertEqual(no_tune["proposed_search"], "")
+                self.assertEqual(no_tune["proposed_drilldown"], "")
 
                 captured_prompts: list[str] = []
 
@@ -294,7 +295,7 @@ class TestTuningAndRuleEditor(unittest.TestCase):
                 self.assertEqual(tuned["target"], "correlation")
                 self.assertIn("sat-01.corp.internal", tuned["proposed_search"])
                 self.assertIn("alice.admin", tuned["proposed_search"])
-                self.assertEqual(tuned["proposed_drilldown"], "index=nix host=$host$")
+                self.assertEqual(tuned["proposed_drilldown"], "")
                 # Verify raw identifiers never hit the LLM prompt
                 self.assertNotIn("sat-01.corp.internal", captured_prompts[0])
                 self.assertNotIn("alice.admin", captured_prompts[0])

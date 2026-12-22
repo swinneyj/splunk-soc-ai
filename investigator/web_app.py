@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1094,8 +1094,8 @@ class InvestigationWebApp:
             return {
                 "target": "none",
                 "rationale": rec_text or "No tuning suggested.",
-                "proposed_search": current_search,
-                "proposed_drilldown": current_drilldown,
+                "proposed_search": "",
+                "proposed_drilldown": "",
                 "source": "heuristic",
             }
 
@@ -1111,22 +1111,28 @@ class InvestigationWebApp:
                 elif api_gateway_configured() and explicit in {"", "api_gateway"}:
                     cfg = ApiGatewayConfig.from_env()
                     if model and model != "mock":
-                        cfg.model = model
+                        cfg = replace(cfg, model=model)
                     active_provider = ApiGatewayProvider(cfg)
                 elif api_key_configured() and explicit in {"", "gemini"}:
                     cfg = GeminiConfig.from_env()
                     if model and model != "mock":
-                        cfg.model = model
+                        cfg = replace(cfg, model=model)
                     active_provider = GeminiProvider(cfg)
-            except Exception:
-                active_provider = None
+            except Exception as exc:
+                return {
+                    "target": "none",
+                    "rationale": f"Could not initialize model for tuning suggestion: {exc}",
+                    "proposed_search": "",
+                    "proposed_drilldown": "",
+                    "source": "error",
+                }
 
         if active_provider is None:
             return {
                 "target": "none",
-                "rationale": rec_text or "No tuning suggested (configure a live LLM model to auto-generate SPL edits).",
-                "proposed_search": current_search,
-                "proposed_drilldown": current_drilldown,
+                "rationale": rec_text or "No tuning suggested.",
+                "proposed_search": "",
+                "proposed_drilldown": "",
                 "source": "offline",
             }
 
@@ -1178,12 +1184,18 @@ class InvestigationWebApp:
             rationale = vault.restore(str(raw_resp.get("rationale") or "").strip())
             raw_ps = vault.restore(str(raw_resp.get("proposed_search") or "").strip())
             raw_pd = vault.restore(str(raw_resp.get("proposed_drilldown") or "").strip())
-            proposed_search = raw_ps if (target in {"correlation", "both"} and raw_ps) else current_search
-            proposed_dd = raw_pd if (target in {"drilldown", "both"} and raw_pd) else current_drilldown
-            if proposed_search == current_search and proposed_dd == current_drilldown:
+            proposed_search = raw_ps if (target in {"correlation", "both"} and raw_ps and raw_ps != current_search) else ""
+            proposed_dd = raw_pd if (target in {"drilldown", "both"} and raw_pd and raw_pd != current_drilldown) else ""
+            if not proposed_search and not proposed_dd:
                 target = "none"
                 if not rationale:
                     rationale = "No tuning suggested."
+            elif proposed_search and proposed_dd:
+                target = "both"
+            elif proposed_search:
+                target = "correlation"
+            else:
+                target = "drilldown"
             return {
                 "target": target,
                 "rationale": rationale or ("Suggested tuning ready to review." if target != "none" else "No tuning suggested."),
@@ -2799,8 +2811,11 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
               <textarea id="ruleSearchOrig" class="rule-spl-area spl-area-ro" readonly spellcheck="false" placeholder="Load a rule to view original correlation SPL..."></textarea>
             </div>
             <div class="spl-split-col">
-              <label for="ruleSearchEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
-              <textarea id="ruleSearchEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested yet. Click Suggest Tune or edit here..."></textarea>
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <label for="ruleSearchEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
+                <button type="button" class="secondary xs" id="copySearchFromOrigBtn" style="padding:.12rem .42rem;font-size:.68rem">Copy from Original</button>
+              </div>
+              <textarea id="ruleSearchEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested."></textarea>
             </div>
           </div>
           <div class="spl-split-head" style="margin-top:.7rem">
@@ -2813,8 +2828,11 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
               <textarea id="ruleDrilldownOrig" class="rule-spl-area spl-area-ro" readonly spellcheck="false" placeholder="Load a rule to view original drilldown SPL..."></textarea>
             </div>
             <div class="spl-split-col">
-              <label for="ruleDrilldownEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
-              <textarea id="ruleDrilldownEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested yet. Click Suggest Tune or edit here..."></textarea>
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <label for="ruleDrilldownEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
+                <button type="button" class="secondary xs" id="copyDdFromOrigBtn" style="padding:.12rem .42rem;font-size:.68rem">Copy from Original</button>
+              </div>
+              <textarea id="ruleDrilldownEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested."></textarea>
             </div>
           </div>
           <div id="ruleDiffContainer" hidden style="margin-top:.6rem">
@@ -4363,10 +4381,12 @@ async function loadRuleDefinition(explicitName) {
     const origDd = data.effective_drilldown_search || '';
     byId('ruleSearchOrig').value = origSearch;
     byId('ruleDrilldownOrig').value = origDd;
-    byId('ruleSearchEdit').value = origSearch;
-    byId('ruleDrilldownEdit').value = origDd;
-    byId('splModalSearchEdit').value = origSearch;
-    byId('splModalDrilldownEdit').value = origDd;
+    byId('ruleSearchEdit').value = '';
+    byId('ruleDrilldownEdit').value = '';
+    byId('ruleSearchEdit').placeholder = 'No tuning suggested.';
+    byId('ruleDrilldownEdit').placeholder = 'No tuning suggested.';
+    byId('splModalSearchEdit').value = '';
+    byId('splModalDrilldownEdit').value = '';
     autoSizeSplArea(byId('ruleSearchOrig'));
     autoSizeSplArea(byId('ruleDrilldownOrig'));
     autoSizeSplArea(byId('ruleSearchEdit'));
@@ -4426,10 +4446,12 @@ async function suggestRuleTune() {
     pill.className = 'tune-pill ' + (labels[target] ? target : 'none');
     rationaleEl.textContent = data.rationale || (target === 'none' ? 'No tuning suggested.' : '');
     banner.hidden = false;
-    const nextSearch = data.proposed_search != null ? data.proposed_search : (loadedRuleDef.search || '');
-    const nextDd = data.proposed_drilldown != null ? data.proposed_drilldown : (loadedRuleDef.effective_drilldown_search || '');
+    const nextSearch = (target === 'correlation' || target === 'both') ? (data.proposed_search || '') : '';
+    const nextDd = (target === 'drilldown' || target === 'both') ? (data.proposed_drilldown || '') : '';
     byId('ruleSearchEdit').value = nextSearch;
     byId('ruleDrilldownEdit').value = nextDd;
+    byId('ruleSearchEdit').placeholder = nextSearch ? '' : (target === 'drilldown' ? 'No tuning suggested for correlation search.' : 'No tuning suggested.');
+    byId('ruleDrilldownEdit').placeholder = nextDd ? '' : (target === 'correlation' ? 'No tuning suggested for drilldown search.' : 'No tuning suggested.');
     byId('splModalSearchEdit').value = nextSearch;
     byId('splModalDrilldownEdit').value = nextDd;
     autoSizeSplArea(byId('ruleSearchEdit'));
@@ -4453,12 +4475,14 @@ async function suggestRuleTune() {
 async function previewRuleDiff(fromModal) {
   const statusEl = fromModal ? byId('splModalStatus') : byId('ruleEditorStatus');
   if (!loadedRuleDef) { setStatusMsg(statusEl, 'Load a rule first.', 'err'); return; }
-  const proposedSearch = fromModal ? byId('splModalSearchEdit').value : byId('ruleSearchEdit').value;
-  const proposedDd = fromModal ? byId('splModalDrilldownEdit').value : byId('ruleDrilldownEdit').value;
-  byId('ruleSearchEdit').value = proposedSearch;
-  byId('ruleDrilldownEdit').value = proposedDd;
-  byId('splModalSearchEdit').value = proposedSearch;
-  byId('splModalDrilldownEdit').value = proposedDd;
+  const rawSearch = fromModal ? byId('splModalSearchEdit').value : byId('ruleSearchEdit').value;
+  const rawDd = fromModal ? byId('splModalDrilldownEdit').value : byId('ruleDrilldownEdit').value;
+  const proposedSearch = rawSearch.trim() ? rawSearch : (loadedRuleDef.search || '');
+  const proposedDd = rawDd.trim() ? rawDd : (loadedRuleDef.effective_drilldown_search || '');
+  byId('ruleSearchEdit').value = rawSearch;
+  byId('ruleDrilldownEdit').value = rawDd;
+  byId('splModalSearchEdit').value = rawSearch;
+  byId('splModalDrilldownEdit').value = rawDd;
   setStatusMsg(statusEl, 'Checking changes...', '');
   resetRuleApproval();
   try {
@@ -4501,8 +4525,10 @@ async function applyRuleUpdate(fromModal) {
     setStatusMsg(statusEl, 'Review the diff and check the approval box first.', 'err');
     return;
   }
-  const proposedSearch = byId('ruleSearchEdit').value;
-  const proposedDd = byId('ruleDrilldownEdit').value;
+  const rawSearch = byId('ruleSearchEdit').value;
+  const rawDd = byId('ruleDrilldownEdit').value;
+  const proposedSearch = rawSearch.trim() ? rawSearch : (loadedRuleDef.search || '');
+  const proposedDd = rawDd.trim() ? rawDd : (loadedRuleDef.effective_drilldown_search || '');
   byId('applyRuleUpdateBtn').disabled = true;
   byId('splModalApplyBtn').disabled = true;
   setStatusMsg(statusEl, 'Applying...', '');
@@ -4568,6 +4594,16 @@ byId('openRuleFromNotableBtn').onclick = () => {
 };
 byId('loadRuleBtn').onclick = () => loadRuleDefinition();
 byId('suggestTuneBtn').onclick = () => suggestRuleTune();
+byId('copySearchFromOrigBtn').onclick = () => {
+  byId('ruleSearchEdit').value = byId('ruleSearchOrig').value;
+  autoSizeSplArea(byId('ruleSearchEdit'));
+  resetRuleApproval();
+};
+byId('copyDdFromOrigBtn').onclick = () => {
+  byId('ruleDrilldownEdit').value = byId('ruleDrilldownOrig').value;
+  autoSizeSplArea(byId('ruleDrilldownEdit'));
+  resetRuleApproval();
+};
 byId('previewRuleDiffBtn').onclick = () => previewRuleDiff(false);
 byId('applyRuleUpdateBtn').onclick = () => applyRuleUpdate(false);
 byId('ruleApproveCheckbox').onchange = syncApprovalButtons;
