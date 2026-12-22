@@ -3285,7 +3285,10 @@ function renderCveResult(data) {
     + '<div><span class="sev-badge ' + escHtml(sev) + '">' + escHtml(sev) + '</span>'
     + '<strong style="font-size:.95rem">' + escHtml(data.cve_id) + '</strong>'
     + '<div class="muted" style="font-size:.8rem;margin-top:.15rem">' + escHtml(v.exposure_status || '') + '</div></div>'
+    + '<div style="display:flex;align-items:center;gap:.45rem">'
     + '<span class="pill review">' + escHtml(formatDurationMs(data.elapsed_ms)) + ' · ' + escHtml(meta.redacted_token_count || 0) + ' tokens redacted</span>'
+    + '<button type="button" class="secondary xs" id="cveReportClearBtn" title="Clear report">× Clear</button>'
+    + '</div>'
     + '</div>'
     + '<div class="cve-kpi-grid">'
     + '<div class="cve-kpi"><small>Q1 Confirmed</small><strong>' + escHtml(s.q1_hits || 0) + ' hits</strong><span>' + escHtml(s.q1_unique_hosts || 0) + ' hosts</span></div>'
@@ -3305,6 +3308,8 @@ function renderCveResult(data) {
     + (steps ? '<div class="cve-section"><h4>Remediation Steps</h4><ul>' + steps + '</ul></div>' : '')
     + (actions ? '<div class="cve-section"><h4>Recommended Next Actions</h4><ul>' + actions + '</ul></div>' : '')
     + '</div>';
+  const clrBtn = byId('cveReportClearBtn');
+  if (clrBtn) clrBtn.onclick = () => { byId('cveResultArea').innerHTML = ''; };
 }
 
 byId('cvePriorityTabBtn').onclick = () => loadCveFeed('priority', false);
@@ -3330,6 +3335,9 @@ byId('cveSearchInput').addEventListener('input', e => {
 byId('cveSearchClear').onclick = () => {
   cveFilterQuery = '';
   byId('cveSearchInput').value = '';
+  byId('cveResultArea').innerHTML = '';
+  const acc = byId('cveListAccordion');
+  if (acc) acc.open = true;
   renderCveTable();
 };
 byId('cveModalCancel').onclick = () => { byId('cveModalBackdrop').hidden = true; };
