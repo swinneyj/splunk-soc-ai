@@ -18,6 +18,7 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -505,6 +506,9 @@ class RdteSplunkClient:
         return self._post_splunkd(f"/servicesNS/{ns_owner}/{ns_app}/saved/searches/{ns_name}", clean_updates)
 
 
+_POWERSHELL_CAC_LOCK = threading.Lock()
+
+
 class SplunkClient:
     """Bounded, read-only bridge to the CAC-aware PowerShell Cloud ES REST client."""
 
@@ -580,16 +584,17 @@ class SplunkClient:
             _print_live_search_header(name, spl, earliest, latest, self.max_rows, target=target)
         for attempt in range(1, 4):
             try:
-                completed = subprocess.run(
-                    ["powershell.exe", "-NonInteractive", "-Command", wrapper],
-                    text=True,
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=environment,
-                    timeout=SEARCH_TIMEOUT_SECONDS,
-                    check=False,
-                )
+                with _POWERSHELL_CAC_LOCK:
+                    completed = subprocess.run(
+                        ["powershell.exe", "-NonInteractive", "-Command", wrapper],
+                        text=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=environment,
+                        timeout=SEARCH_TIMEOUT_SECONDS,
+                        check=False,
+                    )
             except FileNotFoundError as exc:
                 raise SearchError(
                     "powershell.exe is not available in this runtime. Live Cloud ES CAC queries require "
@@ -675,16 +680,17 @@ class SplunkClient:
         completed = None
         for attempt in range(1, 4):
             try:
-                completed = subprocess.run(
-                    ["powershell.exe", "-NonInteractive", "-Command", wrapper],
-                    text=True,
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=environment,
-                    timeout=SEARCH_TIMEOUT_SECONDS,
-                    check=False,
-                )
+                with _POWERSHELL_CAC_LOCK:
+                    completed = subprocess.run(
+                        ["powershell.exe", "-NonInteractive", "-Command", wrapper],
+                        text=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=environment,
+                        timeout=SEARCH_TIMEOUT_SECONDS,
+                        check=False,
+                    )
             except FileNotFoundError as exc:
                 raise SearchError(
                     "powershell.exe is not available in this runtime. Direct Cloud ES REST writes "
