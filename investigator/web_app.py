@@ -2378,7 +2378,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <pre class="box" id="notableDetails">No notable selected.</pre>
       <div class="assign-box" id="notableAssignBox" hidden>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem">
-          <strong style="font-size:.82rem;color:#93c5fd">Assign Notable (REST API)</strong>
+          <strong style="font-size:.82rem;color:#93c5fd">Assign Notable</strong>
           <span class="muted" id="notableCurrentOwner" style="font-size:.74rem"></span>
         </div>
         <div class="assign-row">
@@ -2627,7 +2627,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     <div id="wsPaneRule" hidden>
       <details class="rule-editor-card" id="ruleEditorCard" open style="margin-top:0">
         <summary>
-          <span>Rule Search &amp; Drilldown Editor (Guarded REST Update)</span>
+          <span>Rule Search &amp; Drilldown Editor</span>
           <span class="muted" id="ruleEditorMeta" style="font-size:.75rem;font-weight:400">Load a rule to compare &amp; tune</span>
         </summary>
         <div style="margin-top:.65rem">
@@ -4142,7 +4142,7 @@ async function handleAssignNotable() {
   if (!eventId) { setStatusMsg(statusEl, 'Select a notable first.', 'err'); return; }
   if (!owner) { setStatusMsg(statusEl, 'Enter a username (or "unassigned").', 'err'); return; }
   byId('assignNotableBtn').disabled = true;
-  setStatusMsg(statusEl, 'Assigning notable via REST API...', '');
+  setStatusMsg(statusEl, 'Assigning...', '');
   try {
     const res = await fetch('/api/notables/assign', {
       method: 'POST',
@@ -4154,7 +4154,7 @@ async function handleAssignNotable() {
     row.owner = owner;
     byId('notableCurrentOwner').textContent = 'Current owner: ' + owner;
     byId('notableDetails').textContent = JSON.stringify(row, null, 2);
-    setStatusMsg(statusEl, 'Assigned to ' + owner + ' (audit ' + String(data.audit_id || '').slice(0, 8) + ').', 'ok');
+    setStatusMsg(statusEl, 'Assigned to ' + owner + '.', 'ok');
   } catch (err) {
     setStatusMsg(statusEl, friendlyFetchError(err, 'Assignment failed'), 'err');
   } finally {
@@ -4168,7 +4168,7 @@ async function loadRuleDefinition(explicitName) {
   if (!name) { setStatusMsg(statusEl, 'Enter a correlation search name first.', 'err'); return; }
   byId('ruleNameInput').value = name;
   byId('loadRuleBtn').disabled = true;
-  setStatusMsg(statusEl, 'Fetching live rule definition from Splunk...', '');
+  setStatusMsg(statusEl, 'Loading...', '');
   resetRuleApproval();
   byId('ruleDiffContainer').hidden = true;
   byId('ruleApprovalBar').hidden = true;
@@ -4180,10 +4180,9 @@ async function loadRuleDefinition(explicitName) {
     loadedRuleDef = data;
     const metaText = data.owner + ' / ' + data.app + ' / ' + data.title;
     byId('ruleEditorMeta').textContent = metaText;
-    byId('ruleEditorPath').textContent = 'Namespace: /servicesNS/' + data.owner + '/' + data.app + '/saved/searches/' + data.title + (data.updated ? ' · Updated: ' + data.updated : '');
-    const modeNote = data.drilldown_mode === 'plural' ? '(plural drilldown_searches[0])' : '(singular drilldown_search)';
-    byId('ruleDrilldownModeLabel').textContent = modeNote;
-    byId('splModalDdMode').textContent = modeNote;
+    byId('ruleEditorPath').textContent = data.app + ' · ' + data.title + (data.updated ? ' · Updated ' + data.updated : '');
+    byId('ruleDrilldownModeLabel').textContent = '';
+    byId('splModalDdMode').textContent = '';
     byId('splModalMeta').textContent = metaText;
     byId('ruleSearchEdit').value = data.search || '';
     byId('ruleDrilldownEdit').value = data.effective_drilldown_search || '';
@@ -4192,7 +4191,7 @@ async function loadRuleDefinition(explicitName) {
     autoSizeSplArea(byId('ruleSearchEdit'));
     autoSizeSplArea(byId('ruleDrilldownEdit'));
     byId('previewRuleDiffBtn').disabled = false;
-    setStatusMsg(statusEl, 'Loaded live rule from Splunk. Edit SPL and click Preview Diff.', 'ok');
+    setStatusMsg(statusEl, 'Loaded.', 'ok');
   } catch (err) {
     loadedRuleDef = null;
     byId('previewRuleDiffBtn').disabled = true;
@@ -4211,7 +4210,7 @@ async function previewRuleDiff(fromModal) {
   byId('ruleDrilldownEdit').value = proposedDd;
   byId('splModalSearchEdit').value = proposedSearch;
   byId('splModalDrilldownEdit').value = proposedDd;
-  setStatusMsg(statusEl, 'Computing diff against live Splunk rule...', '');
+  setStatusMsg(statusEl, 'Checking changes...', '');
   resetRuleApproval();
   try {
     const res = await fetch('/api/rules/diff', {
@@ -4256,7 +4255,7 @@ async function applyRuleUpdate(fromModal) {
   const proposedDd = byId('ruleDrilldownEdit').value;
   byId('applyRuleUpdateBtn').disabled = true;
   byId('splModalApplyBtn').disabled = true;
-  setStatusMsg(statusEl, 'Applying approved update to Splunk REST...', '');
+  setStatusMsg(statusEl, 'Applying...', '');
   try {
     const res = await fetch('/api/rules/update', {
       method: 'POST',
@@ -4276,8 +4275,8 @@ async function applyRuleUpdate(fromModal) {
     loadedRuleDef.effective_drilldown_search = proposedDd;
     resetRuleApproval();
     byId('ruleApprovalBar').hidden = true;
-    setStatusMsg(statusEl, 'Updated in Splunk (audit ' + String(data.audit_id || '').slice(0, 8) + ').', 'ok');
-    setStatusMsg(byId('ruleEditorStatus'), 'Updated in Splunk (audit ' + String(data.audit_id || '').slice(0, 8) + ').', 'ok');
+    setStatusMsg(statusEl, 'Saved.', 'ok');
+    setStatusMsg(byId('ruleEditorStatus'), 'Saved.', 'ok');
   } catch (err) {
     setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to update rule'), 'err');
     syncApprovalButtons();
@@ -4477,7 +4476,7 @@ async function saveEditNotableModal() {
     comment: byId('editNotableComment').value.trim(),
   };
   byId('editNotableSaveBtn').disabled = true;
-  setStatusMsg(statusEl, 'Saving changes to Splunk ES via REST API...', '');
+  setStatusMsg(statusEl, 'Saving...', '');
   try {
     const res = await fetch('/api/notables/update', {
       method: 'POST',
@@ -4495,7 +4494,7 @@ async function saveEditNotableModal() {
     if (payload.owner) row.owner = payload.owner;
     row.disposition_label = dispLabel;
     if (payload.comment) row.comment = payload.comment;
-    setStatusMsg(statusEl, 'Saved to Splunk ES (' + statusLabel + ', audit ' + String(data.audit_id || '').slice(0, 8) + ').', 'ok');
+    setStatusMsg(statusEl, 'Saved (' + statusLabel + ').', 'ok');
     if (byId('notables').value !== '' && rows[byId('notables').value]) {
       byId('notableDetails').textContent = JSON.stringify(rows[byId('notables').value], null, 2);
       byId('notableCurrentOwner').textContent = 'Current owner: ' + (row.owner || 'unassigned');
