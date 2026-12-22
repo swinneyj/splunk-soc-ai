@@ -2622,6 +2622,104 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
   </section>
 </main>
 
+<div class="spl-modal-backdrop" id="editNotableModal" hidden>
+  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="editNotableTitle" style="width:min(94vw,620px);height:auto;max-height:90vh">
+    <div class="spl-modal-head">
+      <strong id="editNotableTitle" style="color:#f8fafc;font-size:1.05rem">Edit Events</strong>
+      <button type="button" class="secondary xs" id="editNotableCloseTopBtn">×</button>
+    </div>
+    <div class="spl-modal-body" style="gap:.65rem">
+      <div class="muted" id="editNotableBanner" style="font-size:.82rem;padding:.45rem .65rem;background:#0f172a;border:1px solid #1e293b;border-radius:6px">1 event(s) selected.</div>
+      <div style="display:grid;grid-template-columns:120px 1fr;gap:.65rem .85rem;align-items:center">
+        <label for="editNotableStatus" style="margin:0;color:#cbd5e1;font-size:.86rem">Status</label>
+        <select id="editNotableStatus" style="margin:0">
+          <option value="1">New</option>
+          <option value="2">In Progress</option>
+          <option value="3">Pending</option>
+          <option value="4">Resolved</option>
+          <option value="5">Closed</option>
+        </select>
+        <label for="editNotableUrgency" style="margin:0;color:#cbd5e1;font-size:.86rem">Urgency</label>
+        <select id="editNotableUrgency" style="margin:0">
+          <option value="informational">Informational</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="critical">Critical</option>
+        </select>
+        <label for="editNotableOwner" style="margin:0;color:#cbd5e1;font-size:.86rem">Owner</label>
+        <div>
+          <input id="editNotableOwner" type="text" placeholder="username or unassigned" style="margin:0">
+          <button type="button" id="editNotableAssignMeBtn" style="background:none;border:none;color:#38bdf8;padding:.2rem 0 0;font-size:.78rem;cursor:pointer;text-decoration:none">Assign to me</button>
+        </div>
+        <label for="editNotableDisposition" style="margin:0;color:#cbd5e1;font-size:.86rem">Disposition</label>
+        <select id="editNotableDisposition" style="margin:0">
+          <option value="disposition:6">Undetermined</option>
+          <option value="disposition:1">True Positive - Suspicious Activity</option>
+          <option value="disposition:2">Benign Positive - Suspicious But Expected</option>
+          <option value="disposition:3">False Positive - Incorrect Analytic Logic</option>
+          <option value="disposition:4">False Positive - Inaccurate Data</option>
+          <option value="disposition:5">Other</option>
+        </select>
+        <label for="editNotableComment" style="margin:0;align-self:start;padding-top:.4rem;color:#cbd5e1;font-size:.86rem">Comment</label>
+        <div>
+          <textarea id="editNotableComment" class="rule-spl-area" rows="5" placeholder="Enter closure notes or modify the generated note..." style="white-space:pre-wrap;min-height:7.5rem;font-family:inherit;font-size:.82rem"></textarea>
+          <div class="btn-row" style="margin-top:.3rem;gap:.4rem">
+            <button type="button" class="secondary xs" id="editNotableUseGeneratedBtn">Use Generated Closure Note</button>
+            <button type="button" class="secondary xs" id="editNotableClearCommentBtn">Clear</button>
+          </div>
+        </div>
+      </div>
+      <div class="status-msg" id="editNotableSaveStatus"></div>
+    </div>
+    <div class="spl-modal-foot" style="justify-content:flex-end;gap:.55rem">
+      <button type="button" class="secondary xs" id="editNotableCloseBtn">Close</button>
+      <button type="button" class="xs" id="editNotableSaveBtn" style="background:#2563eb;border-color:#3b82f6;color:#fff;font-weight:600;padding:.45rem 1rem">Save Changes</button>
+    </div>
+  </div>
+</div>
+<div class="spl-modal-backdrop" id="splExpandModal" hidden>
+  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="splModalTitle">
+    <div class="spl-modal-head">
+      <div>
+        <strong id="splModalTitle" style="color:#e2e8f0;font-size:.95rem">Expanded Rule SPL Editor</strong>
+        <div class="muted" id="splModalMeta" style="font-size:.75rem"></div>
+      </div>
+      <div class="btn-row" style="margin:0">
+        <button type="button" class="secondary xs" id="splModalFormatBtn">Format SPL</button>
+        <button type="button" class="secondary xs" id="splModalDiffBtn">Preview Diff</button>
+        <button type="button" class="secondary xs" id="splModalCloseBtn">Close (Esc)</button>
+      </div>
+    </div>
+    <div class="spl-modal-body">
+      <div class="spl-modal-grid">
+        <div class="spl-modal-col">
+          <label for="splModalSearchEdit" style="margin:0">Correlation Search SPL (<code>search</code>)</label>
+          <textarea id="splModalSearchEdit" class="rule-spl-area" spellcheck="false"></textarea>
+        </div>
+        <div class="spl-modal-col">
+          <label for="splModalDrilldownEdit" style="margin:0">Drilldown Search SPL <span class="muted" id="splModalDdMode" style="font-weight:400"></span></label>
+          <textarea id="splModalDrilldownEdit" class="rule-spl-area" spellcheck="false"></textarea>
+        </div>
+      </div>
+      <div id="splModalDiffContainer" hidden>
+        <strong style="font-size:.82rem;color:#e2e8f0">Unified Diff (Current Splunk Value vs. Proposed)</strong>
+        <div id="splModalDiffBody"></div>
+      </div>
+    </div>
+    <div class="spl-modal-foot">
+      <label style="margin:0;display:flex;align-items:center;gap:.45rem;color:#fcd34d;font-size:.82rem;font-weight:600;cursor:pointer">
+        <input type="checkbox" id="splModalApproveCheckbox">
+        <span>I have reviewed the diff and approve modifying this Splunk saved search.</span>
+      </label>
+      <div style="display:flex;align-items:center;gap:.6rem">
+        <span class="status-msg" id="splModalStatus" style="margin:0"></span>
+        <button type="button" class="btn-approve xs" id="splModalApplyBtn" disabled>Approve &amp; Apply to Splunk</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const byId = id => document.getElementById(id);
 let jobId = null;
@@ -4310,103 +4408,6 @@ byId('editNotableCloseBtn').onclick = closeEditNotableModal;
 byId('editNotableCloseTopBtn').onclick = closeEditNotableModal;
 byId('editNotableModal').onclick = ev => { if (ev.target === byId('editNotableModal')) closeEditNotableModal(); };
 </script>
-<div class="spl-modal-backdrop" id="editNotableModal" hidden>
-  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="editNotableTitle" style="width:min(94vw,620px);height:auto;max-height:90vh">
-    <div class="spl-modal-head">
-      <strong id="editNotableTitle" style="color:#f8fafc;font-size:1.05rem">Edit Events</strong>
-      <button type="button" class="secondary xs" id="editNotableCloseTopBtn">×</button>
-    </div>
-    <div class="spl-modal-body" style="gap:.65rem">
-      <div class="muted" id="editNotableBanner" style="font-size:.82rem;padding:.45rem .65rem;background:#0f172a;border:1px solid #1e293b;border-radius:6px">1 event(s) selected.</div>
-      <div style="display:grid;grid-template-columns:120px 1fr;gap:.65rem .85rem;align-items:center">
-        <label for="editNotableStatus" style="margin:0;color:#cbd5e1;font-size:.86rem">Status</label>
-        <select id="editNotableStatus" style="margin:0">
-          <option value="1">New</option>
-          <option value="2">In Progress</option>
-          <option value="3">Pending</option>
-          <option value="4">Resolved</option>
-          <option value="5">Closed</option>
-        </select>
-        <label for="editNotableUrgency" style="margin:0;color:#cbd5e1;font-size:.86rem">Urgency</label>
-        <select id="editNotableUrgency" style="margin:0">
-          <option value="informational">Informational</option>
-          <option value="low">Low</option>
-          <option value="medium">Medium</option>
-          <option value="high">High</option>
-          <option value="critical">Critical</option>
-        </select>
-        <label for="editNotableOwner" style="margin:0;color:#cbd5e1;font-size:.86rem">Owner</label>
-        <div>
-          <input id="editNotableOwner" type="text" placeholder="username or unassigned" style="margin:0">
-          <button type="button" id="editNotableAssignMeBtn" style="background:none;border:none;color:#38bdf8;padding:.2rem 0 0;font-size:.78rem;cursor:pointer;text-decoration:none">Assign to me</button>
-        </div>
-        <label for="editNotableDisposition" style="margin:0;color:#cbd5e1;font-size:.86rem">Disposition</label>
-        <select id="editNotableDisposition" style="margin:0">
-          <option value="disposition:6">Undetermined</option>
-          <option value="disposition:1">True Positive - Suspicious Activity</option>
-          <option value="disposition:2">Benign Positive - Suspicious But Expected</option>
-          <option value="disposition:3">False Positive - Incorrect Analytic Logic</option>
-          <option value="disposition:4">False Positive - Inaccurate Data</option>
-          <option value="disposition:5">Other</option>
-        </select>
-        <label for="editNotableComment" style="margin:0;align-self:start;padding-top:.4rem;color:#cbd5e1;font-size:.86rem">Comment</label>
-        <div>
-          <textarea id="editNotableComment" class="rule-spl-area" rows="5" placeholder="Enter closure notes or modify the generated note..." style="white-space:pre-wrap;min-height:7.5rem;font-family:inherit;font-size:.82rem"></textarea>
-          <div class="btn-row" style="margin-top:.3rem;gap:.4rem">
-            <button type="button" class="secondary xs" id="editNotableUseGeneratedBtn">Use Generated Closure Note</button>
-            <button type="button" class="secondary xs" id="editNotableClearCommentBtn">Clear</button>
-          </div>
-        </div>
-      </div>
-      <div class="status-msg" id="editNotableSaveStatus"></div>
-    </div>
-    <div class="spl-modal-foot" style="justify-content:flex-end;gap:.55rem">
-      <button type="button" class="secondary xs" id="editNotableCloseBtn">Close</button>
-      <button type="button" class="xs" id="editNotableSaveBtn" style="background:#2563eb;border-color:#3b82f6;color:#fff;font-weight:600;padding:.45rem 1rem">Save Changes</button>
-    </div>
-  </div>
-</div>
-<div class="spl-modal-backdrop" id="splExpandModal" hidden>
-  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="splModalTitle">
-    <div class="spl-modal-head">
-      <div>
-        <strong id="splModalTitle" style="color:#e2e8f0;font-size:.95rem">Expanded Rule SPL Editor</strong>
-        <div class="muted" id="splModalMeta" style="font-size:.75rem"></div>
-      </div>
-      <div class="btn-row" style="margin:0">
-        <button type="button" class="secondary xs" id="splModalFormatBtn">Format SPL</button>
-        <button type="button" class="secondary xs" id="splModalDiffBtn">Preview Diff</button>
-        <button type="button" class="secondary xs" id="splModalCloseBtn">Close (Esc)</button>
-      </div>
-    </div>
-    <div class="spl-modal-body">
-      <div class="spl-modal-grid">
-        <div class="spl-modal-col">
-          <label for="splModalSearchEdit" style="margin:0">Correlation Search SPL (<code>search</code>)</label>
-          <textarea id="splModalSearchEdit" class="rule-spl-area" spellcheck="false"></textarea>
-        </div>
-        <div class="spl-modal-col">
-          <label for="splModalDrilldownEdit" style="margin:0">Drilldown Search SPL <span class="muted" id="splModalDdMode" style="font-weight:400"></span></label>
-          <textarea id="splModalDrilldownEdit" class="rule-spl-area" spellcheck="false"></textarea>
-        </div>
-      </div>
-      <div id="splModalDiffContainer" hidden>
-        <strong style="font-size:.82rem;color:#e2e8f0">Unified Diff (Current Splunk Value vs. Proposed)</strong>
-        <div id="splModalDiffBody"></div>
-      </div>
-    </div>
-    <div class="spl-modal-foot">
-      <label style="margin:0;display:flex;align-items:center;gap:.45rem;color:#fcd34d;font-size:.82rem;font-weight:600;cursor:pointer">
-        <input type="checkbox" id="splModalApproveCheckbox">
-        <span>I have reviewed the diff and approve modifying this Splunk saved search.</span>
-      </label>
-      <div style="display:flex;align-items:center;gap:.6rem">
-        <span class="status-msg" id="splModalStatus" style="margin:0"></span>
-        <button type="button" class="btn-approve xs" id="splModalApplyBtn" disabled>Approve &amp; Apply to Splunk</button>
-      </div>
-    </div>
-  </div>
-</div>
 </body>
 </html>
 """
