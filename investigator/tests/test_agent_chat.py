@@ -59,10 +59,10 @@ class AgentChatTests(unittest.TestCase):
             )
             self.assertEqual(len(reloaded.get_messages(thread["id"])), 2)
             tasks = reloaded.list_tasks()
-            self.assertEqual(len(tasks), 1)
-            self.assertEqual(tasks[0]["job_id"], "job-abc")
-            self.assertEqual(tasks[0]["status"], "completed")
-            self.assertIn("False Positive", tasks[0]["summary"])
+            triage_tasks = [t for t in tasks if t["job_id"] == "job-abc"]
+            self.assertEqual(len(triage_tasks), 1)
+            self.assertEqual(triage_tasks[0]["status"], "completed")
+            self.assertIn("False Positive", triage_tasks[0]["summary"])
 
     def test_tool_step_cap_prevents_infinite_loop(self):
         class _LoopProvider:
@@ -110,11 +110,12 @@ class AgentChatTests(unittest.TestCase):
             self.assertEqual(applied_notables, [])
             self.assertEqual(applied_rules, [])
             tasks = mgr.list_tasks()
-            self.assertEqual(len(tasks), 2)
-            self.assertTrue(all(t["status"] == "pending_approval" for t in tasks))
+            pending = [t for t in tasks if t["status"] == "pending_approval"]
+            self.assertEqual(len(pending), 2)
+            self.assertTrue(any(t["role"] == "manager" for t in tasks))
 
-            notable_task = next(t for t in tasks if t["task_type"] == "approval_notable_update")
-            rule_task = next(t for t in tasks if t["task_type"] == "approval_rule_update")
+            notable_task = next(t for t in pending if t["task_type"] == "approval_notable_update")
+            rule_task = next(t for t in pending if t["task_type"] == "approval_rule_update")
             mgr.decide_task(notable_task["id"], "approve")
             mgr.decide_task(rule_task["id"], "reject")
 
