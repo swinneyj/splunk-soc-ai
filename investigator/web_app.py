@@ -2337,6 +2337,10 @@ header p{margin:0;color:var(--muted);font-size:.76rem}
 .badge.ro{border-color:rgba(56,189,248,.4);color:#7dd3fc;background:rgba(7,89,133,.35)}
 main{max-width:1920px;width:100%;margin:0 auto;padding:.9rem 1.25rem 1.5rem;display:grid;grid-template-columns:minmax(320px,400px) minmax(0,1fr);gap:.95rem;align-items:start;overflow-x:hidden}
 main.cve-wide{max-width:1920px;grid-template-columns:minmax(480px,1fr) minmax(480px,1.05fr)}
+main.console-hidden{grid-template-columns:minmax(0,1fr)}
+#investigationConsoleCard[hidden]{display:none}
+.badge.running-jump{cursor:pointer;border-color:rgba(56,189,248,.5);color:#bae6fd;background:rgba(12,74,110,.45)}
+.badge.running-jump:hover{border-color:#38bdf8;background:rgba(14,116,144,.55)}
 @media(max-width:1280px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:.85rem 1rem;min-width:0;max-width:100%}
@@ -2561,6 +2565,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <span>Target</span>
       <select id="envSelect" title="Switch between Splunk environments without restarting"></select>
     </label>
+    <span class="badge running-jump" id="activeConsoleChip" role="button" tabindex="0" hidden>Running</span>
     <span class="badge ok" id="autoTriageHeaderPill" hidden>Auto-Triage ON</span>
     <span class="badge" id="badgeRuntime">Checking…</span>
   </div>
@@ -2854,7 +2859,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     </div>
   </section>
 
-  <section class="card">
+  <section class="card" id="investigationConsoleCard">
     <h2>
       <span>Investigation Console</span>
       <span style="display:flex;gap:.4rem;align-items:center">
@@ -3151,16 +3156,48 @@ const tokenUsageBar = byId('tokenUsageBar');
 const tokenUsageText = byId('tokenUsageText');
 const contextWindowText = byId('contextWindowText');
 
+let currentTopTab = 'evidence';
+let consoleOriginTab = 'evidence';
+let lastJobState = '';
+const TAB_LABELS = {
+  evidence: 'Ad hoc evidence',
+  notable: 'Incident Review',
+  cve: 'CVE Hunt',
+  history: 'Recent runs',
+  redact: 'Redact Text',
+};
+function syncConsoleVisibility() {
+  const card = byId('investigationConsoleCard');
+  const mainEl = document.querySelector('main');
+  const chip = byId('activeConsoleChip');
+  const showConsole = (currentTopTab === consoleOriginTab);
+  if (card) card.hidden = !showConsole;
+  if (mainEl) {
+    mainEl.classList.toggle('cve-wide', currentTopTab === 'cve');
+    mainEl.classList.toggle('console-hidden', !showConsole && currentTopTab !== 'cve');
+  }
+  if (chip) {
+    const activeElsewhere = !showConsole && Boolean(jobId) && lastJobState === 'running';
+    chip.hidden = !activeElsewhere;
+    if (activeElsewhere) {
+      chip.textContent = '● Running in ' + (TAB_LABELS[consoleOriginTab] || consoleOriginTab);
+    }
+  }
+}
 function setActiveTab(tab) {
+  currentTopTab = tab;
   ['evidence', 'notable', 'cve', 'history', 'redact'].forEach(name => {
     byId(name + 'Tab').classList.toggle('active', name === tab);
     byId(name + 'Panel').hidden = name !== tab;
   });
-  const mainEl = document.querySelector('main');
-  if (mainEl) mainEl.classList.toggle('cve-wide', tab === 'cve');
+  syncConsoleVisibility();
   if (tab === 'history') loadHistory();
   if (tab === 'cve' && !cveLoadedOnce) loadCveFeed('priority', false);
 }
+byId('activeConsoleChip').onclick = () => setActiveTab(consoleOriginTab);
+byId('activeConsoleChip').onkeydown = ev => {
+  if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setActiveTab(consoleOriginTab); }
+};
 byId('evidenceTab').onclick = () => setActiveTab('evidence');
 byId('notableTab').onclick = () => setActiveTab('notable');
 byId('cveTab').onclick = () => setActiveTab('cve');
@@ -3696,11 +3733,13 @@ function renderStatus(data) {
   cancelBtn.hidden = data.state !== 'running';
   liveDot.className = 'dot ' + (data.state === 'running' ? 'live' : (data.state === 'failed' || data.state === 'cancelled' ? 'err' : ''));
 
+  lastJobState = String(data.state || '');
   if (data.state === 'running') {
     if (!elapsedTimer) startElapsedTicker(data.elapsed_seconds || 0);
   } else {
     stopElapsedTicker(data.elapsed_seconds || 0);
   }
+  syncConsoleVisibility();
 
   if (Array.isArray(data.events)) {
     for (const ev of data.events) appendTerminalEvent(ev);
@@ -3879,6 +3918,7 @@ async function stageJob(url, body, autoStart) {
     closeStream();
     clearTerminal();
     jobId = data.id;
+    consoleOriginTab = currentTopTab;
     byId('details').textContent = JSON.stringify(data.submission, null, 2);
     byId('reviewBox').hidden = false;
     byId('confirmStartBtn').disabled = false;
@@ -4182,6 +4222,7 @@ async function loadHistory() {
     el.onclick = async () => {
       const id = el.dataset.id;
       jobId = id;
+      consoleOriginTab = 'history';
       list.querySelectorAll('.history-item').forEach(n => n.classList.toggle('active', n === el));
       const r = await fetch('/api/submissions/' + id);
       if (!r.ok) return;
