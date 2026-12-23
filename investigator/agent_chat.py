@@ -65,11 +65,47 @@ def _needs_tools(text: str) -> bool:
 
 
 CHAT_SYSTEM_PROMPT = (
-    "You are the SOC Assistant inside Splunk Evidence Investigator. "
-    "All sensitive identifiers are redacted with placeholders (e.g. [HOST_1], [USER_1], [IP_1]). "
-    "Preserve placeholders verbatim. "
-    'Respond ONLY with a valid JSON object: {"type":"reply","message":"concise helpful answer"}.'
+    "You are the SOC Assistant in Splunk Evidence Investigator. "
+    "Preserve redaction placeholders (e.g. [HOST_1], [USER_1]) verbatim. "
+    'Respond ONLY with JSON: {"type":"reply","message":"concise answer"}.'
 )
+
+TOOL_SPECS: list[dict[str, Any]] = [
+    {"id": "list_notables", "label": "List Notables", "category": "read", "default_enabled": True, "schema": '{"tool":"list_notables","args":{"status":"open"|"closed"|"all"}}', "description": "List ES notables."},
+    {"id": "list_recent_runs", "label": "List Recent Runs", "category": "read", "default_enabled": True, "schema": '{"tool":"list_recent_runs","args":{"limit":10}}', "description": "List local investigation runs."},
+    {"id": "get_job_summary", "label": "Get Job Summary", "category": "read", "default_enabled": True, "schema": '{"tool":"get_job_summary","args":{"job_id":"<id>"}}', "description": "Read verdict & status of a run."},
+    {"id": "list_agents", "label": "List SOC Agents", "category": "read", "default_enabled": True, "schema": '{"tool":"list_agents","args":{}}', "description": "List built-in SOC agents & counts."},
+    {"id": "search_splunk", "label": "Search Splunk (RO)", "category": "read", "default_enabled": True, "schema": '{"tool":"search_splunk","args":{"spl":"<RO SPL>","earliest":"-24h","latest":"now","max_rows":25}}', "description": "Bounded read-only SPL search."},
+    {"id": "start_investigation", "label": "Start Investigation", "category": "spawn", "default_enabled": True, "schema": '{"tool":"start_investigation","args":{"event_id":"<id>"}}', "description": "Spawn background notable triage."},
+    {"id": "suggest_rule_tune", "label": "Draft Rule Tune", "category": "read", "default_enabled": True, "schema": '{"tool":"suggest_rule_tune","args":{"search_name":"<rule>","tuning_recommendation":"<text>"}}', "description": "Draft scoped SPL tuning edit."},
+    {"id": "spawn_agent", "label": "Spawn Specialist Agent", "category": "spawn", "default_enabled": True, "schema": '{"tool":"spawn_agent","args":{"role":"analyst"|"triage"|"tuning"|"cve_hunt","instruction":"<goal>","ref_id":"<optional>"}}', "description": "Delegate sub-task to worker model."},
+    {"id": "propose_notable_update", "label": "Propose Notable Update", "category": "write_gated", "default_enabled": False, "schema": '{"tool":"propose_notable_update","args":{"event_id":"<id>","owner":"","status":"","disposition":"","comment":""}}', "description": "Queue assign/close for approval."},
+    {"id": "propose_rule_update", "label": "Propose Rule Update", "category": "write_gated", "default_enabled": False, "schema": '{"tool":"propose_rule_update","args":{"search_name":"<rule>","proposed_search":"","proposed_drilldown":"","rationale":""}}', "description": "Queue SPL edit for approval."},
+]
+ALL_TOOL_IDS = {t["id"] for t in TOOL_SPECS}
+DEFAULT_ENABLED_TOOLS = [t["id"] for t in TOOL_SPECS if t["default_enabled"]]
+
+
+def _build_tool_system_prompt(enabled_tool_ids: list[str]) -> str:
+    """Build a minimal, debloated system prompt containing only currently enabled tools."""
+    enabled_set = set(enabled_tool_ids)
+    active = [t for t in TOOL_SPECS if t["id"] in enabled_set]
+    if not active:
+        return CHAT_SYSTEM_PROMPT
+    tool_lines = "\n".join(f"- {t['schema']} — {t['description']}" for t in active)
+    role_hint = ""
+    if "list_agents" in enabled_set or "spawn_agent" in enabled_set:
+        role_hint = (
+            "SOC roles: manager, analyst (local reports), triage (event_id), tuning (rule), cve_hunt (CVE), hygiene. "
+            "Ignore external platform agents.\n"
+        )
+    return (
+        "SOC Manager in Splunk Evidence Investigator. Preserve [HOST_1]/[USER_1] placeholders.\n"
+        + role_hint
+        + "Tools:\n"
+        + tool_lines
+        + '\nReply JSON ONLY: {"type":"tool","tool":"<name>","args":{...},"note":"short"} OR {"type":"reply","message":"concise answer"}.'
+    )
 
 
 def _format_value_as_text(val: Any) -> str:
@@ -250,6 +286,7 @@ class AgentChatManager:
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                    usage_json TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(thread_id) REFERENCES agent_threads(id) ON DELETE CASCADE
                 );
@@ -280,6 +317,9 @@ class AgentChatManager:
             tcols = {row[1] for row in conn.execute("PRAGMA table_info(agent_threads)").fetchall()}
             if "archived" not in tcols:
                 conn.execute("ALTER TABLE agent_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+            mcols = {row[1] for row in conn.execute("PRAGMA table_info(agent_messages)").fetchall()}
+            if "usage_json" not in mcols:
+                conn.execute("ALTER TABLE agent_messages ADD COLUMN usage_json TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     def create_thread(self, title: str = "New SOC Chat") -> dict[str, Any]:
@@ -350,7 +390,7 @@ class AgentChatManager:
     def get_messages(self, thread_id: str) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, thread_id, role, content, tool_calls_json, created_at "
+                "SELECT id, thread_id, role, content, tool_calls_json, usage_json, created_at "
                 "FROM agent_messages WHERE thread_id = ? ORDER BY id ASC",
                 (thread_id,),
             ).fetchall()
@@ -361,19 +401,45 @@ class AgentChatManager:
                 item["tool_calls"] = json.loads(item.pop("tool_calls_json") or "[]")
             except json.JSONDecodeError:
                 item["tool_calls"] = []
+            raw_u = item.pop("usage_json", "") or ""
+            try:
+                item["usage"] = json.loads(raw_u) if raw_u else None
+            except json.JSONDecodeError:
+                item["usage"] = None
             out.append(item)
         return out
 
+    def get_thread_usage(self, thread_id: str) -> dict[str, Any]:
+        msgs = self.get_messages(thread_id)
+        totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0, "context_window": None}
+        for m in msgs:
+            u = m.get("usage")
+            if not isinstance(u, dict):
+                continue
+            totals["prompt_tokens"] += int(u.get("turn_in") or 0)
+            totals["completion_tokens"] += int(u.get("turn_out") or 0)
+            totals["total_tokens"] += int(u.get("turn_total") or 0)
+            totals["calls"] += int(u.get("calls") or 0)
+            if u.get("context_window"):
+                totals["context_window"] = u["context_window"]
+        return totals
+
     def _append_message(
-        self, thread_id: str, role: str, content: str, tool_calls: list[dict[str, Any]] | None = None
+        self,
+        thread_id: str,
+        role: str,
+        content: str,
+        tool_calls: list[dict[str, Any]] | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = _utc_now()
         tc_json = json.dumps(tool_calls or [], default=str)
+        u_json = json.dumps(usage, default=str) if usage else ""
         with self._lock, self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO agent_messages (thread_id, role, content, tool_calls_json, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (thread_id, role, content, tc_json, now),
+                "INSERT INTO agent_messages (thread_id, role, content, tool_calls_json, usage_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (thread_id, role, content, tc_json, u_json, now),
             )
             conn.execute(
                 "UPDATE agent_threads SET updated_at = ? WHERE id = ?",
@@ -387,6 +453,7 @@ class AgentChatManager:
             "role": role,
             "content": content,
             "tool_calls": tool_calls or [],
+            "usage": usage,
             "created_at": now,
         }
 
@@ -937,6 +1004,7 @@ class AgentChatManager:
         model: str = "",
         worker_model: str = "",
         tools_mode: str = "auto",
+        enabled_tools: list[str] | None = None,
         provider: Any | None = None,
         run_specialists_async: bool = True,
     ) -> dict[str, Any]:
@@ -968,7 +1036,36 @@ class AgentChatManager:
             return {"thread_id": thread_id, "reply": reply, "tool_calls": [], "tools_enabled": False}
 
         mode = str(tools_mode or "auto").strip().lower()
-        use_tools = mode == "on" or (mode != "off" and _needs_tools(text))
+        allowed_tools = (
+            [t for t in enabled_tools if t in ALL_TOOL_IDS]
+            if enabled_tools is not None
+            else list(DEFAULT_ENABLED_TOOLS)
+        )
+        allowed_set = set(allowed_tools)
+        use_tools = bool(allowed_tools) and (mode == "on" or (mode != "off" and _needs_tools(text)))
+        turn_usage: dict[str, Any] = {
+            "turn_in": 0,
+            "turn_out": 0,
+            "turn_total": 0,
+            "calls": 0,
+            "context_window": getattr(active_provider, "context_window", None),
+        }
+
+        def _capture_usage() -> None:
+            lu = getattr(active_provider, "last_usage", None)
+            if not isinstance(lu, dict):
+                return
+            p_tok = int(lu.get("prompt_tokens") or 0)
+            c_tok = int(lu.get("completion_tokens") or 0)
+            t_tok = int(lu.get("total_tokens") or (p_tok + c_tok))
+            turn_usage["turn_in"] += p_tok
+            turn_usage["turn_out"] += c_tok
+            turn_usage["turn_total"] += t_tok
+            turn_usage["calls"] += 1
+            if lu.get("context_window"):
+                turn_usage["context_window"] = lu["context_window"]
+            elif getattr(active_provider, "context_window", None):
+                turn_usage["context_window"] = active_provider.context_window
 
         from llm.redaction import redact_payload
         from llm.token_vault import TokenVault
@@ -983,11 +1080,13 @@ class AgentChatManager:
                     vault,
                 )
                 raw = active_provider.complete_json(CHAT_SYSTEM_PROMPT, json.dumps(wire_payload, indent=2))
+                _capture_usage()
                 decision = _parse_json_object(raw)
                 final_message = vault.restore(_extract_reply_text(decision, raw))
                 if not final_message:
                     final_message = "I could not parse a valid response from the model."
             else:
+                active_system_prompt = _build_tool_system_prompt(allowed_tools)
                 scratchpad: list[dict[str, Any]] = []
                 final_message = ""
                 manager_task_id: str | None = None
@@ -999,11 +1098,18 @@ class AgentChatManager:
                         },
                         vault,
                     )
-                    raw = active_provider.complete_json(SYSTEM_PROMPT, json.dumps(wire_payload, indent=2))
+                    raw = active_provider.complete_json(active_system_prompt, json.dumps(wire_payload, indent=2))
+                    _capture_usage()
                     decision = _parse_json_object(raw)
                     dtype = str(decision.get("type") or "").strip().lower()
                     if dtype == "tool" or (decision.get("tool") and dtype != "reply"):
                         tool_name = str(decision.get("tool") or "").strip()
+                        if tool_name not in allowed_set:
+                            scratchpad.append({
+                                "tool": tool_name,
+                                "result": {"error": f"Tool '{tool_name}' is disabled in this chat."},
+                            })
+                            continue
                         if manager_task_id is None and tool_name in {
                             "spawn_agent", "start_investigation", "suggest_rule_tune",
                             "propose_notable_update", "propose_rule_update",
@@ -1067,11 +1173,14 @@ class AgentChatManager:
         finally:
             vault.close()
 
-        reply = self._append_message(thread_id, "assistant", final_message, tool_calls=tool_trace)
         elapsed_s = round(time.monotonic() - turn_started, 2)
+        usage_record = {**turn_usage, "elapsed_seconds": elapsed_s} if turn_usage["calls"] else None
+        reply = self._append_message(thread_id, "assistant", final_message, tool_calls=tool_trace, usage=usage_record)
+        thread_usage = self.get_thread_usage(thread_id)
         print(
             f"[agent] chat turn model={model or 'default'} worker={worker_model or model or 'default'} "
-            f"tools={use_tools} steps={len(tool_trace)} elapsed={elapsed_s}s",
+            f"tools={use_tools} enabled={len(allowed_tools)} steps={len(tool_trace)} "
+            f"in={turn_usage['turn_in']} out={turn_usage['turn_out']} elapsed={elapsed_s}s",
             flush=True,
         )
         return {
@@ -1080,6 +1189,14 @@ class AgentChatManager:
             "tool_calls": tool_trace,
             "tools_enabled": use_tools,
             "elapsed_seconds": elapsed_s,
+            "usage": {
+                **turn_usage,
+                "session_in": thread_usage["prompt_tokens"],
+                "session_out": thread_usage["completion_tokens"],
+                "session_total": thread_usage["total_tokens"],
+                "session_calls": thread_usage["calls"],
+                "context_window": thread_usage["context_window"],
+            },
             "model_used": model or "default",
             "worker_model_used": worker_model or model or "default",
         }

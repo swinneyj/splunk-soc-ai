@@ -2652,6 +2652,11 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .agent-role-badge.cve_hunt{border-color:rgba(244,63,94,.5);color:#fecdd3;background:rgba(136,19,55,.35)}
 .agent-task-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
 .agent-task-payload{font-family:Consolas,monospace;font-size:.74rem;background:#050912;border:1px solid rgba(148,163,184,.18);border-radius:6px;padding:.45rem .6rem;white-space:pre-wrap;word-break:break-word;margin:0}
+.agent-tools-box{border:1px solid var(--border);border-radius:8px;background:#09111f;padding:.45rem .65rem;margin-bottom:.5rem;font-size:.76rem}
+.agent-tools-box summary{cursor:pointer;color:#cbd5e1;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.agent-tools-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:.35rem .75rem;margin-top:.5rem}
+.agent-tool-opt{display:flex;align-items:flex-start;gap:.4rem;color:#cbd5e1;margin:0;cursor:pointer;font-size:.75rem}
+.agent-tool-opt input{width:auto;margin:.15rem 0 0}
 </style>
 </head>
 <body>
@@ -2983,6 +2988,22 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
             </select>
           </label>
         </div>
+      </div>
+      <details class="agent-tools-box" id="agentToolsDrawer">
+        <summary>
+          <span id="agentToolsSummary">Available Tools</span>
+          <span class="muted" style="font-weight:400;font-size:.72rem">Only enabled tools are included in the system prompt</span>
+        </summary>
+        <div class="btn-row" style="margin:.45rem 0 .2rem;gap:.35rem">
+          <button type="button" class="secondary xs" id="agentToolsAllBtn">Enable All</button>
+          <button type="button" class="secondary xs" id="agentToolsReadOnlyBtn">Read-Only Only</button>
+          <button type="button" class="secondary xs" id="agentToolsNoneBtn">Disable All</button>
+        </div>
+        <div class="agent-tools-grid" id="agentToolsGrid"></div>
+      </details>
+      <div class="token-bar" id="agentTokenBar" hidden>
+        <span id="agentTokenText">API tokens: —</span>
+        <span id="agentContextText">Context: —</span>
       </div>
       <div class="agent-chat-log" id="agentChatLog">
         <div class="muted">Ask the SOC Orchestrator to list notables, run bounded SPL, draft rule tunes, spawn investigations, or queue approval-gated Splunk updates.</div>
@@ -5344,8 +5365,80 @@ function syncAgentModelSelectors() {
   });
 }
 
+let agentToolSpecs = [];
+const AGENT_TOOLS_STORAGE_KEY = 'splunk_soc_agent_enabled_tools_v1';
+
+function _getEnabledAgentTools() {
+  const checks = Array.from(document.querySelectorAll('#agentToolsGrid input[type="checkbox"]'));
+  if (!checks.length) return null;
+  return checks.filter(c => c.checked).map(c => c.dataset.toolId);
+}
+
+function _saveEnabledAgentTools(ids) {
+  try { localStorage.setItem(AGENT_TOOLS_STORAGE_KEY, JSON.stringify(ids)); } catch (_) {}
+  const sum = byId('agentToolsSummary');
+  if (sum) sum.textContent = `Available Tools (${ids.length}/${agentToolSpecs.length} enabled)`;
+}
+
+async function loadAgentTools() {
+  const grid = byId('agentToolsGrid');
+  if (!grid || agentToolSpecs.length) return;
+  try {
+    const res = await fetch('/api/agent/tools');
+    if (!res.ok) return;
+    const data = await res.json();
+    agentToolSpecs = data.tools || [];
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(AGENT_TOOLS_STORAGE_KEY) || 'null'); } catch (_) {}
+    const enabledSet = new Set(Array.isArray(saved) ? saved : agentToolSpecs.filter(t => t.default_enabled).map(t => t.id));
+    grid.innerHTML = agentToolSpecs.map(t => {
+      const cat = t.category === 'write_gated' ? ' <span style="color:#fde68a">(approval)</span>' : (t.category === 'spawn' ? ' <span style="color:#7dd3fc">(spawn)</span>' : '');
+      return `<label class="agent-tool-opt" title="${escHtml(t.description || '')}"><input type="checkbox" data-tool-id="${escHtml(t.id)}"${enabledSet.has(t.id) ? ' checked' : ''}><span><strong>${escHtml(t.label)}</strong>${cat}<br><span class="muted" style="font-size:.7rem">${escHtml(t.description || '')}</span></span></label>`;
+    }).join('');
+    grid.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+      cb.onchange = () => _saveEnabledAgentTools(_getEnabledAgentTools() || []);
+    });
+    _saveEnabledAgentTools(_getEnabledAgentTools() || []);
+  } catch (_) {}
+}
+
+function _renderAgentTokenBar(usage, elapsed) {
+  const bar = byId('agentTokenBar');
+  const tEl = byId('agentTokenText');
+  const cEl = byId('agentContextText');
+  if (!bar || !usage || (!usage.session_total && !usage.turn_total && !usage.calls && !usage.session_calls)) {
+    if (bar) bar.hidden = true;
+    return;
+  }
+  const fmt = n => (typeof n === 'number' ? n.toLocaleString() : '—');
+  bar.hidden = false;
+  const latStr = typeof elapsed === 'number' ? ` · ${elapsed}s` : '';
+  tEl.innerHTML = `API tokens: <strong>${fmt(usage.turn_in || 0)}</strong> in · <strong>${fmt(usage.turn_out || 0)}</strong> out · Thread total: <strong>${fmt(usage.session_total ?? usage.turn_total ?? 0)}</strong> (${usage.session_calls ?? usage.calls ?? 0} calls)${latStr}`;
+  if (typeof usage.context_window === 'number' && usage.context_window > 0 && typeof usage.turn_in === 'number') {
+    const pct = ((usage.turn_in / usage.context_window) * 100).toFixed(2);
+    cEl.innerHTML = `Context: <strong>${fmt(usage.turn_in)} / ${fmt(usage.context_window)}</strong> (${pct}%)`;
+  } else {
+    cEl.innerHTML = `Context: <strong>${fmt(usage.turn_in || 0)} / unknown</strong>`;
+  }
+}
+
+byId('agentToolsAllBtn').onclick = () => {
+  document.querySelectorAll('#agentToolsGrid input[type="checkbox"]').forEach(cb => { cb.checked = true; });
+  _saveEnabledAgentTools(_getEnabledAgentTools() || []);
+};
+byId('agentToolsReadOnlyBtn').onclick = () => {
+  const roSet = new Set(agentToolSpecs.filter(t => t.category === 'read').map(t => t.id));
+  document.querySelectorAll('#agentToolsGrid input[type="checkbox"]').forEach(cb => { cb.checked = roSet.has(cb.dataset.toolId); });
+  _saveEnabledAgentTools(_getEnabledAgentTools() || []);
+};
+byId('agentToolsNoneBtn').onclick = () => {
+  document.querySelectorAll('#agentToolsGrid input[type="checkbox"]').forEach(cb => { cb.checked = false; });
+  _saveEnabledAgentTools([]);
+};
+
 async function loadAgentThreads() {
   syncAgentModelSelectors();
+  loadAgentTools();
   try {
     const showArch = byId('agentShowArchived') && byId('agentShowArchived').checked;
     const res = await fetch('/api/agent/threads' + (showArch ? '?archived=1' : ''));
@@ -5385,6 +5478,16 @@ async function loadAgentMessages(threadId) {
     if (!res.ok) return;
     const data = await res.json();
     const msgs = data.messages || [];
+    if (data.usage) {
+      const lastU = msgs.slice().reverse().find(m => m.usage);
+      _renderAgentTokenBar({
+        turn_in: lastU ? lastU.usage.turn_in : 0,
+        turn_out: lastU ? lastU.usage.turn_out : 0,
+        session_total: data.usage.total_tokens || 0,
+        session_calls: data.usage.calls || 0,
+        context_window: data.usage.context_window || null,
+      }, lastU ? lastU.usage.elapsed_seconds : undefined);
+    }
     if (!msgs.length) {
       log.innerHTML = '<div class="muted">Start typing below to talk to the SOC Orchestrator Agent.</div>';
       return;
@@ -5425,11 +5528,13 @@ async function sendAgentMessage() {
         model: (byId('agentChatModelSelect') && byId('agentChatModelSelect').value) || (byId('modelSelect') ? byId('modelSelect').value : ''),
         worker_model: (byId('agentWorkerModelSelect') && byId('agentWorkerModelSelect').value) || '',
         tools_mode: (byId('agentToolsModeSelect') && byId('agentToolsModeSelect').value) || 'auto',
+        enabled_tools: _getEnabledAgentTools(),
       }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Agent chat failed');
     activeAgentThreadId = data.thread_id || activeAgentThreadId;
+    if (data.usage) _renderAgentTokenBar(data.usage, data.elapsed_seconds);
     setStatusMsg(statusEl, '', '');
     await loadAgentThreads();
     await loadAgentMessages(activeAgentThreadId);
@@ -5822,13 +5927,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/auto-triage":
                 self.send_json(HTTPStatus.OK, self.app.auto_triage_status())
                 return
+            if path == "/api/agent/tools":
+                from agent_chat import TOOL_SPECS
+                self.send_json(HTTPStatus.OK, {"tools": TOOL_SPECS})
+                return
             if path == "/api/agent/threads":
                 inc_arch = query.get("archived", ["0"])[0] in {"1", "true", "yes"}
                 self.send_json(HTTPStatus.OK, {"threads": self.app.agent_chat.list_threads(include_archived=inc_arch)})
                 return
             if path == "/api/agent/messages":
                 tid = query.get("thread_id", [""])[0]
-                self.send_json(HTTPStatus.OK, {"messages": self.app.agent_chat.get_messages(tid) if tid else []})
+                self.send_json(
+                    HTTPStatus.OK,
+                    {
+                        "messages": self.app.agent_chat.get_messages(tid) if tid else [],
+                        "usage": self.app.agent_chat.get_thread_usage(tid) if tid else None,
+                    },
+                )
                 return
             if path == "/api/agent/tasks":
                 self.send_json(HTTPStatus.OK, {"tasks": self.app.agent_chat.list_tasks()})
@@ -6034,6 +6149,7 @@ class Handler(BaseHTTPRequestHandler):
                         model=str(body.get("model") or ""),
                         worker_model=str(body.get("worker_model") or ""),
                         tools_mode=str(body.get("tools_mode") or "auto"),
+                        enabled_tools=body.get("enabled_tools") if isinstance(body.get("enabled_tools"), list) else None,
                     )
                     self.send_json(HTTPStatus.OK, out)
                 except ValueError as exc:

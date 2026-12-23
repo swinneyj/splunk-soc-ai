@@ -288,6 +288,44 @@ class AgentChatTests(unittest.TestCase):
             self.assertEqual(out["tool_calls"][0]["tool"], "list_agents")
             self.assertIn("analyst", out["reply"]["content"])
 
+    def test_granular_enabled_tools_debloat_prompt_and_track_tokens(self):
+        seen_systems: list[str] = []
+
+        class _MeteredProvider:
+            context_window = 100_000
+
+            def __init__(self):
+                self.last_usage = None
+                self.n = 0
+
+            def complete_json(self, system: str, user: str):
+                seen_systems.append(system)
+                self.n += 1
+                self.last_usage = {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}
+                if self.n == 1:
+                    # Attempt a disabled tool; manager must block it
+                    return {"type": "tool", "tool": "search_splunk", "args": {"spl": "index=notable"}}
+                return {"reply": "search_splunk was disabled."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(Path(tmp) / "agent_chat.sqlite3")
+            out = mgr.send_message(
+                "",
+                "search splunk for notable alerts",
+                tools_mode="on",
+                enabled_tools=["list_notables"],
+                provider=_MeteredProvider(),
+            )
+            self.assertIn("list_notables", seen_systems[0])
+            self.assertNotIn("search_splunk", seen_systems[0])
+            self.assertNotIn("propose_rule_update", seen_systems[0])
+            self.assertEqual(out["usage"]["turn_in"], 240)
+            self.assertEqual(out["usage"]["turn_out"], 60)
+            self.assertEqual(out["usage"]["session_total"], 300)
+            self.assertEqual(out["usage"]["calls"], 2)
+            self.assertEqual(out["usage"]["context_window"], 100_000)
+            self.assertEqual(mgr.get_thread_usage(out["thread_id"])["total_tokens"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()
