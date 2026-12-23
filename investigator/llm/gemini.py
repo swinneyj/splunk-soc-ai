@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -288,13 +289,16 @@ class GeminiProvider:
                     continue
                 raise
             try:
-                return json.loads(text)
+                return _parse_json_response(text)
             except json.JSONDecodeError as exc:
-                last_exc = GeminiError("Gemini returned non-JSON planner output.")
+                last_exc = GeminiError(
+                    f"Gemini returned non-JSON planner output ({exc.msg} at line {exc.lineno} col {exc.colno})."
+                )
                 if attempt == 0:
                     current_user = (
                         user
-                        + "\n\nIMPORTANT: Return ONLY a valid raw JSON object as plain text."
+                        + "\n\nIMPORTANT: Return ONLY a valid raw JSON object as plain text. "
+                        "Escape all backslashes inside JSON strings as \\\\ (e.g. Windows paths and SPL regexes)."
                     )
                     continue
                 raise last_exc from exc
@@ -666,6 +670,37 @@ def _raw_text(payload: dict[str, Any]) -> str:
         if isinstance(val, str) and val.strip():
             return val.strip()
     raise GeminiError(f"Unexpected Gemini response schema ({_schema_diagnostic(payload)}).")
+
+
+_JSON_ESCAPE_OR_BARE_RE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def _repair_invalid_json_escapes(text: str) -> str:
+    """Escape lone backslashes that are not valid JSON escape sequences (e.g. Windows paths, SPL regexes)."""
+    return _JSON_ESCAPE_OR_BARE_RE.sub(
+        lambda m: m.group(0) if m.group(1) is not None else r"\\",
+        text,
+    )
+
+
+def _parse_json_response(text: str) -> Any:
+    """Parse LLM JSON text, repairing invalid escapes and prose wrappers when needed."""
+    cleaned = _strip_json_fence(text)
+    candidates = [cleaned]
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start and (start > 0 or end < len(cleaned) - 1):
+        candidates.append(cleaned[start : end + 1])
+
+    last_exc: json.JSONDecodeError | None = None
+    for candidate in candidates:
+        for variant in (candidate, _repair_invalid_json_escapes(candidate)):
+            for strict in (True, False):
+                try:
+                    return json.loads(variant, strict=strict)
+                except json.JSONDecodeError as exc:
+                    last_exc = exc
+    raise last_exc or json.JSONDecodeError("Expecting value", cleaned, 0)
 
 
 def _strip_json_fence(text: str) -> str:

@@ -713,6 +713,35 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertIn("read-only", redacted)
         self.assertIn("utf-8", redacted)
 
+    def test_repairs_invalid_json_escapes_and_prose_wrapper(self):
+        from llm.gemini import GeminiConfig, _repair_invalid_json_escapes
+
+        # Already-valid escaped backslashes before 'u' must not be corrupted.
+        self.assertEqual(
+            _repair_invalid_json_escapes(r'{"p": "C:\\users\\alice", "u": "\u0041"}'),
+            r'{"p": "C:\\users\\alice", "u": "\u0041"}',
+        )
+        # Lone invalid escapes (Windows paths, \users, SPL regexes) are repaired.
+        bad_json = (
+            'Here is the decision:\n'
+            '{"action": "query", "spl": "index=Windows path=C:\\Users\\alice\\System32 '
+            '| rex \\"id=(?<id>\\d+)\\" | head 10", "note": "line1\nline2"}\n'
+            'Done.'
+        )
+        provider = GeminiProvider(GeminiConfig(
+            api_key="test-key",
+            endpoint_url="https://genai-gateway.example.invalid/v1/chat/completions",
+        ))
+        with patch(
+            "llm.gemini._urlopen",
+            return_value=_FakeResponse({"choices": [{"message": {"content": bad_json}}]}),
+        ):
+            payload = provider.complete_json("sys", "user")
+        self.assertEqual(payload["action"], "query")
+        self.assertIn(r"C:\Users\alice\System32", payload["spl"])
+        self.assertIn(r"\d+", payload["spl"])
+        self.assertEqual(payload["note"], "line1\nline2")
+
 
 if __name__ == "__main__":
     unittest.main()
