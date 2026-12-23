@@ -271,8 +271,34 @@ class InvestigationWebApp:
         self._bind_history_db()
         self._init_history_db()
         self._load_persisted_jobs()
+        from agent_chat import AgentChatManager
+        self.agent_chat = AgentChatManager(
+            self._history_db.with_name(self._history_db.stem + "_agent_chat.sqlite3"),
+            list_notables_fn=lambda status="open": self.list_notables(status=status),
+            list_jobs_fn=self.list_jobs,
+            job_status_fn=self._safe_job_status,
+            stage_notable_fn=self.stage_notable,
+            start_job_fn=lambda jid, model="", live=True: self.start_job(jid, model=model or None, live=live),
+            suggest_tune_fn=self.suggest_rule_tune,
+            search_splunk_fn=self._agent_search_splunk,
+            update_notable_fn=self.update_notable,
+            apply_rule_update_fn=self.apply_rule_update,
+        )
         threading.Thread(target=self._auto_triage_loop, daemon=True).start()
         atexit.register(self.cleanup)
+
+    def _safe_job_status(self, job_id: str) -> dict[str, Any] | None:
+        try:
+            return self.job_status(job_id)
+        except KeyError:
+            return None
+
+    def _agent_search_splunk(self, spl: str, earliest: str, latest: str, max_rows: int) -> list[dict[str, Any]]:
+        if not investigator.runner.splunk_connected(self.environment):
+            raise RuntimeError("No Splunk environment connected (switch Target to lab or cloud-es).")
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=max_rows)
+        result = client.search("agent-chat-readonly", spl, earliest, latest)
+        return result.rows[:max_rows]
 
     def _bind_history_db(self) -> None:
         db_override = os.environ.get("SPLUNK_INVESTIGATOR_SQLITE", "").strip()
@@ -2545,6 +2571,16 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .status-msg{font-size:.78rem;margin-top:.35rem}
 .status-msg.ok{color:#6ee7b7}
 .status-msg.err{color:#fda4af}
+.agent-chat-log{display:flex;flex-direction:column;gap:.65rem;max-height:58vh;min-height:18rem;overflow-y:auto;padding:.75rem;border:1px solid var(--border);border-radius:8px;background:#070c17}
+.agent-msg{padding:.65rem .8rem;border-radius:8px;border:1px solid var(--border);max-width:85%;font-size:.86rem;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+.agent-msg.user{align-self:flex-end;background:rgba(37,99,235,.22);border-color:rgba(59,130,246,.4)}
+.agent-msg.assistant{align-self:flex-start;background:#0f172a;border-color:rgba(148,163,184,.25)}
+.agent-tool-badges{display:flex;flex-wrap:wrap;gap:.35rem;margin-bottom:.45rem}
+.agent-tool-badge{font-size:.7rem;padding:.14rem .48rem;border-radius:999px;border:1px solid rgba(56,189,248,.35);background:rgba(7,89,133,.25);color:#7dd3fc}
+.agent-tool-badge.err{border-color:rgba(244,63,94,.45);background:rgba(136,19,55,.25);color:#fda4af}
+.agent-task-card{border:1px solid var(--border);border-radius:8px;background:#09111f;padding:.75rem .9rem;margin-bottom:.6rem;display:flex;flex-direction:column;gap:.4rem}
+.agent-task-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+.agent-task-payload{font-family:Consolas,monospace;font-size:.74rem;background:#050912;border:1px solid rgba(148,163,184,.18);border-radius:6px;padding:.45rem .6rem;white-space:pre-wrap;word-break:break-word;margin:0}
 </style>
 </head>
 <body>
@@ -2559,6 +2595,8 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     <button class="tab" id="cveTab" type="button">CVE Hunt</button>
     <button class="tab" id="historyTab" type="button">Recent runs</button>
     <button class="tab" id="redactTab" type="button">Redact Text</button>
+    <button class="tab" id="agentChatTab" type="button">Agent Chat</button>
+    <button class="tab" id="activeAgentsTab" type="button">Active Agents</button>
   </nav>
   <div class="badges" id="envBadges">
     <label class="env-switch">
@@ -2846,6 +2884,32 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <div id="redactStatus" class="muted" style="margin-top:.5rem;font-size:.8rem"></div>
       <label for="redactOutput">Redacted output (safe to share)</label>
       <textarea id="redactOutput" rows="7" readonly placeholder="Redacted text will appear here..."></textarea>
+    </div>
+
+    <div id="agentChatPanel" hidden>
+      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap">
+        <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+          <select id="agentThreadSelect" style="min-width:220px;margin:0"></select>
+          <button id="agentNewThreadBtn" type="button" class="secondary xs">New Chat</button>
+        </div>
+        <span class="muted" style="font-size:.76rem">Redacted tool-calling loop · Splunk CAC calls serialized</span>
+      </div>
+      <div class="agent-chat-log" id="agentChatLog">
+        <div class="muted">Ask the SOC Orchestrator to list notables, run bounded SPL, draft rule tunes, spawn investigations, or queue approval-gated Splunk updates.</div>
+      </div>
+      <div style="display:flex;gap:.5rem;margin-top:.65rem;align-items:flex-end">
+        <textarea id="agentChatInput" rows="2" placeholder="Ask the SOC Agent... (Enter to send, Shift+Enter for newline)" style="flex:1;margin:0"></textarea>
+        <button id="agentChatSendBtn" type="button" style="height:2.5rem">Send</button>
+      </div>
+      <div id="agentChatStatus" class="status-msg"></div>
+    </div>
+
+    <div id="activeAgentsPanel" hidden>
+      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap">
+        <span class="muted" style="font-size:.8rem">All spawned investigations, searches, rule tunes, and pending approvals.</span>
+        <button id="agentTasksRefreshBtn" type="button" class="secondary xs">Refresh</button>
+      </div>
+      <div id="agentTasksList"><span class="muted">No spawned agent tasks yet.</span></div>
     </div>
 
     <div class="review-box" id="reviewBox" hidden>
@@ -3165,7 +3229,10 @@ const TAB_LABELS = {
   cve: 'CVE Hunt',
   history: 'Recent runs',
   redact: 'Redact Text',
+  agentChat: 'Agent Chat',
+  activeAgents: 'Active Agents',
 };
+let agentTasksTimer = null;
 function syncConsoleVisibility() {
   const card = byId('investigationConsoleCard');
   const mainEl = document.querySelector('main');
@@ -3186,13 +3253,21 @@ function syncConsoleVisibility() {
 }
 function setActiveTab(tab) {
   currentTopTab = tab;
-  ['evidence', 'notable', 'cve', 'history', 'redact'].forEach(name => {
+  ['evidence', 'notable', 'cve', 'history', 'redact', 'agentChat', 'activeAgents'].forEach(name => {
     byId(name + 'Tab').classList.toggle('active', name === tab);
     byId(name + 'Panel').hidden = name !== tab;
   });
   syncConsoleVisibility();
   if (tab === 'history') loadHistory();
   if (tab === 'cve' && !cveLoadedOnce) loadCveFeed('priority', false);
+  if (tab === 'agentChat') loadAgentThreads();
+  if (tab === 'activeAgents') {
+    loadAgentTasks();
+    if (!agentTasksTimer) agentTasksTimer = setInterval(() => { if (currentTopTab === 'activeAgents') loadAgentTasks(); }, 3000);
+  } else if (agentTasksTimer) {
+    clearInterval(agentTasksTimer);
+    agentTasksTimer = null;
+  }
 }
 byId('activeConsoleChip').onclick = () => setActiveTab(consoleOriginTab);
 byId('activeConsoleChip').onkeydown = ev => {
@@ -3203,6 +3278,8 @@ byId('notableTab').onclick = () => setActiveTab('notable');
 byId('cveTab').onclick = () => setActiveTab('cve');
 byId('historyTab').onclick = () => setActiveTab('history');
 byId('redactTab').onclick = () => setActiveTab('redact');
+byId('agentChatTab').onclick = () => setActiveTab('agentChat');
+byId('activeAgentsTab').onclick = () => setActiveTab('activeAgents');
 
 let cveCurrentTab = 'priority';
 let cveLoadedOnce = false;
@@ -5132,6 +5209,183 @@ byId('jumpToRuleEditorBtn').onclick = async () => {
 ['modelSelect', 'thinkingEffort', 'conclusionModelSelect'].forEach(id => {
   if (byId(id)) byId(id).addEventListener('change', updateModelConfigSummary);
 });
+
+// --- Agent Chat & Active Agents ---
+let activeAgentThreadId = '';
+
+async function loadAgentThreads() {
+  try {
+    const res = await fetch('/api/agent/threads');
+    if (!res.ok) return;
+    const data = await res.json();
+    const sel = byId('agentThreadSelect');
+    const threads = data.threads || [];
+    if (!threads.length) {
+      sel.innerHTML = '<option value="">Default new chat</option>';
+      activeAgentThreadId = '';
+      return;
+    }
+    if (!activeAgentThreadId || !threads.some(t => t.id === activeAgentThreadId)) {
+      activeAgentThreadId = threads[0].id;
+    }
+    sel.innerHTML = threads.map(t => `<option value="${escHtml(t.id)}"${t.id === activeAgentThreadId ? ' selected' : ''}>${escHtml(t.title)}</option>`).join('');
+    await loadAgentMessages(activeAgentThreadId);
+  } catch (_) {}
+}
+
+async function loadAgentMessages(threadId) {
+  const log = byId('agentChatLog');
+  if (!threadId) return;
+  try {
+    const res = await fetch('/api/agent/messages?thread_id=' + encodeURIComponent(threadId));
+    if (!res.ok) return;
+    const data = await res.json();
+    const msgs = data.messages || [];
+    if (!msgs.length) {
+      log.innerHTML = '<div class="muted">Start typing below to talk to the SOC Orchestrator Agent.</div>';
+      return;
+    }
+    log.innerHTML = msgs.map(m => {
+      const tcs = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      const badges = tcs.length
+        ? '<div class="agent-tool-badges">' + tcs.map(tc =>
+            `<span class="agent-tool-badge${tc.ok === false ? ' err' : ''}" title="${escHtml(tc.summary || '')}">${escHtml(tc.tool)}: ${escHtml(tc.summary || '')}</span>`
+          ).join('') + '</div>'
+        : '';
+      return `<div class="agent-msg ${m.role === 'user' ? 'user' : 'assistant'}">${badges}${escHtml(m.content)}</div>`;
+    }).join('');
+    log.scrollTop = log.scrollHeight;
+  } catch (_) {}
+}
+
+async function sendAgentMessage() {
+  const input = byId('agentChatInput');
+  const statusEl = byId('agentChatStatus');
+  const btn = byId('agentChatSendBtn');
+  const text = (input.value || '').trim();
+  if (!text) return;
+  btn.disabled = true;
+  input.value = '';
+  const startedAt = Date.now();
+  setStatusMsg(statusEl, 'Agent thinking / running tools... (0s)', '');
+  const timer = setInterval(() => {
+    setStatusMsg(statusEl, `Agent thinking / running tools... (${Math.round((Date.now() - startedAt) / 1000)}s)`, '');
+  }, 1000);
+  try {
+    const res = await fetch('/api/agent/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        thread_id: activeAgentThreadId,
+        message: text,
+        model: byId('modelSelect') ? byId('modelSelect').value : '',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Agent chat failed');
+    activeAgentThreadId = data.thread_id || activeAgentThreadId;
+    setStatusMsg(statusEl, '', '');
+    await loadAgentThreads();
+    await loadAgentMessages(activeAgentThreadId);
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Agent chat failed'), 'err');
+  } finally {
+    clearInterval(timer);
+    btn.disabled = false;
+  }
+}
+
+async function loadAgentTasks() {
+  const container = byId('agentTasksList');
+  try {
+    const res = await fetch('/api/agent/tasks');
+    if (!res.ok) return;
+    const data = await res.json();
+    const tasks = data.tasks || [];
+    if (!tasks.length) {
+      container.innerHTML = '<span class="muted">No spawned agent tasks yet.</span>';
+      return;
+    }
+    container.innerHTML = tasks.map(t => {
+      const st = String(t.status || 'running').toLowerCase();
+      const pillCls = st === 'completed' ? 'ok' : (st === 'failed' || st === 'rejected' ? 'err' : (st === 'pending_approval' ? 'warn' : 'ro'));
+      const payloadHtml = t.approval_payload ? `<pre class="agent-task-payload">${escHtml(JSON.stringify(t.approval_payload, null, 2))}</pre>` : '';
+      const approveBtns = st === 'pending_approval'
+        ? `<div class="btn-row" style="margin:0"><button type="button" class="xs success agent-approve-btn" data-id="${escHtml(t.id)}">Approve &amp; Apply</button><button type="button" class="xs danger agent-reject-btn" data-id="${escHtml(t.id)}">Reject</button></div>`
+        : '';
+      const openBtn = t.job_id
+        ? `<button type="button" class="xs secondary agent-open-job-btn" data-job="${escHtml(t.job_id)}">Open in Console</button>`
+        : '';
+      const elapsed = typeof t.elapsed_seconds === 'number' ? `<span class="muted" style="font-size:.74rem">${t.elapsed_seconds}s</span>` : '';
+      return `<div class="agent-task-card">
+        <div class="agent-task-head">
+          <strong>${escHtml(t.title)}</strong>
+          <div style="display:flex;gap:.4rem;align-items:center">
+            ${elapsed}
+            <span class="badge ${pillCls}">${escHtml(st.replace('_', ' ').toUpperCase())}</span>
+            ${openBtn}
+          </div>
+        </div>
+        <div class="muted" style="font-size:.78rem">${escHtml(t.task_type)}${t.summary ? ' · ' + escHtml(t.summary) : ''}</div>
+        ${payloadHtml}
+        ${approveBtns}
+      </div>`;
+    }).join('');
+    container.querySelectorAll('.agent-approve-btn').forEach(btn => {
+      btn.onclick = () => decideAgentTask(btn.dataset.id, 'approve');
+    });
+    container.querySelectorAll('.agent-reject-btn').forEach(btn => {
+      btn.onclick = () => decideAgentTask(btn.dataset.id, 'reject');
+    });
+    container.querySelectorAll('.agent-open-job-btn').forEach(btn => {
+      btn.onclick = async () => {
+        const jid = btn.dataset.job;
+        const r = await fetch('/api/submissions/' + jid);
+        if (!r.ok) return;
+        const d = await r.json();
+        jobId = jid;
+        consoleOriginTab = 'history';
+        setActiveTab('history');
+        closeStream();
+        clearTerminal();
+        renderStatus(d);
+        if (d.state === 'running') connectStream(jid);
+      };
+    });
+  } catch (_) {}
+}
+
+async function decideAgentTask(taskId, decision) {
+  try {
+    const res = await fetch('/api/agent/tasks/' + encodeURIComponent(taskId) + '/decision', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({decision}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Action failed');
+    await loadAgentTasks();
+  } catch (err) {
+    alert(friendlyFetchError(err, 'Failed to ' + decision + ' task'));
+  }
+}
+
+byId('agentNewThreadBtn').onclick = async () => {
+  const res = await fetch('/api/agent/threads', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({title: 'New SOC Chat'})});
+  if (!res.ok) return;
+  const data = await res.json();
+  activeAgentThreadId = data.thread.id;
+  await loadAgentThreads();
+};
+byId('agentThreadSelect').onchange = async ev => {
+  activeAgentThreadId = ev.target.value;
+  await loadAgentMessages(activeAgentThreadId);
+};
+byId('agentChatSendBtn').onclick = sendAgentMessage;
+byId('agentChatInput').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendAgentMessage(); }
+});
+byId('agentTasksRefreshBtn').onclick = loadAgentTasks;
 </script>
 </body>
 </html>
@@ -5295,6 +5549,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/auto-triage":
                 self.send_json(HTTPStatus.OK, self.app.auto_triage_status())
+                return
+            if path == "/api/agent/threads":
+                self.send_json(HTTPStatus.OK, {"threads": self.app.agent_chat.list_threads()})
+                return
+            if path == "/api/agent/messages":
+                tid = query.get("thread_id", [""])[0]
+                self.send_json(HTTPStatus.OK, {"messages": self.app.agent_chat.get_messages(tid) if tid else []})
+                return
+            if path == "/api/agent/tasks":
+                self.send_json(HTTPStatus.OK, {"tasks": self.app.agent_chat.list_tasks()})
                 return
             match_events = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/events", path)
             if match_events:
@@ -5483,6 +5747,38 @@ class Handler(BaseHTTPRequestHandler):
             match_cve = re.fullmatch(r"/api/cves/([A-Za-z0-9-]+)/investigate", path)
             if match_cve:
                 self.send_json(HTTPStatus.OK, self.app.investigate_cve(match_cve.group(1), payload or {}))
+                return
+            if path == "/api/agent/threads":
+                title = str((payload or {}).get("title") or "New SOC Chat")
+                self.send_json(HTTPStatus.OK, {"thread": self.app.agent_chat.create_thread(title)})
+                return
+            if path == "/api/agent/chat":
+                body = payload or {}
+                try:
+                    out = self.app.agent_chat.send_message(
+                        str(body.get("thread_id") or ""),
+                        str(body.get("message") or ""),
+                        model=str(body.get("model") or ""),
+                    )
+                    self.send_json(HTTPStatus.OK, out)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            match_agent_decision = re.fullmatch(r"/api/agent/tasks/([A-Za-z0-9_-]+)/decision", path)
+            if match_agent_decision:
+                body = payload or {}
+                try:
+                    res = self.app.agent_chat.decide_task(
+                        match_agent_decision.group(1),
+                        str(body.get("decision") or ""),
+                    )
+                    self.send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
         except (KeyError, ValueError, json.JSONDecodeError) as exc:

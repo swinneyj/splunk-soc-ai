@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from agent_chat import AgentChatManager, _is_safe_readonly_spl
+
+
+class AgentChatTests(unittest.TestCase):
+    def test_blocks_unbounded_and_mutating_spl(self):
+        self.assertFalse(_is_safe_readonly_spl("index=* | head 10")[0])
+        self.assertFalse(_is_safe_readonly_spl("index=notable | delete")[0])
+        self.assertFalse(_is_safe_readonly_spl("index=notable | outputlookup foo.csv")[0])
+        self.assertTrue(_is_safe_readonly_spl("index=notable | stats count by search_name")[0])
+
+    def test_tool_loop_spawns_investigation_and_persists_tasks(self):
+        staged: list[dict] = []
+        started: list[str] = []
+
+        class _FakeProvider:
+            def __init__(self):
+                self.calls = 0
+
+            def complete_json(self, system: str, user: str):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"type": "tool", "tool": "list_notables", "args": {"status": "open"}, "note": "Checking queue"}
+                if self.calls == 2:
+                    return {"type": "tool", "tool": "start_investigation", "args": {"event_id": "evt-42"}, "note": "Starting triage"}
+                return {"type": "reply", "message": "Spawned an investigation for evt-42."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "agent_chat.sqlite3"
+            mgr = AgentChatManager(
+                db,
+                list_notables_fn=lambda status="open": [
+                    {"event_id": "evt-42", "search_name": "Test Rule", "urgency": "high", "src_host": "app01.corp.internal"}
+                ],
+                stage_notable_fn=lambda row: (staged.append(row) or "job-abc"),
+                start_job_fn=lambda jid, model="", live=True: (started.append(jid) or {"id": jid, "state": "running"}),
+                job_status_fn=lambda jid: {"id": jid, "state": "completed", "elapsed_seconds": 42, "assessment": {"verdict": "False Positive", "recommended_disposition": "Resolved"}},
+            )
+            thread = mgr.create_thread("Triage high urgency")
+            out = mgr.send_message(thread["id"], "Please investigate the open high urgency alert", provider=_FakeProvider())
+            self.assertEqual(out["reply"]["content"], "Spawned an investigation for evt-42.")
+            self.assertEqual(len(out["tool_calls"]), 2)
+            self.assertEqual(started, ["job-abc"])
+            self.assertEqual(len(staged), 1)
+
+            # Re-open from SQLite to confirm persistence + live status merge
+            reloaded = AgentChatManager(
+                db,
+                job_status_fn=lambda jid: {"id": jid, "state": "completed", "elapsed_seconds": 42, "assessment": {"verdict": "False Positive", "recommended_disposition": "Resolved"}},
+            )
+            self.assertEqual(len(reloaded.get_messages(thread["id"])), 2)
+            tasks = reloaded.list_tasks()
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0]["job_id"], "job-abc")
+            self.assertEqual(tasks[0]["status"], "completed")
+            self.assertIn("False Positive", tasks[0]["summary"])
+
+    def test_tool_step_cap_prevents_infinite_loop(self):
+        class _LoopProvider:
+            def complete_json(self, system: str, user: str):
+                return {"type": "tool", "tool": "list_recent_runs", "args": {"limit": 5}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(Path(tmp) / "agent_chat.sqlite3", list_jobs_fn=lambda: [])
+            out = mgr.send_message("", "loop forever", provider=_LoopProvider())
+            self.assertEqual(len(out["tool_calls"]), 5)
+            self.assertIn("maximum tool steps", out["reply"]["content"].lower())
+
+    def test_write_actions_require_explicit_approval(self):
+        applied_notables: list[dict] = []
+        applied_rules: list[dict] = []
+
+        class _WriteProposalProvider:
+            def __init__(self):
+                self.step = 0
+
+            def complete_json(self, system: str, user: str):
+                self.step += 1
+                if self.step == 1:
+                    return {
+                        "type": "tool",
+                        "tool": "propose_notable_update",
+                        "args": {"event_id": "evt-7", "status": "Resolved", "comment": "False positive"},
+                    }
+                if self.step == 2:
+                    return {
+                        "type": "tool",
+                        "tool": "propose_rule_update",
+                        "args": {"search_name": "Test Rule", "proposed_search": "index=nix UID=splunk", "rationale": "Fix PID reuse"},
+                    }
+                return {"type": "reply", "message": "Queued both updates for your approval."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(
+                Path(tmp) / "agent_chat.sqlite3",
+                update_notable_fn=lambda **kw: (applied_notables.append(kw) or {"ok": True}),
+                apply_rule_update_fn=lambda **kw: (applied_rules.append(kw) or {"ok": True}),
+            )
+            mgr.send_message("", "Close evt-7 and tune Test Rule", provider=_WriteProposalProvider())
+            # Nothing executes before analyst approval
+            self.assertEqual(applied_notables, [])
+            self.assertEqual(applied_rules, [])
+            tasks = mgr.list_tasks()
+            self.assertEqual(len(tasks), 2)
+            self.assertTrue(all(t["status"] == "pending_approval" for t in tasks))
+
+            notable_task = next(t for t in tasks if t["task_type"] == "approval_notable_update")
+            rule_task = next(t for t in tasks if t["task_type"] == "approval_rule_update")
+            mgr.decide_task(notable_task["id"], "approve")
+            mgr.decide_task(rule_task["id"], "reject")
+
+            self.assertEqual(len(applied_notables), 1)
+            self.assertEqual(applied_notables[0]["event_id"], "evt-7")
+            self.assertEqual(applied_rules, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
