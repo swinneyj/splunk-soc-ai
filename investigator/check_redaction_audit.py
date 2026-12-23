@@ -110,7 +110,7 @@ def scan_redacted_text(text: str) -> list[tuple[str, str]]:
             findings.append(("LOG_USER", match.group(0)[:80]))
 
     for match in LOG_USER_PHRASE_RE.finditer(text):
-        if _is_redactable_user(match.group(2)):
+        if _is_redactable_user(match.group(3)):
             findings.append(("LOG_USER_PHRASE", match.group(0)[:80]))
 
     for match in LOG_HOST_ASSIGN_RE.finditer(text):

@@ -41,7 +41,7 @@ LOG_USER_ASSIGN_RE = re.compile(
     r'(?i)\b(acct|user|username|src_user|dest_user|target_user|ruser|luser|suser|duser)\s*=\s*"?([A-Za-z][A-Za-z0-9._-]{1,63})"?'
 )
 LOG_USER_PHRASE_RE = re.compile(
-    r"(?i)\b(for(?:\s+invalid)?\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-|session\s+(?:opened|closed)\s+for\s+user(?:\s+\S+\s+by)?)\s+([A-Za-z][A-Za-z0-9._-]{2,63})(?=\(|$|[\s,;])"
+    r"""(?i)\b(for(?:\s+invalid)?\s+user|of\s+user|by\s+user|as\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-|session\s+(?:opened|closed)\s+for\s+user(?:\s+\S+\s+by)?)\s+(["']?)([A-Za-z][A-Za-z0-9._-]{2,63})\2(?=["'\s,;()]|$)"""
 )
 LOG_HOST_ASSIGN_RE = re.compile(
     r'(?i)\b(host|hostname|src_host|dest_host|orig_host|dvc)\s*=\s*"?([A-Za-z0-9][A-Za-z0-9._-]{2,63})"?'
@@ -201,10 +201,11 @@ def redact_text(text: str, vault: TokenVault) -> str:
     redacted = LOG_USER_ASSIGN_RE.sub(_log_user_assign, redacted)
 
     def _log_user_phrase(match: re.Match[str]) -> str:
-        user_part = match.group(2)
+        quote = match.group(2)
+        user_part = match.group(3)
         if not _is_redactable_user(user_part):
             return match.group(0)
-        return f"{match.group(1)} {vault.intern('USER', user_part)}"
+        return f"{match.group(1)} {quote}{vault.intern('USER', user_part)}{quote}"
 
     redacted = LOG_USER_PHRASE_RE.sub(_log_user_phrase, redacted)
 

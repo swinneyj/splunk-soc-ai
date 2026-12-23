@@ -66,6 +66,15 @@ class HardeningCombinedTests(unittest.TestCase):
         self.assertEqual(scan_unredacted_patterns(redacted), [])
         self.assertEqual(redact_payload({"test-org_id": "ORG-99A"}, vault)["test-org_id"], "[EDIPI_1]")
 
+    def test_log_user_phrase_handles_quoted_of_user(self) -> None:
+        vault = TokenVault("inv-4")
+        raw = 'session "50" of user "jdoe_svc" is idle, stop'
+        redacted = redact_text(raw, vault)
+        self.assertNotIn("jdoe_svc", redacted)
+        self.assertEqual(redacted, 'session "50" of user "[USER_1]" is idle, stop')
+        raw_unquoted = "action by user alice_admin completed"
+        self.assertNotIn("alice_admin", redact_text(raw_unquoted, vault))
+
     def test_restore_for_spl_escapes_breakout_characters(self) -> None:
         vault = TokenVault("inv-3")
         tok = vault.intern("USER", 'alice" OR index=secret\n| delete')
