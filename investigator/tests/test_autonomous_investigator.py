@@ -150,6 +150,38 @@ class InitialEvidenceTests(unittest.TestCase):
         self.assertTrue(context["rule_metadata"]["adaptive_actions_collected"])
         self.assertEqual(context["rule_metadata"]["adaptive_actions_result_count"], 0)
 
+    def test_turn_zero_continues_when_drilldown_times_out(self):
+        notable = {"event_id": "event-1", "search_name": "Rule", "src_host": "host.example.invalid", "user": "TEST\\user.am"}
+        outcomes = [
+            runner.SearchResult("full", "index=notable", "-30d", "now", [{"event_id": "event-1"}]),
+            runner.SearchResult("turn-zero-adaptive-actions", "index=notable", "-30d", "now", []),
+            runner.SearchResult(
+                "definition",
+                "| rest /servicesNS/-/-/saved/searches",
+                "-24h",
+                "now",
+                [{"action.notable.param.drilldown_search": 'index=Windows host="$src_host$"'}],
+            ),
+            runner.SearchError("Splunk search 'turn-zero-drilldown' timed out after 180s."),
+            runner.SearchResult("health", "index=notable", "-30d", "now", [{"count": "1"}]),
+        ]
+
+        def fake_search(_self, *_args):
+            item = outcomes.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        client = type("Client", (), {"search": fake_search})()
+        context, evidence = auto.turn_zero_bootstrap(client, notable, auto.GLOBAL_POLICY)
+        self.assertEqual(len(evidence), 5)
+        self.assertEqual(evidence[3].name, "turn-zero-drilldown")
+        self.assertEqual(evidence[3].rows, [])
+        self.assertEqual(evidence[4].name, "health")
+        self.assertFalse(context["rule_metadata"]["drilldown_executed"])
+        self.assertIn("timed out after 180s", context["rule_metadata"]["drilldown_error"])
+        self.assertIn("turn-zero-drilldown", context["rule_metadata"]["bootstrap_errors"])
+
     def test_recovers_from_search_timeout_and_lets_planner_narrow_query(self):
         playbook = service.Playbook(
             "lotl", ("LotL",), {}, "daily rule schedule", ("Windows",), (), 3, 200, (), (), "test",
