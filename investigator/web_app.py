@@ -4584,6 +4584,52 @@ async function loadRuleDefinition(explicitName) {
   }
 }
 
+const tuneResultsByKey = {};
+function _tuneKeyFor(ruleName, assessment) {
+  const a = assessment || {};
+  return String(ruleName || '').trim() + '||' + String(a.tuning_recommendation || '').trim();
+}
+function _applyTuneResult(data) {
+  const banner = byId('tuneBanner');
+  const pill = byId('tuneTargetPill');
+  const rationaleEl = byId('tuneRationaleText');
+  const statusEl = byId('ruleEditorStatus');
+  const target = String(data.target || 'none').toLowerCase();
+  const labels = {
+    correlation: 'CORRELATION SEARCH',
+    drilldown: 'DRILLDOWN SEARCH',
+    both: 'BOTH SEARCHES',
+    none: 'NO TUNING SUGGESTED',
+  };
+  pill.textContent = labels[target] || 'NO TUNING SUGGESTED';
+  pill.className = 'tune-pill ' + (labels[target] ? target : 'none');
+  rationaleEl.textContent = data.rationale || (target === 'none' ? 'No tuning suggested.' : '');
+  banner.hidden = false;
+  const nextSearch = (target === 'correlation' || target === 'both') ? (data.proposed_search || '') : '';
+  const nextDd = (target === 'drilldown' || target === 'both') ? (data.proposed_drilldown || '') : '';
+  byId('ruleSearchEdit').value = nextSearch;
+  byId('ruleDrilldownEdit').value = nextDd;
+  byId('ruleSearchEdit').placeholder = nextSearch ? '' : (target === 'drilldown' ? 'No tuning suggested for correlation search.' : 'No tuning suggested.');
+  byId('ruleDrilldownEdit').placeholder = nextDd ? '' : (target === 'correlation' ? 'No tuning suggested for drilldown search.' : 'No tuning suggested.');
+  byId('splModalSearchEdit').value = nextSearch;
+  byId('splModalDrilldownEdit').value = nextDd;
+  autoSizeSplArea(byId('ruleSearchEdit'));
+  autoSizeSplArea(byId('ruleDrilldownEdit'));
+  if (target !== 'none') {
+    setStatusMsg(statusEl, 'Suggestion ready.', 'ok');
+    return true;
+  }
+  resetRuleApproval();
+  byId('ruleDiffContainer').hidden = true;
+  byId('ruleApprovalBar').hidden = true;
+  if (data.source === 'error' || data.source === 'offline') {
+    setStatusMsg(statusEl, data.rationale || 'Could not generate tuning suggestion.', 'err');
+  } else {
+    setStatusMsg(statusEl, 'No tuning suggested.', '');
+  }
+  return false;
+}
+
 async function suggestRuleTune() {
   const statusEl = byId('ruleEditorStatus');
   if (!loadedRuleDef) {
@@ -4592,8 +4638,6 @@ async function suggestRuleTune() {
   }
   const assessment = (lastAssessmentContext && lastAssessmentContext.assessment) || {};
   const banner = byId('tuneBanner');
-  const pill = byId('tuneTargetPill');
-  const rationaleEl = byId('tuneRationaleText');
   byId('suggestTuneBtn').disabled = true;
   banner.hidden = true;
   byId('ruleDiffContainer').hidden = true;
@@ -4621,39 +4665,12 @@ async function suggestRuleTune() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to generate tuning suggestion');
-    const target = String(data.target || 'none').toLowerCase();
-    const labels = {
-      correlation: 'CORRELATION SEARCH',
-      drilldown: 'DRILLDOWN SEARCH',
-      both: 'BOTH SEARCHES',
-      none: 'NO TUNING SUGGESTED',
-    };
-    pill.textContent = labels[target] || 'NO TUNING SUGGESTED';
-    pill.className = 'tune-pill ' + (labels[target] ? target : 'none');
-    rationaleEl.textContent = data.rationale || (target === 'none' ? 'No tuning suggested.' : '');
-    banner.hidden = false;
-    const nextSearch = (target === 'correlation' || target === 'both') ? (data.proposed_search || '') : '';
-    const nextDd = (target === 'drilldown' || target === 'both') ? (data.proposed_drilldown || '') : '';
-    byId('ruleSearchEdit').value = nextSearch;
-    byId('ruleDrilldownEdit').value = nextDd;
-    byId('ruleSearchEdit').placeholder = nextSearch ? '' : (target === 'drilldown' ? 'No tuning suggested for correlation search.' : 'No tuning suggested.');
-    byId('ruleDrilldownEdit').placeholder = nextDd ? '' : (target === 'correlation' ? 'No tuning suggested for drilldown search.' : 'No tuning suggested.');
-    byId('splModalSearchEdit').value = nextSearch;
-    byId('splModalDrilldownEdit').value = nextDd;
-    autoSizeSplArea(byId('ruleSearchEdit'));
-    autoSizeSplArea(byId('ruleDrilldownEdit'));
-    if (target !== 'none') {
-      setStatusMsg(statusEl, 'Suggestion ready.', 'ok');
+    if (data.source !== 'error') {
+      tuneResultsByKey[_tuneKeyFor(loadedRuleDef.title, assessment)] = data;
+    }
+    const hasEdit = _applyTuneResult(data);
+    if (hasEdit) {
       await previewRuleDiff(false);
-    } else {
-      resetRuleApproval();
-      byId('ruleDiffContainer').hidden = true;
-      byId('ruleApprovalBar').hidden = true;
-      if (data.source === 'error' || data.source === 'offline') {
-        setStatusMsg(statusEl, data.rationale || 'Could not generate tuning suggestion.', 'err');
-      } else {
-        setStatusMsg(statusEl, 'No tuning suggested.', '');
-      }
     }
   } catch (err) {
     setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to generate tuning suggestion'), 'err');
@@ -5050,9 +5067,23 @@ byId('jumpToRuleEditorBtn').onclick = async () => {
   setWorkspaceTab('rule');
   byId('ruleEditorCard').open = true;
   const rn = byId('ruleNameInput').value.trim();
+  const assessment = (lastAssessmentContext && lastAssessmentContext.assessment) || {};
+  const cacheKey = _tuneKeyFor(rn, assessment);
+  const cached = rn ? tuneResultsByKey[cacheKey] : null;
   if (rn && (!loadedRuleDef || loadedRuleDef.title !== rn)) {
     const ok = await loadRuleDefinition(rn);
-    if (ok) await suggestRuleTune();
+    if (!ok) return;
+    if (cached) {
+      const hasEdit = _applyTuneResult(cached);
+      if (hasEdit) await previewRuleDiff(false);
+    } else {
+      await suggestRuleTune();
+    }
+  } else if (loadedRuleDef && cached) {
+    if (!byId('ruleSearchEdit').value && !byId('ruleDrilldownEdit').value && byId('tuneBanner').hidden) {
+      const hasEdit = _applyTuneResult(cached);
+      if (hasEdit) await previewRuleDiff(false);
+    }
   } else if (loadedRuleDef) {
     await suggestRuleTune();
   }
