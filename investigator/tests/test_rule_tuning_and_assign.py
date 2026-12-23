@@ -322,6 +322,68 @@ class TestTuningAndRuleEditor(unittest.TestCase):
                     dd_tuned["proposed_drilldown"],
                     'index=nix sourcetype="linux_audit" (host="$dest$" OR node="$dest$") "$audit_id$"',
                 )
+
+                # Prose-wrapped nested JSON with alias key is parsed cleanly
+                class _WrappedProseProvider:
+                    def complete_json(self, system_prompt: str, user_prompt: str):
+                        return (
+                            'Here is the updated rule:\n'
+                            '```json\n'
+                            '{"result":{"target":"correlation","reason":"Enforce UID continuity","new_search":"index=nix UID=splunk"}}\n'
+                            '```'
+                        )
+
+                wrapped = app.suggest_rule_tune(
+                    search_name="Endpoint - Splunkd Unexpected Child Process - Rule",
+                    current_search="index=nix",
+                    current_drilldown="",
+                    tuning_recommendation='Enforce UID="splunk" on the Linux branch.',
+                    provider=_WrappedProseProvider(),
+                )
+                self.assertEqual(wrapped["target"], "correlation")
+                self.assertEqual(wrapped["proposed_search"], "index=nix UID=splunk")
+                self.assertEqual(wrapped["rationale"], "Enforce UID continuity")
+
+                # Empty/invalid JSON does not silently fake "No tuning suggested."
+                class _EmptyProvider:
+                    def complete_json(self, system_prompt: str, user_prompt: str):
+                        return {}
+
+                empty = app.suggest_rule_tune(
+                    search_name="Endpoint - Splunkd Unexpected Child Process - Rule",
+                    current_search="index=nix",
+                    current_drilldown="",
+                    tuning_recommendation='Enforce UID="splunk" on the Linux branch.',
+                    provider=_EmptyProvider(),
+                )
+                self.assertEqual(empty["target"], "none")
+                self.assertEqual(empty["source"], "error")
+                self.assertIn("did not include a usable SPL edit", empty["rationale"])
+
+                # Exact alternate schema observed from live Gemini response
+                class _TunedKeysProvider:
+                    def complete_json(self, system_prompt: str, user_prompt: str):
+                        return {
+                            "search_name": "Endpoint - Splunkd Unexpected Child Process - Rule",
+                            "verdict": "False Positive",
+                            "root_cause": "24h PID reuse on Linux audit logs.",
+                            "changes_summary": "Enforce UID=splunk continuity in Linux branch.",
+                            "tuned_correlation_search": 'index=nix sourcetype=linux_audit UID="splunk"',
+                            "tuned_drilldown_search": 'index=nix sourcetype=linux_audit node="$device_host$" UID="splunk"',
+                            "validation_notes": "Verify against historical false positives.",
+                        }
+
+                alt = app.suggest_rule_tune(
+                    search_name="Endpoint - Splunkd Unexpected Child Process - Rule",
+                    current_search="index=nix sourcetype=linux_audit",
+                    current_drilldown='index=nix sourcetype=linux_audit node="$device_host$"',
+                    tuning_recommendation='Enforce UID="splunk" on the Linux branch.',
+                    provider=_TunedKeysProvider(),
+                )
+                self.assertEqual(alt["target"], "both")
+                self.assertEqual(alt["proposed_search"], 'index=nix sourcetype=linux_audit UID="splunk"')
+                self.assertEqual(alt["proposed_drilldown"], 'index=nix sourcetype=linux_audit node="$device_host$" UID="splunk"')
+                self.assertEqual(alt["rationale"], "Enforce UID=splunk continuity in Linux branch.")
             finally:
                 app.cleanup()
 

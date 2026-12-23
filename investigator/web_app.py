@@ -1091,6 +1091,10 @@ class InvestigationWebApp:
         if (not rec_text and not verdict_summary) or (
             rec_text and any(m in lower_rec for m in no_tune_markers) and len(rec_text) < 160
         ):
+            print(
+                f"[web] suggest_rule_tune heuristic=none rec_len={len(rec_text)} has_summary={bool(verdict_summary)}",
+                flush=True,
+            )
             return {
                 "target": "none",
                 "rationale": rec_text or "No tuning suggested.",
@@ -1177,6 +1181,7 @@ class InvestigationWebApp:
             )
             user_prompt = json.dumps(redacted, indent=2)
             raw_resp = active_provider.complete_json(system_prompt, user_prompt)
+            parse_failed = False
             if isinstance(raw_resp, str):
                 text_resp = raw_resp.strip()
                 if text_resp.startswith("```"):
@@ -1184,32 +1189,73 @@ class InvestigationWebApp:
                 try:
                     raw_resp = json.loads(text_resp)
                 except json.JSONDecodeError:
-                    raw_resp = {}
+                    obj_match = re.search(r"\{.*\}", text_resp, flags=re.DOTALL)
+                    if obj_match:
+                        try:
+                            raw_resp = json.loads(obj_match.group(0))
+                        except json.JSONDecodeError:
+                            raw_resp = {}
+                            parse_failed = True
+                    else:
+                        raw_resp = {}
+                        parse_failed = True
             if not isinstance(raw_resp, dict):
                 raw_resp = {}
+                parse_failed = True
+            for wrapper_key in ("result", "suggestion", "tuning", "recommendation", "data"):
+                nested = raw_resp.get(wrapper_key)
+                if isinstance(nested, dict) and not any(
+                    k in raw_resp for k in ("target", "proposed_search", "proposed_drilldown")
+                ):
+                    raw_resp = nested
+                    break
+            raw_keys = sorted(str(k) for k in raw_resp.keys())
             target = str(raw_resp.get("target") or "none").strip().lower()
             if target not in {"correlation", "drilldown", "both", "none"}:
                 target = "none"
-            rationale = vault.restore(str(raw_resp.get("rationale") or "").strip())
+            raw_rationale = (
+                raw_resp.get("rationale")
+                or raw_resp.get("reason")
+                or raw_resp.get("explanation")
+                or raw_resp.get("changes_summary")
+                or raw_resp.get("root_cause")
+                or raw_resp.get("summary")
+                or ""
+            )
+            if isinstance(raw_rationale, list):
+                raw_rationale = " ".join(str(x).strip() for x in raw_rationale if str(x).strip())
+            rationale = vault.restore(str(raw_rationale).strip())
             raw_ps = vault.restore(str(
                 raw_resp.get("proposed_search")
+                or raw_resp.get("tuned_correlation_search")
+                or raw_resp.get("tuned_search")
                 or raw_resp.get("updated_search")
                 or raw_resp.get("correlation_search")
+                or raw_resp.get("new_search")
+                or raw_resp.get("search")
                 or ""
             ).strip())
             raw_pd = vault.restore(str(
                 raw_resp.get("proposed_drilldown")
+                or raw_resp.get("tuned_drilldown_search")
+                or raw_resp.get("tuned_drilldown")
                 or raw_resp.get("updated_drilldown")
                 or raw_resp.get("drilldown_search")
+                or raw_resp.get("new_drilldown")
+                or raw_resp.get("drilldown")
                 or ""
             ).strip())
+            norm_cur_s = (current_search or "").replace("\r\n", "\n").strip()
+            norm_cur_d = (current_drilldown or "").replace("\r\n", "\n").strip()
+            norm_ps = raw_ps.replace("\r\n", "\n").strip()
+            norm_pd = raw_pd.replace("\r\n", "\n").strip()
             # If the model returned modified SPL without setting target, infer it.
             if target == "none" and (
-                (raw_ps and raw_ps != current_search) or (raw_pd and raw_pd != current_drilldown)
+                (norm_ps and norm_ps != norm_cur_s) or (norm_pd and norm_pd != norm_cur_d)
             ):
-                target = "both" if (raw_ps and raw_pd) else ("correlation" if raw_ps else "drilldown")
-            proposed_search = raw_ps if (target in {"correlation", "both"} and raw_ps and raw_ps != current_search) else ""
-            proposed_dd = raw_pd if (target in {"drilldown", "both"} and raw_pd and raw_pd != current_drilldown) else ""
+                target = "both" if (norm_ps and norm_pd) else ("correlation" if norm_ps else "drilldown")
+            proposed_search = raw_ps if (target in {"correlation", "both"} and norm_ps and norm_ps != norm_cur_s) else ""
+            proposed_dd = raw_pd if (target in {"drilldown", "both"} and norm_pd and norm_pd != norm_cur_d) else ""
             # Deterministic fallback: if the recommendation explicitly quotes a new drill-down
             # SPL inside backticks and the model missed it, extract it directly.
             if not proposed_dd and rec_text:
@@ -1220,12 +1266,27 @@ class InvestigationWebApp:
                 )
                 if dd_match:
                     candidate_dd = dd_match.group(1).strip()
-                    if candidate_dd and candidate_dd != current_drilldown.strip():
+                    if candidate_dd and candidate_dd.replace("\r\n", "\n").strip() != norm_cur_d:
                         proposed_dd = candidate_dd
                         if not rationale or rationale.lower() == "no tuning suggested.":
                             rationale = rec_text
             if not proposed_search and not proposed_dd:
                 target = "none"
+                if (parse_failed or not raw_keys) and rec_text:
+                    print(
+                        f"[web] suggest_rule_tune parse_failed={parse_failed} raw_keys={raw_keys} rec_len={len(rec_text)}",
+                        flush=True,
+                    )
+                    return {
+                        "target": "none",
+                        "rationale": (
+                            "Model response did not include a usable SPL edit "
+                            f"(keys={raw_keys or 'none'}). Try Suggest Tune again or edit the SPL manually."
+                        ),
+                        "proposed_search": "",
+                        "proposed_drilldown": "",
+                        "source": "error",
+                    }
                 if not rationale:
                     rationale = "No tuning suggested."
             elif proposed_search and proposed_dd:
@@ -1234,6 +1295,10 @@ class InvestigationWebApp:
                 target = "correlation"
             else:
                 target = "drilldown"
+            print(
+                f"[web] suggest_rule_tune target={target} keys={raw_keys} ps_len={len(proposed_search)} pd_len={len(proposed_dd)}",
+                flush=True,
+            )
             return {
                 "target": target,
                 "rationale": rationale or ("Suggested tuning ready to review." if target != "none" else "No tuning suggested."),
@@ -2446,6 +2511,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .diff-hunk{color:#93c5fd;font-weight:600;margin-top:.2rem}
 .diff-ctx{color:#94a3b8}
 .approval-bar{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;margin-top:.65rem;padding:.55rem .7rem;border:1px solid #3f3f46;background:#0d1424;border-radius:8px}
+.approval-bar[hidden]{display:none}
 .approval-bar label{margin:0;display:flex;align-items:center;gap:.45rem;color:#fcd34d;font-size:.82rem;font-weight:600;cursor:pointer}
 .btn-approve{background:#059669;color:#ecfdf5;border:1px solid #10b981;font-weight:700}
 .btn-approve:disabled{background:#1f2937;color:#6b7280;border-color:#374151;cursor:not-allowed}
@@ -2466,6 +2532,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .spl-split-head{display:flex;align-items:center;justify-content:space-between;gap:.4rem;flex-wrap:wrap;font-size:.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em}
 .spl-area-ro{background:#070c17;color:#94a3b8;border-color:rgba(148,163,184,.14)}
 .tune-banner{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;padding:.5rem .7rem;border-radius:8px;border:1px solid var(--border);background:#09111f;margin:.5rem 0;font-size:.8rem}
+.tune-banner[hidden]{display:none}
 .tune-pill{font-size:.67rem;font-weight:700;padding:.14rem .48rem;border-radius:999px;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
 .tune-pill.correlation{background:rgba(245,158,11,.2);color:#fde68a;border:1px solid rgba(245,158,11,.45)}
 .tune-pill.drilldown{background:rgba(56,189,248,.18);color:#7dd3fc;border:1px solid rgba(56,189,248,.45)}
@@ -4517,6 +4584,52 @@ async function loadRuleDefinition(explicitName) {
   }
 }
 
+const tuneResultsByKey = {};
+function _tuneKeyFor(ruleName, assessment) {
+  const a = assessment || {};
+  return String(ruleName || '').trim() + '||' + String(a.tuning_recommendation || '').trim();
+}
+function _applyTuneResult(data) {
+  const banner = byId('tuneBanner');
+  const pill = byId('tuneTargetPill');
+  const rationaleEl = byId('tuneRationaleText');
+  const statusEl = byId('ruleEditorStatus');
+  const target = String(data.target || 'none').toLowerCase();
+  const labels = {
+    correlation: 'CORRELATION SEARCH',
+    drilldown: 'DRILLDOWN SEARCH',
+    both: 'BOTH SEARCHES',
+    none: 'NO TUNING SUGGESTED',
+  };
+  pill.textContent = labels[target] || 'NO TUNING SUGGESTED';
+  pill.className = 'tune-pill ' + (labels[target] ? target : 'none');
+  rationaleEl.textContent = data.rationale || (target === 'none' ? 'No tuning suggested.' : '');
+  banner.hidden = false;
+  const nextSearch = (target === 'correlation' || target === 'both') ? (data.proposed_search || '') : '';
+  const nextDd = (target === 'drilldown' || target === 'both') ? (data.proposed_drilldown || '') : '';
+  byId('ruleSearchEdit').value = nextSearch;
+  byId('ruleDrilldownEdit').value = nextDd;
+  byId('ruleSearchEdit').placeholder = nextSearch ? '' : (target === 'drilldown' ? 'No tuning suggested for correlation search.' : 'No tuning suggested.');
+  byId('ruleDrilldownEdit').placeholder = nextDd ? '' : (target === 'correlation' ? 'No tuning suggested for drilldown search.' : 'No tuning suggested.');
+  byId('splModalSearchEdit').value = nextSearch;
+  byId('splModalDrilldownEdit').value = nextDd;
+  autoSizeSplArea(byId('ruleSearchEdit'));
+  autoSizeSplArea(byId('ruleDrilldownEdit'));
+  if (target !== 'none') {
+    setStatusMsg(statusEl, 'Suggestion ready.', 'ok');
+    return true;
+  }
+  resetRuleApproval();
+  byId('ruleDiffContainer').hidden = true;
+  byId('ruleApprovalBar').hidden = true;
+  if (data.source === 'error' || data.source === 'offline') {
+    setStatusMsg(statusEl, data.rationale || 'Could not generate tuning suggestion.', 'err');
+  } else {
+    setStatusMsg(statusEl, 'No tuning suggested.', '');
+  }
+  return false;
+}
+
 async function suggestRuleTune() {
   const statusEl = byId('ruleEditorStatus');
   if (!loadedRuleDef) {
@@ -4525,13 +4638,16 @@ async function suggestRuleTune() {
   }
   const assessment = (lastAssessmentContext && lastAssessmentContext.assessment) || {};
   const banner = byId('tuneBanner');
-  const pill = byId('tuneTargetPill');
-  const rationaleEl = byId('tuneRationaleText');
   byId('suggestTuneBtn').disabled = true;
   banner.hidden = true;
   byId('ruleDiffContainer').hidden = true;
   byId('ruleApprovalBar').hidden = true;
-  setStatusMsg(statusEl, 'Generating tuning suggestion...', '');
+  const tuneStartedAt = Date.now();
+  setStatusMsg(statusEl, 'Generating tuning suggestion... (0s)', '');
+  const tuneTimer = setInterval(() => {
+    const secs = Math.round((Date.now() - tuneStartedAt) / 1000);
+    setStatusMsg(statusEl, `Generating tuning suggestion... (${secs}s)`, '');
+  }, 1000);
   try {
     const res = await fetch('/api/rules/suggest-tune', {
       method: 'POST',
@@ -4549,39 +4665,17 @@ async function suggestRuleTune() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to generate tuning suggestion');
-    const target = String(data.target || 'none').toLowerCase();
-    const labels = {
-      correlation: 'CORRELATION SEARCH',
-      drilldown: 'DRILLDOWN SEARCH',
-      both: 'BOTH SEARCHES',
-      none: 'NO TUNING SUGGESTED',
-    };
-    pill.textContent = labels[target] || 'NO TUNING SUGGESTED';
-    pill.className = 'tune-pill ' + (labels[target] ? target : 'none');
-    rationaleEl.textContent = data.rationale || (target === 'none' ? 'No tuning suggested.' : '');
-    banner.hidden = false;
-    const nextSearch = (target === 'correlation' || target === 'both') ? (data.proposed_search || '') : '';
-    const nextDd = (target === 'drilldown' || target === 'both') ? (data.proposed_drilldown || '') : '';
-    byId('ruleSearchEdit').value = nextSearch;
-    byId('ruleDrilldownEdit').value = nextDd;
-    byId('ruleSearchEdit').placeholder = nextSearch ? '' : (target === 'drilldown' ? 'No tuning suggested for correlation search.' : 'No tuning suggested.');
-    byId('ruleDrilldownEdit').placeholder = nextDd ? '' : (target === 'correlation' ? 'No tuning suggested for drilldown search.' : 'No tuning suggested.');
-    byId('splModalSearchEdit').value = nextSearch;
-    byId('splModalDrilldownEdit').value = nextDd;
-    autoSizeSplArea(byId('ruleSearchEdit'));
-    autoSizeSplArea(byId('ruleDrilldownEdit'));
-    if (target !== 'none') {
-      setStatusMsg(statusEl, 'Suggestion ready.', 'ok');
+    if (data.source !== 'error') {
+      tuneResultsByKey[_tuneKeyFor(loadedRuleDef.title, assessment)] = data;
+    }
+    const hasEdit = _applyTuneResult(data);
+    if (hasEdit) {
       await previewRuleDiff(false);
-    } else {
-      resetRuleApproval();
-      byId('ruleDiffContainer').hidden = true;
-      byId('ruleApprovalBar').hidden = true;
-      setStatusMsg(statusEl, 'No tuning suggested.', '');
     }
   } catch (err) {
     setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to generate tuning suggestion'), 'err');
   } finally {
+    clearInterval(tuneTimer);
     byId('suggestTuneBtn').disabled = false;
   }
 }
@@ -4973,9 +5067,23 @@ byId('jumpToRuleEditorBtn').onclick = async () => {
   setWorkspaceTab('rule');
   byId('ruleEditorCard').open = true;
   const rn = byId('ruleNameInput').value.trim();
+  const assessment = (lastAssessmentContext && lastAssessmentContext.assessment) || {};
+  const cacheKey = _tuneKeyFor(rn, assessment);
+  const cached = rn ? tuneResultsByKey[cacheKey] : null;
   if (rn && (!loadedRuleDef || loadedRuleDef.title !== rn)) {
     const ok = await loadRuleDefinition(rn);
-    if (ok) await suggestRuleTune();
+    if (!ok) return;
+    if (cached) {
+      const hasEdit = _applyTuneResult(cached);
+      if (hasEdit) await previewRuleDiff(false);
+    } else {
+      await suggestRuleTune();
+    }
+  } else if (loadedRuleDef && cached) {
+    if (!byId('ruleSearchEdit').value && !byId('ruleDrilldownEdit').value && byId('tuneBanner').hidden) {
+      const hasEdit = _applyTuneResult(cached);
+      if (hasEdit) await previewRuleDiff(false);
+    }
   } else if (loadedRuleDef) {
     await suggestRuleTune();
   }
