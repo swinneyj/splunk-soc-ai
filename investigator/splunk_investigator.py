@@ -1172,17 +1172,35 @@ def _fetch_saved_search_via_spl(
         spl = (
             "| rest /servicesNS/-/-/saved/searches splunk_server=local "
             f"| where {where_clause} "
-            "| table title eai:acl.app eai:acl.owner search "
+            "| table title eai:acl.app eai:acl.owner eai:acl.sharing search "
             "action.notable.param.drilldown_search action.notable.param.drilldown_searches "
             "action.notable.param.drilldown_earliest_offset action.notable.param.drilldown_latest_offset "
             "updated description disabled"
         )
         res = client.search("fetch-saved-search-definition", spl, "-1h", "now")
         if res.rows:
-            row = res.rows[0]
+            # Prefer shared ES definitions (app/global, owner=nobody) over any
+            # private/user-scoped duplicate of the same title.
+            def _rank(r: dict[str, Any]) -> tuple[int, int, str]:
+                sharing = str(r.get("eai:acl.sharing") or "").strip().lower()
+                own = str(r.get("eai:acl.owner") or "").strip().lower()
+                app_name = str(r.get("eai:acl.app") or "").strip().lower()
+                sharing_score = 0 if sharing in {"global", "app"} else 1
+                owner_score = 0 if own == "nobody" else 1
+                app_score = 0 if app_name == "splunkenterprisesecuritysuite" else 1
+                return (sharing_score + app_score, owner_score, str(r.get("updated") or ""))
+
+            ranked = sorted(res.rows, key=_rank)
+            row = ranked[0]
+            match_count = len(res.rows)
+            other_copies = [
+                f"{r.get('eai:acl.owner')}/{r.get('eai:acl.app')} ({r.get('eai:acl.sharing') or 'unknown'})"
+                for r in ranked[1:5]
+            ]
             break
     if row is None:
         raise SearchError(f"Saved search '{clean_name}' was not found via Splunk REST.")
+    sharing_val = str(row.get("eai:acl.sharing") or "").strip().lower()
     singular_dd = str(row.get("action.notable.param.drilldown_search") or "").strip()
     raw_plural = str(row.get("action.notable.param.drilldown_searches") or "").strip()
     plural_list: list[dict[str, Any]] = []
@@ -1200,6 +1218,9 @@ def _fetch_saved_search_via_spl(
         "title": str(row.get("title") or clean_name),
         "app": str(row.get("eai:acl.app") or app or "SplunkEnterpriseSecuritySuite"),
         "owner": str(row.get("eai:acl.owner") or owner or "nobody"),
+        "sharing": sharing_val,
+        "match_count": match_count,
+        "other_copies": other_copies,
         "search": str(row.get("search") or ""),
         "drilldown_search": singular_dd,
         "drilldown_searches_raw": raw_plural,
