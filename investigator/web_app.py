@@ -977,7 +977,15 @@ class InvestigationWebApp:
                 "Switch Target to Lab Splunk or Enterprise Cloud ES."
             )
         client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
-        return client.get_saved_search(search_name, app=app, owner=owner)
+        defn = client.get_saved_search(search_name, app=app, owner=owner)
+        if defn.get("match_count", 1) > 1:
+            print(
+                f"[web] get_rule_definition title={defn.get('title')!r} matches={defn.get('match_count')} "
+                f"chosen={defn.get('owner')}/{defn.get('app')}/{defn.get('sharing') or 'unknown'} "
+                f"others={defn.get('other_copies')}",
+                flush=True,
+            )
+        return defn
 
     @staticmethod
     def _build_rule_diff_payload(
@@ -1376,7 +1384,13 @@ class InvestigationWebApp:
             raise ValueError("Correlation search SPL cannot be empty.")
         client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
         resolved_app = str(current.get("app") or app or "SplunkEnterpriseSecuritySuite")
-        resolved_owner = str(current.get("owner") or owner or "nobody")
+        sharing_val = str(current.get("sharing") or "").strip().lower()
+        # For app/global-shared ES correlation searches, update the shared
+        # "nobody" namespace rather than creating/updating a private user copy.
+        if sharing_val in {"app", "global"}:
+            resolved_owner = "nobody"
+        else:
+            resolved_owner = str(current.get("owner") or owner or "nobody")
         response = client.update_saved_search(
             str(current.get("title") or search_name),
             resolved_owner,
