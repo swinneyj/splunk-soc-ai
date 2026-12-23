@@ -105,7 +105,12 @@ class AgentChatTests(unittest.TestCase):
                 update_notable_fn=lambda **kw: (applied_notables.append(kw) or {"ok": True}),
                 apply_rule_update_fn=lambda **kw: (applied_rules.append(kw) or {"ok": True}),
             )
-            mgr.send_message("", "Close evt-7 and tune Test Rule", provider=_WriteProposalProvider())
+            mgr.send_message(
+                "",
+                "Close evt-7 and tune Test Rule",
+                enabled_tools=["propose_notable_update", "propose_rule_update"],
+                provider=_WriteProposalProvider(),
+            )
             # Nothing executes before analyst approval
             self.assertEqual(applied_notables, [])
             self.assertEqual(applied_rules, [])
