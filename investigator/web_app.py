@@ -1091,6 +1091,10 @@ class InvestigationWebApp:
         if (not rec_text and not verdict_summary) or (
             rec_text and any(m in lower_rec for m in no_tune_markers) and len(rec_text) < 160
         ):
+            print(
+                f"[web] suggest_rule_tune heuristic=none rec_len={len(rec_text)} has_summary={bool(verdict_summary)}",
+                flush=True,
+            )
             return {
                 "target": "none",
                 "rationale": rec_text or "No tuning suggested.",
@@ -1177,6 +1181,7 @@ class InvestigationWebApp:
             )
             user_prompt = json.dumps(redacted, indent=2)
             raw_resp = active_provider.complete_json(system_prompt, user_prompt)
+            parse_failed = False
             if isinstance(raw_resp, str):
                 text_resp = raw_resp.strip()
                 if text_resp.startswith("```"):
@@ -1184,32 +1189,58 @@ class InvestigationWebApp:
                 try:
                     raw_resp = json.loads(text_resp)
                 except json.JSONDecodeError:
-                    raw_resp = {}
+                    obj_match = re.search(r"\{.*\}", text_resp, flags=re.DOTALL)
+                    if obj_match:
+                        try:
+                            raw_resp = json.loads(obj_match.group(0))
+                        except json.JSONDecodeError:
+                            raw_resp = {}
+                            parse_failed = True
+                    else:
+                        raw_resp = {}
+                        parse_failed = True
             if not isinstance(raw_resp, dict):
                 raw_resp = {}
+                parse_failed = True
+            for wrapper_key in ("result", "suggestion", "tuning", "recommendation", "data"):
+                nested = raw_resp.get(wrapper_key)
+                if isinstance(nested, dict) and not any(
+                    k in raw_resp for k in ("target", "proposed_search", "proposed_drilldown")
+                ):
+                    raw_resp = nested
+                    break
+            raw_keys = sorted(str(k) for k in raw_resp.keys())
             target = str(raw_resp.get("target") or "none").strip().lower()
             if target not in {"correlation", "drilldown", "both", "none"}:
                 target = "none"
-            rationale = vault.restore(str(raw_resp.get("rationale") or "").strip())
+            rationale = vault.restore(str(raw_resp.get("rationale") or raw_resp.get("reason") or raw_resp.get("explanation") or "").strip())
             raw_ps = vault.restore(str(
                 raw_resp.get("proposed_search")
                 or raw_resp.get("updated_search")
                 or raw_resp.get("correlation_search")
+                or raw_resp.get("new_search")
+                or raw_resp.get("search")
                 or ""
             ).strip())
             raw_pd = vault.restore(str(
                 raw_resp.get("proposed_drilldown")
                 or raw_resp.get("updated_drilldown")
                 or raw_resp.get("drilldown_search")
+                or raw_resp.get("new_drilldown")
+                or raw_resp.get("drilldown")
                 or ""
             ).strip())
+            norm_cur_s = (current_search or "").replace("\r\n", "\n").strip()
+            norm_cur_d = (current_drilldown or "").replace("\r\n", "\n").strip()
+            norm_ps = raw_ps.replace("\r\n", "\n").strip()
+            norm_pd = raw_pd.replace("\r\n", "\n").strip()
             # If the model returned modified SPL without setting target, infer it.
             if target == "none" and (
-                (raw_ps and raw_ps != current_search) or (raw_pd and raw_pd != current_drilldown)
+                (norm_ps and norm_ps != norm_cur_s) or (norm_pd and norm_pd != norm_cur_d)
             ):
-                target = "both" if (raw_ps and raw_pd) else ("correlation" if raw_ps else "drilldown")
-            proposed_search = raw_ps if (target in {"correlation", "both"} and raw_ps and raw_ps != current_search) else ""
-            proposed_dd = raw_pd if (target in {"drilldown", "both"} and raw_pd and raw_pd != current_drilldown) else ""
+                target = "both" if (norm_ps and norm_pd) else ("correlation" if norm_ps else "drilldown")
+            proposed_search = raw_ps if (target in {"correlation", "both"} and norm_ps and norm_ps != norm_cur_s) else ""
+            proposed_dd = raw_pd if (target in {"drilldown", "both"} and norm_pd and norm_pd != norm_cur_d) else ""
             # Deterministic fallback: if the recommendation explicitly quotes a new drill-down
             # SPL inside backticks and the model missed it, extract it directly.
             if not proposed_dd and rec_text:
@@ -1220,12 +1251,27 @@ class InvestigationWebApp:
                 )
                 if dd_match:
                     candidate_dd = dd_match.group(1).strip()
-                    if candidate_dd and candidate_dd != current_drilldown.strip():
+                    if candidate_dd and candidate_dd.replace("\r\n", "\n").strip() != norm_cur_d:
                         proposed_dd = candidate_dd
                         if not rationale or rationale.lower() == "no tuning suggested.":
                             rationale = rec_text
             if not proposed_search and not proposed_dd:
                 target = "none"
+                if (parse_failed or not raw_keys) and rec_text:
+                    print(
+                        f"[web] suggest_rule_tune parse_failed={parse_failed} raw_keys={raw_keys} rec_len={len(rec_text)}",
+                        flush=True,
+                    )
+                    return {
+                        "target": "none",
+                        "rationale": (
+                            "Model response did not include a usable SPL edit "
+                            f"(keys={raw_keys or 'none'}). Try Suggest Tune again or edit the SPL manually."
+                        ),
+                        "proposed_search": "",
+                        "proposed_drilldown": "",
+                        "source": "error",
+                    }
                 if not rationale:
                     rationale = "No tuning suggested."
             elif proposed_search and proposed_dd:
@@ -1234,6 +1280,10 @@ class InvestigationWebApp:
                 target = "correlation"
             else:
                 target = "drilldown"
+            print(
+                f"[web] suggest_rule_tune target={target} keys={raw_keys} ps_len={len(proposed_search)} pd_len={len(proposed_dd)}",
+                flush=True,
+            )
             return {
                 "target": target,
                 "rationale": rationale or ("Suggested tuning ready to review." if target != "none" else "No tuning suggested."),
@@ -4584,7 +4634,11 @@ async function suggestRuleTune() {
       resetRuleApproval();
       byId('ruleDiffContainer').hidden = true;
       byId('ruleApprovalBar').hidden = true;
-      setStatusMsg(statusEl, 'No tuning suggested.', '');
+      if (data.source === 'error' || data.source === 'offline') {
+        setStatusMsg(statusEl, data.rationale || 'Could not generate tuning suggestion.', 'err');
+      } else {
+        setStatusMsg(statusEl, 'No tuning suggested.', '');
+      }
     }
   } catch (err) {
     setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to generate tuning suggestion'), 'err');
