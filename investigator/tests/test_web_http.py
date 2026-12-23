@@ -78,14 +78,15 @@ class WebHttpTests(unittest.TestCase):
                 body = json.loads(response.read())
                 self.assertEqual(response.status, 200)
                 self.assertEqual(body["environment"]["id"], "local")
-                connection.request(
-                    "POST",
-                    "/api/environment",
-                    body=json.dumps({"environment": "cloud-es"}),
-                    headers={"Content-Type": "application/json"},
-                )
-                response = connection.getresponse()
-                body = json.loads(response.read())
+                with patch.dict(web.os.environ, {"SPLUNK_CLOUD_ES_URL": ""}, clear=False):
+                    connection.request(
+                        "POST",
+                        "/api/environment",
+                        body=json.dumps({"environment": "cloud-es"}),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    response = connection.getresponse()
+                    body = json.loads(response.read())
                 self.assertEqual(response.status, 200)
                 self.assertEqual(body["environment"]["id"], "cloud-es")
                 self.assertTrue(body["environment"]["base_url"].startswith("https://splunk-cloud.test"))

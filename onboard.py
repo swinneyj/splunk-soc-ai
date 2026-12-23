@@ -88,6 +88,44 @@ def _read_env_value(key: str, default: str = "") -> str:
     return default
 
 
+def step_cac_auth() -> None:
+    """On Windows cloud-es, offer the one-time interactive CAC login if not cached yet."""
+    env_name = _read_env_value("SPLUNK_INVESTIGATOR_ENVIRONMENT", "local").lower()
+    if env_name != "cloud-es" or os.name != "nt":
+        return
+    transport = _read_env_value("SPLUNK_INVESTIGATOR_CLOUD_TRANSPORT", "cac").lower()
+    if transport == "python":
+        return
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if not local_app_data:
+        return
+    cfg_path = Path(local_app_data) / "CloudEsSplunk" / "config.json"
+    if cfg_path.is_file():
+        return
+    ps_script = ROOT / "splunk_helpers" / "Invoke-CloudEsSplunkRest.ps1"
+    if not ps_script.is_file():
+        return
+    print("\n[auth] First-time Cloud ES CAC login not cached yet.")
+    ans = input("  Run interactive CAC cert picker & save DPAPI credential now? [Y/n]: ").strip().lower()
+    if ans in {"n", "no"}:
+        return
+    cmd = [
+        "powershell.exe",
+        "-ExecutionPolicy", "Bypass",
+        "-File", str(ps_script),
+        "-ForceReauth",
+        "-SaveCredential",
+        "-Search", "index=notable | head 1",
+    ]
+    base_url = _read_env_value("SPLUNK_CLOUD_ES_URL", "")
+    username = _read_env_value("SPLUNK_CLOUD_USERNAME", "")
+    if base_url:
+        cmd.extend(["-BaseUrl", base_url])
+    if username:
+        cmd.extend(["-Username", username])
+    subprocess.run(cmd, cwd=ROOT, check=False)
+
+
 def step_launch(python_exe: str, launch: bool, skip_launch: bool, port: int) -> None:
     print("\n[5/5] Web UI launch...")
     if skip_launch:
@@ -121,6 +159,8 @@ def main() -> int:
     step_env(python_exe, args.mode, args.force_env)
     if not args.skip_tests:
         step_tests(python_exe)
+    if not args.skip_launch:
+        step_cac_auth()
     step_launch(python_exe, args.launch, args.skip_launch, args.port)
     return 0
 

@@ -182,7 +182,7 @@ class WebSubmissionTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             workspace = Path(directory)
             db_path = workspace / "splunk_investigations_cloud_es.sqlite3"
-            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path)}):
+            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path), "SPLUNK_CLOUD_ES_URL": ""}):
                 app = web.InvestigationWebApp(workspace, environment="cloud-es")
                 try:
                     health = app.health_status()
@@ -200,7 +200,7 @@ class WebSubmissionTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             workspace = Path(directory)
             db_path = workspace / "splunk_investigations_cloud_es.sqlite3"
-            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path)}):
+            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path), "SPLUNK_CLOUD_ES_URL": ""}):
                 app1 = web.InvestigationWebApp(workspace, environment="cloud-es")
                 with patch.object(app1, "match_contract_for_rule", return_value={"playbook_id": "test"}):
                     job_id = app1.stage_notable({"event_id": "cloud-es-event-1", "search_name": "Cloud ES Registered Rule"})
@@ -260,7 +260,7 @@ class WebSubmissionTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             workspace = Path(directory)
             db_path = workspace / "splunk_investigations_lab.sqlite3"
-            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path)}):
+            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path), "SPLUNK_CLOUD_ES_URL": ""}):
                 app1 = web.InvestigationWebApp(workspace, environment="lab")
                 notable_job_id = app1.stage_notable({
                     "event_id": "lab-event-42",
@@ -312,7 +312,7 @@ class WebSubmissionTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             workspace = Path(directory)
             db_path = workspace / "splunk_investigations_lab.sqlite3"
-            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path)}):
+            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path), "SPLUNK_CLOUD_ES_URL": ""}):
                 app1 = web.InvestigationWebApp(workspace, environment="lab")
                 saved_id = app1.stage_notable({"event_id": "lab-delete-1", "search_name": "Test Rule"})
                 running_id = app1.stage_notable({"event_id": "lab-running-1", "search_name": "Test Rule"})
@@ -364,7 +364,7 @@ class WebSubmissionTests(unittest.TestCase):
                 """)
                 conn.commit()
 
-            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path)}):
+            with patch.dict(web.os.environ, {"SPLUNK_INVESTIGATOR_SQLITE": str(db_path), "SPLUNK_CLOUD_ES_URL": ""}):
                 app1 = web.InvestigationWebApp(workspace, environment="lab")
                 # 1. Failed subprocess run persists failure state & exit code.
                 fail_script = workspace / "autonomous_investigator.py"
@@ -439,7 +439,8 @@ class WebSubmissionTests(unittest.TestCase):
                 self.assertTrue(lab["environment"]["splunk_connected"])
                 self.assertIn("splunk-lab.test", lab["environment"]["base_url"])
 
-                cloud = app.switch_environment("cloud-es")
+                with patch.dict(web.os.environ, {"SPLUNK_CLOUD_ES_URL": ""}, clear=False):
+                    cloud = app.switch_environment("cloud-es")
                 self.assertEqual(cloud["environment"]["id"], "cloud-es")
                 self.assertTrue(cloud["environment"]["splunk_connected"])
                 self.assertTrue(cloud["environment"]["base_url"].startswith("https://splunk-cloud.test"))

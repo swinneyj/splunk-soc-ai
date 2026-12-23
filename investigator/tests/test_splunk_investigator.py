@@ -83,7 +83,8 @@ class SplunkClientTests(unittest.TestCase):
             client.search("noop", "index=Windows EventCode=4624", "-1h", "now")
         labels = [item["id"] for item in investigator.list_environment_profiles()]
         self.assertEqual(labels, ["local", "lab", "cloud-es"])
-        cloud = investigator.load_environment_profile("cloud-es")
+        with patch.dict(os.environ, {"SPLUNK_CLOUD_ES_URL": ""}, clear=False):
+            cloud = investigator.load_environment_profile("cloud-es")
         self.assertEqual(cloud.display_name, "Splunk D")
         self.assertTrue(cloud.base_url.startswith("https://splunk-cloud.test"))
         lab = investigator.load_environment_profile("lab")
