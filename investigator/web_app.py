@@ -283,10 +283,41 @@ class InvestigationWebApp:
             search_splunk_fn=self._agent_search_splunk,
             update_notable_fn=self.update_notable,
             apply_rule_update_fn=self.apply_rule_update,
-            investigate_cve_fn=self.investigate_cve,
+            investigate_cve_fn=self._agent_investigate_cve,
         )
         threading.Thread(target=self._auto_triage_loop, daemon=True).start()
         atexit.register(self.cleanup)
+
+    def _agent_investigate_cve(self, cve_id: str, opts: dict[str, Any]) -> dict[str, Any]:
+        payload = dict(opts or {})
+        kw = str(payload.get("product_keyword") or "").strip()
+        if not kw:
+            meta: dict[str, Any] | None = None
+            try:
+                meta = self.cve_cache.find_cve(cve_id) or self.lookup_cve(cve_id)
+            except Exception:
+                meta = None
+            if isinstance(meta, dict):
+                kw = str(
+                    meta.get("suggested_keyword")
+                    or meta.get("product_keyword")
+                    or (meta.get("products")[0] if isinstance(meta.get("products"), list) and meta.get("products") else "")
+                    or meta.get("vendor")
+                    or ""
+                ).strip()
+                if meta.get("is_os_cve"):
+                    payload.setdefault("is_os_cve", True)
+                if meta.get("version_range"):
+                    payload.setdefault("version_range", meta["version_range"])
+        if not kw:
+            raise ValueError(
+                f"Could not auto-detect product keyword for {cve_id}. "
+                "Specify one in chat, e.g. 'Spawn a cve_hunt agent for CVE-2026-66240 openssl'."
+            )
+        payload["product_keyword"] = kw
+        res = self.investigate_cve(cve_id, payload)
+        verdict = str((res or {}).get("verdict") or (res or {}).get("summary") or "completed")
+        return {"summary": f"{cve_id} ({kw}): {verdict}", "result": res}
 
     def _safe_job_status(self, job_id: str) -> dict[str, Any] | None:
         try:
@@ -5404,6 +5435,12 @@ async function loadAgentTools() {
   } catch (_) {}
 }
 
+function renderInlineMd(val) {
+  return escHtml(val)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code style="background:rgba(148,163,184,.16);padding:.05rem .28rem;border-radius:4px;font-size:.82em">$1</code>');
+}
+
 function _renderAgentTokenBar(usage, elapsed) {
   const bar = byId('agentTokenBar');
   const tEl = byId('agentTokenText');
@@ -5501,7 +5538,7 @@ async function loadAgentMessages(threadId) {
             `<span class="agent-tool-badge${tc.ok === false ? ' err' : ''}" title="${escHtml(tc.summary || '')}">${escHtml(tc.tool)}: ${escHtml(tc.summary || '')}</span>`
           ).join('') + '</div>'
         : '';
-      return `<div class="agent-msg ${m.role === 'user' ? 'user' : 'assistant'}">${badges}${escHtml(m.content)}</div>`;
+      return `<div class="agent-msg ${m.role === 'user' ? 'user' : 'assistant'}">${badges}${renderInlineMd(m.content)}</div>`;
     }).join('');
     log.scrollTop = log.scrollHeight;
   } catch (_) {}
@@ -5583,7 +5620,7 @@ async function loadAgentTasks() {
             ${openBtn}
           </div>
         </div>
-        <div class="muted" style="font-size:.78rem;white-space:pre-wrap">${escHtml(t.summary || t.task_type)}</div>
+        <div class="muted" style="font-size:.78rem;white-space:pre-wrap">${renderInlineMd(t.summary || t.task_type)}</div>
         ${payloadHtml}
         ${approveBtns}
       </div>`;
