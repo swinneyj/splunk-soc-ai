@@ -82,6 +82,11 @@ def scan_redacted_text(text: str) -> list[tuple[str, str]]:
             val = match.group(0)
             if val.startswith("[") and val.endswith("]"):
                 continue
+            if kind == "SECRET" and re.fullmatch(
+                r"(?i)(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|bearer)\s*[:=]\s*\[[A-Z]+_\d+\]",
+                val.strip(),
+            ):
+                continue
             if kind == "IPV4" and val.startswith(_DOC_IP_PREFIXES):
                 continue
             if kind == "FQDN" and (val.lower().endswith(".example.invalid") or val.lower() in _DOC_DOMAINS):
