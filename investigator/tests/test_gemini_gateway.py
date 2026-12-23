@@ -650,9 +650,36 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertEqual(len(c_inv["initial_evidence"][1]["rows"]), 3)
         self.assertEqual(c_inv["initial_evidence"][1]["rows"][0]["_repeat_count"], 2)
         self.assertTrue(c_tl[0]["older_turn_compacted"])
-        self.assertEqual(len(c_tl[0]["results"]), 15)
+        self.assertEqual(len(c_tl[0]["results"]), 6)
+        self.assertEqual(c_tl[0]["rows_omitted"], 14)
         self.assertNotIn("older_turn_compacted", c_tl[1])
-        self.assertEqual(len(c_tl[1]["results"]), 20)
+        self.assertEqual(len(c_tl[1]["results"]), 15)
+        self.assertEqual(c_tl[1]["rows_omitted"], 5)
+
+    def test_compact_rows_drops_duplicate_raw_on_structured_events(self):
+        from llm.gateway import _compact_rows
+
+        structured = {
+            "_time": "2026-12-22T13:51:27Z",
+            "type": "CRED_ACQ",
+            "pid": "250269",
+            "uid": "2057",
+            "exe": "/usr/bin/su",
+            "msg": "x" * 700,
+            "_raw": "node=host type=CRED_ACQ " + ("a" * 800),
+        }
+        unstructured = {
+            "_time": "2026-12-22T13:51:27Z",
+            "host": "host1",
+            "_raw": "raw line " + ("b" * 500),
+        }
+        compacted = _compact_rows([structured, unstructured])
+        self.assertNotIn("_raw", compacted[0])
+        self.assertTrue(compacted[0]["msg"].endswith("...(truncated)"))
+        self.assertLessEqual(len(compacted[0]["msg"]), 614)
+        self.assertIn("_raw", compacted[1])
+        self.assertTrue(compacted[1]["_raw"].endswith("...(truncated)"))
+        self.assertLessEqual(len(compacted[1]["_raw"]), 414)
 
     def test_redacts_cmdb_ip_domain_and_poc_fields(self):
         from llm.redaction import redact_payload
