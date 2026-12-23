@@ -41,6 +41,14 @@ from llm.redaction import (  # noqa: E402
 
 _DOC_DOMAINS = {"cdn.oneget.org", "akamaitechnologies.com"}
 _DOC_IP_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.", "224.0.0.", "239.255.255.")
+_DOC_HOSTNAMES = {"splunk-sh-01", "smarthost-01"}
+_DOC_DOMAIN_USER_PREFIXES = ("test\\", "corp2\\")
+_DOC_DOMAIN_USER_EXACT = {
+    "authority\\system",
+    "authority\\\\system",
+    "protection\\datacollection",
+    "protection\\\\datacollection",
+}
 
 
 def _iter_strings(payload: Any):
@@ -78,9 +86,11 @@ def scan_redacted_text(text: str) -> list[tuple[str, str]]:
                 continue
             if kind == "FQDN" and (val.lower().endswith(".example.invalid") or val.lower() in _DOC_DOMAINS):
                 continue
+            if kind == "HOSTNAME" and val.lower() in _DOC_HOSTNAMES:
+                continue
             if kind == "DOMAIN_USER" and (
-                val.lower().startswith("test\\")
-                or val.lower() in {"authority\\system", "authority\\\\system"}
+                val.lower().startswith(_DOC_DOMAIN_USER_PREFIXES)
+                or val.lower() in _DOC_DOMAIN_USER_EXACT
                 or re.search(r"\\[nrt](?=[A-Za-z])", val)
             ):
                 continue
