@@ -2446,6 +2446,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .diff-hunk{color:#93c5fd;font-weight:600;margin-top:.2rem}
 .diff-ctx{color:#94a3b8}
 .approval-bar{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;margin-top:.65rem;padding:.55rem .7rem;border:1px solid #3f3f46;background:#0d1424;border-radius:8px}
+.approval-bar[hidden]{display:none}
 .approval-bar label{margin:0;display:flex;align-items:center;gap:.45rem;color:#fcd34d;font-size:.82rem;font-weight:600;cursor:pointer}
 .btn-approve{background:#059669;color:#ecfdf5;border:1px solid #10b981;font-weight:700}
 .btn-approve:disabled{background:#1f2937;color:#6b7280;border-color:#374151;cursor:not-allowed}
@@ -2466,6 +2467,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .spl-split-head{display:flex;align-items:center;justify-content:space-between;gap:.4rem;flex-wrap:wrap;font-size:.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em}
 .spl-area-ro{background:#070c17;color:#94a3b8;border-color:rgba(148,163,184,.14)}
 .tune-banner{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;padding:.5rem .7rem;border-radius:8px;border:1px solid var(--border);background:#09111f;margin:.5rem 0;font-size:.8rem}
+.tune-banner[hidden]{display:none}
 .tune-pill{font-size:.67rem;font-weight:700;padding:.14rem .48rem;border-radius:999px;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
 .tune-pill.correlation{background:rgba(245,158,11,.2);color:#fde68a;border:1px solid rgba(245,158,11,.45)}
 .tune-pill.drilldown{background:rgba(56,189,248,.18);color:#7dd3fc;border:1px solid rgba(56,189,248,.45)}
@@ -4531,7 +4533,12 @@ async function suggestRuleTune() {
   banner.hidden = true;
   byId('ruleDiffContainer').hidden = true;
   byId('ruleApprovalBar').hidden = true;
-  setStatusMsg(statusEl, 'Generating tuning suggestion...', '');
+  const tuneStartedAt = Date.now();
+  setStatusMsg(statusEl, 'Generating tuning suggestion... (0s)', '');
+  const tuneTimer = setInterval(() => {
+    const secs = Math.round((Date.now() - tuneStartedAt) / 1000);
+    setStatusMsg(statusEl, `Generating tuning suggestion... (${secs}s)`, '');
+  }, 1000);
   try {
     const res = await fetch('/api/rules/suggest-tune', {
       method: 'POST',
@@ -4582,6 +4589,7 @@ async function suggestRuleTune() {
   } catch (err) {
     setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to generate tuning suggestion'), 'err');
   } finally {
+    clearInterval(tuneTimer);
     byId('suggestTuneBtn').disabled = false;
   }
 }
