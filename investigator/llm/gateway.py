@@ -13,7 +13,7 @@ from .api_gateway import ApiGatewayProvider, api_gateway_configured
 from .gemini import GeminiProvider, api_key_configured
 from .mock import MockGeminiProvider
 from .query_policy import PolicyViolation, validate_decision_payload, validate_spl
-from .redaction import redact_payload, summarize_redaction
+from .redaction import redact_payload, scan_unredacted_patterns, summarize_redaction
 from .staging import EncryptedStaging
 from .token_vault import TokenVault
 
@@ -69,6 +69,7 @@ class GatewayDecision:
     redacted_response: dict[str, Any] | None = None
     provider: str = ""
     usage: dict[str, Any] | None = None
+    repair_attempts: int = 0
 
 
 class InvestigationSession:
@@ -116,6 +117,7 @@ class InvestigationSession:
         playbook: Any,
         budget_exhausted: bool = False,
         foundation_prompt: str = "",
+        max_repair_attempts: int = 1,
     ) -> GatewayDecision:
         self._ensure_open()
         contract = {
@@ -154,26 +156,99 @@ class InvestigationSession:
             self._assert_bundle_safe(redacted_bundle, safe_foundation)
         redacted_investigation = redacted_bundle["investigation"]
         redacted_timeline = redacted_bundle["timeline"]
-        if hasattr(self.provider, "plan"):
-            raw_response = self.provider.plan(
-                redacted_investigation, redacted_timeline, playbook, budget_exhausted
-            )
-        else:
-            raw_response = self.provider.complete_json(SYSTEM_PROMPT, user_prompt)
-        usage = getattr(self.provider, "last_usage", None)
-        if self.usage_totals["context_window"] is None and hasattr(self.provider, "fetch_context_window"):
-            cw = self.provider.fetch_context_window()
-            if cw:
-                self.usage_totals["context_window"] = cw
-        if isinstance(usage, dict):
-            self.last_usage = dict(usage)
-            self.usage_totals["calls"] += 1
-            self.usage_totals["last_prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
-            self.usage_totals["last_completion_tokens"] = int(usage.get("completion_tokens") or 0)
-            self.usage_totals["last_total_tokens"] = int(usage.get("total_tokens") or 0)
-            self.usage_totals["prompt_tokens"] += self.usage_totals["last_prompt_tokens"]
-            self.usage_totals["completion_tokens"] += self.usage_totals["last_completion_tokens"]
-            self.usage_totals["total_tokens"] += self.usage_totals["last_total_tokens"]
+        self._assert_no_unredacted_patterns(json.dumps(redacted_investigation, default=str))
+        self._assert_no_unredacted_patterns(json.dumps(redacted_timeline, default=str))
+
+        max_repairs = max(0, min(int(max_repair_attempts), 2))
+        attempt_prompt = user_prompt
+        repair_count = 0
+        raw_response: dict[str, Any] = {}
+        action = ""
+        restored_spl = ""
+        usage: Any = None
+        for attempt in range(max_repairs + 1):
+            try:
+                if hasattr(self.provider, "plan"):
+                    raw_response = self.provider.plan(
+                        redacted_investigation, redacted_timeline, playbook, budget_exhausted
+                    )
+                else:
+                    raw_response = self.provider.complete_json(SYSTEM_PROMPT, attempt_prompt)
+            except Exception as exc:
+                msg = str(exc)
+                is_json_error = isinstance(exc, json.JSONDecodeError) or "json" in msg.lower()
+                if is_json_error and attempt < max_repairs and not hasattr(self.provider, "plan"):
+                    repair_count += 1
+                    self.trace.append({
+                        "event": "repair_attempt",
+                        "attempt": repair_count,
+                        "reason": msg[:300],
+                    })
+                    attempt_prompt = (
+                        user_prompt
+                        + f"\n\nCORRECTION REQUIRED: Your previous response could not be parsed ({msg[:300]}). "
+                        "Return a single valid JSON object only."
+                    )
+                    continue
+                raise
+
+            usage = getattr(self.provider, "last_usage", None)
+            if self.usage_totals["context_window"] is None and hasattr(self.provider, "fetch_context_window"):
+                cw = self.provider.fetch_context_window()
+                if cw:
+                    self.usage_totals["context_window"] = cw
+            if isinstance(usage, dict):
+                self.last_usage = dict(usage)
+                self.usage_totals["calls"] += 1
+                self.usage_totals["last_prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
+                self.usage_totals["last_completion_tokens"] = int(usage.get("completion_tokens") or 0)
+                self.usage_totals["last_total_tokens"] = int(usage.get("total_tokens") or 0)
+                self.usage_totals["prompt_tokens"] += self.usage_totals["last_prompt_tokens"]
+                self.usage_totals["completion_tokens"] += self.usage_totals["last_completion_tokens"]
+                self.usage_totals["total_tokens"] += self.usage_totals["last_total_tokens"]
+
+            # Never retry if the model output itself contains raw vault values.
+            self._assert_model_safe(json.dumps(raw_response, default=str))
+
+            try:
+                validate_decision_payload(raw_response, playbook)
+                action = str(raw_response.get("action", "")).lower()
+                if budget_exhausted and action != "conclude":
+                    raise PolicyViolation(
+                        "Budget is exhausted; action must be 'conclude' with a conclusion object."
+                    )
+                if action == "query":
+                    restored_spl = self.vault.restore_for_spl(str(raw_response.get("spl", "")))
+                    validate_spl(
+                        restored_spl,
+                        allowed_indexes=getattr(playbook, "allowed_indexes", ()),
+                        allowed_lookups=getattr(playbook, "allowed_lookups", ()),
+                        max_rows=int(raw_response.get("max_rows") or getattr(playbook, "max_rows_per_query", 200)),
+                        playbook_max_rows=int(getattr(playbook, "max_rows_per_query", 200)),
+                    )
+                break
+            except (PolicyViolation, ValueError) as exc:
+                if attempt >= max_repairs or hasattr(self.provider, "plan"):
+                    raise
+                repair_count += 1
+                reason = str(exc)[:400]
+                self.trace.append({
+                    "event": "repair_attempt",
+                    "attempt": repair_count,
+                    "reason": reason,
+                })
+                budget_hint = (
+                    " Return action='conclude' with the required conclusion fields."
+                    if budget_exhausted
+                    else ""
+                )
+                attempt_prompt = (
+                    user_prompt
+                    + f"\n\nCORRECTION REQUIRED: Your previous response was rejected because: {reason}."
+                    + " Return a corrected JSON object using only placeholder tokens already present in the evidence."
+                    + budget_hint
+                )
+
         prompt_breakdown = _prompt_size_breakdown(
             safe_foundation,
             redacted_bundle["contract"],
@@ -182,25 +257,15 @@ class InvestigationSession:
         )
         if isinstance(self.last_usage, dict):
             self.last_usage["prompt_breakdown"] = prompt_breakdown
-        self._assert_model_safe(json.dumps(raw_response, default=str))
-        validate_decision_payload(raw_response, playbook)
-        action = str(raw_response.get("action", "")).lower()
         decision = GatewayDecision(
             action=action,
-            redacted_request={"system": SYSTEM_PROMPT, "user": user_prompt},
+            redacted_request={"system": SYSTEM_PROMPT, "user": attempt_prompt},
             redacted_response=raw_response,
             provider=getattr(self.provider, "name", "unknown"),
             usage=dict(usage) if isinstance(usage, dict) else None,
+            repair_attempts=repair_count,
         )
         if action == "query":
-            restored_spl = self.vault.restore(str(raw_response.get("spl", "")))
-            validate_spl(
-                restored_spl,
-                allowed_indexes=getattr(playbook, "allowed_indexes", ()),
-                allowed_lookups=getattr(playbook, "allowed_lookups", ()),
-                max_rows=int(raw_response.get("max_rows") or getattr(playbook, "max_rows_per_query", 200)),
-                playbook_max_rows=int(getattr(playbook, "max_rows_per_query", 200)),
-            )
             decision.question_answered = str(raw_response.get("question_answered", ""))
             decision.rationale = str(raw_response.get("rationale", ""))
             decision.spl = restored_spl
@@ -225,8 +290,9 @@ class InvestigationSession:
             "model": getattr(getattr(self.provider, "config", None), "model", ""),
             "token_count": len(self.vault.tokens()),
             "kinds": summarize_redaction(self.vault).kinds,
+            "repair_attempts": repair_count,
             "usage": dict(usage) if isinstance(usage, dict) else None,
-            "redacted_request": {"system": SYSTEM_PROMPT, "user": user_prompt},
+            "redacted_request": {"system": SYSTEM_PROMPT, "user": attempt_prompt},
             "redacted_response": raw_response,
         })
         return decision
@@ -279,7 +345,7 @@ class InvestigationSession:
     def restore_for_splunk(self, spl: str) -> str:
         """Local-only: put real identifiers back into SPL before Splunk REST."""
         self._ensure_open()
-        return self.vault.restore(spl)
+        return self.vault.restore_for_spl(spl)
 
     def restore_closure(self, text: str) -> str:
         self._ensure_open()
@@ -323,6 +389,14 @@ class InvestigationSession:
         # Token mapping values must never appear, and the map itself is not serialised.
         if '"token_to_value"' in text or "token_vault" in text.casefold():
             raise PolicyViolation("Refusing to send token vault contents to the model.")
+
+    def _assert_no_unredacted_patterns(self, text: str) -> None:
+        leaked = scan_unredacted_patterns(text)
+        if leaked:
+            raise PolicyViolation(
+                "Refusing to send unredacted sensitive patterns to the model "
+                f"(detected kinds: {', '.join(leaked)})."
+            )
 
     def _ensure_open(self) -> None:
         if self.closed:

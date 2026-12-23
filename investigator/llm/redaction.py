@@ -13,7 +13,11 @@ EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 IPV6_RE = re.compile(r"\b(?:[A-Fa-f0-9]{1,4}:){2,7}[A-Fa-f0-9]{1,4}\b")
 MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}([-:])){5}[0-9A-Fa-f]{2}\b")
-COMPACT_MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{12})\b")
+COMPACT_MAC_RE = re.compile(r"\b(?=[0-9A-Fa-f]*[A-Fa-f])(?=[0-9A-Fa-f]*\d)[0-9A-Fa-f]{12}\b")
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+API_KEY_PREFIX_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b"
+)
 EDIPI_RE = re.compile(r"\b\d{10}\b")
 FQDN_RE = re.compile(
     r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:example\.invalid|local|internal|corp|lan|com|net|org|gov|mil|edu|us|io)\b",
@@ -154,6 +158,8 @@ def redact_text(text: str, vault: TokenVault) -> str:
         return text
     redacted = text
     redacted = PEM_RE.sub(lambda m: vault.intern("SECRET", m.group(0)), redacted)
+    redacted = JWT_RE.sub(lambda m: vault.intern("SECRET", m.group(0)), redacted)
+    redacted = API_KEY_PREFIX_RE.sub(lambda m: vault.intern("SECRET", m.group(0)), redacted)
 
     def _secret_assign(match: re.Match[str]) -> str:
         raw_val = match.group(2)
@@ -213,6 +219,7 @@ def redact_text(text: str, vault: TokenVault) -> str:
     redacted = IPV4_RE.sub(_ip, redacted)
     redacted = IPV6_RE.sub(_ip, redacted)
     redacted = MAC_RE.sub(lambda m: vault.intern("MAC", m.group(0)), redacted)
+    redacted = COMPACT_MAC_RE.sub(lambda m: vault.intern("MAC", m.group(0)), redacted)
     redacted = FQDN_RE.sub(lambda m: _intern_host_and_short(m.group(0), vault), redacted)
     redacted = HOSTNAME_RE.sub(lambda m: vault.intern("HOST", m.group(0)), redacted)
     redacted = LOG_HOST_ASSIGN_RE.sub(lambda m: m.group(0).replace(m.group(2), _intern_host_and_short(m.group(2), vault)), redacted)
@@ -232,7 +239,7 @@ def _field_kind(name: str) -> str | None:
     if lowered in {"src", "dest", "srcip", "destip", "destinationip", "destinationips",
                    "alertdestination", "clientip", "ip", "cip", "privateipaddress"}:
         return "IP"
-    if lowered in {"edipi", "test-orgid", "cacedipi"}:
+    if lowered in {"edipi", "testorgid", "cacedipi"}:
         return "EDIPI"
     if lowered in {"email", "mail", "useremail"}:
         return "EMAIL"
@@ -313,6 +320,46 @@ def summarize_redaction(vault: TokenVault) -> RedactionResult:
     for token, kind in vault.mapping_for_audit().items():
         kinds[kind] = kinds.get(kind, 0) + 1
     return RedactionResult(payload=None, token_count=len(vault.tokens()), kinds=kinds)
+
+
+def scan_unredacted_patterns(text: str) -> list[str]:
+    """Independent outbound leak detector returning only leaked kind names.
+
+    Catches raw emails, valid IPs, MACs, private keys, JWTs, API keys,
+    bearer tokens, secret assignments, and unredacted Windows profile paths
+    even if they were never interned into a TokenVault.
+    """
+    if not text:
+        return []
+    leaks: list[str] = []
+
+    def _flag(kind: str) -> None:
+        if kind not in leaks:
+            leaks.append(kind)
+
+    if PEM_RE.search(text) or JWT_RE.search(text) or API_KEY_PREFIX_RE.search(text) or BEARER_RE.search(text):
+        _flag("SECRET")
+    for match in SECRET_ASSIGN_RE.finditer(text):
+        val = match.group(2)
+        if _is_redactable_secret(val) and not _is_vault_token(val):
+            _flag("SECRET")
+            break
+    if EMAIL_RE.search(text):
+        _flag("EMAIL")
+    for match in IPV4_RE.finditer(text):
+        try:
+            ipaddress.ip_address(match.group(0))
+            _flag("IP")
+            break
+        except ValueError:
+            continue
+    if MAC_RE.search(text) or COMPACT_MAC_RE.search(text):
+        _flag("MAC")
+    for match in WINDOWS_PROFILE_RE.finditer(text):
+        if not _is_vault_token(match.group(1)):
+            _flag("USER")
+            break
+    return leaks
 
 
 def dumps_redacted(payload: Any, vault: TokenVault) -> str:

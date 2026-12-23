@@ -12,6 +12,31 @@ from typing import Any
 
 
 TOKEN_TYPES = ("USER", "HOST", "IP", "EDIPI", "EMAIL", "SECRET", "MAC", "OTHER")
+TOKEN_PLACEHOLDER_RE = re.compile(
+    r"^\[(?:USER|HOST|IP|EDIPI|EMAIL|SECRET|MAC|OTHER)_\d+\]$"
+)
+
+
+def _compiled_value_pattern(record: "TokenRecord") -> re.Pattern[str]:
+    """Build a boundary-aware regex so short tokens never corrupt unrelated values."""
+    escaped = re.escape(record.value)
+    if record.kind in {"USER", "HOST", "EMAIL"}:
+        prefix = r"(?<![A-Za-z0-9])" if re.match(r"^[A-Za-z0-9]", record.value) else ""
+        suffix = r"(?![A-Za-z0-9])" if re.search(r"[A-Za-z0-9]$", record.value) else ""
+        return re.compile(f"{prefix}{escaped}{suffix}", flags=re.IGNORECASE)
+    if record.kind == "IP":
+        return re.compile(rf"(?<![0-9A-Fa-f:.]){escaped}(?![0-9A-Fa-f:.])", flags=re.IGNORECASE)
+    if record.kind == "EDIPI":
+        return re.compile(rf"(?<!\d){escaped}(?!\d)")
+    if record.kind == "MAC":
+        return re.compile(rf"(?<![0-9A-Fa-f]){escaped}(?![0-9A-Fa-f])", flags=re.IGNORECASE)
+    return re.compile(escaped)
+
+
+def _escape_spl_value(value: str) -> str:
+    """Neutralize control chars and quote breakouts when restoring into SPL."""
+    cleaned = value.replace("\r", " ").replace("\n", " ").replace("\x00", "")
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
 
 
 @dataclass(frozen=True)
@@ -39,6 +64,8 @@ class TokenVault:
         text = str(value)
         if not text:
             return text
+        if TOKEN_PLACEHOLDER_RE.match(text.strip()):
+            return text.strip()
         key = (kind, text.casefold() if kind in {"USER", "HOST", "EMAIL"} else text)
         with self._lock:
             self._ensure_open()
@@ -64,15 +91,13 @@ class TokenVault:
             for record in records:
                 if not record.value:
                     continue
-                if record.kind in {"USER", "HOST", "EMAIL"}:
-                    masked = re.sub(
-                        rf"(?<![A-Za-z0-9]){re.escape(record.value)}(?![A-Za-z0-9])",
-                        record.token,
-                        masked,
-                        flags=re.IGNORECASE,
-                    )
-                else:
+                if record.kind == "SECRET":
                     masked = masked.replace(record.value, record.token)
+                else:
+                    masked = _compiled_value_pattern(record).sub(
+                        lambda _m, tok=record.token: tok,
+                        masked,
+                    )
             return masked
 
     def restore(self, text: str) -> str:
@@ -84,6 +109,18 @@ class TokenVault:
             # Longest token first so [USER_12] is not clobbered by [USER_1].
             for token in sorted(self._token_to_value, key=len, reverse=True):
                 restored = restored.replace(token, self._token_to_value[token].value)
+            return restored
+
+    def restore_for_spl(self, text: str) -> str:
+        """Restore placeholders for SPL execution while escaping quote/control breakouts."""
+        if not text:
+            return text
+        with self._lock:
+            self._ensure_open()
+            restored = str(text)
+            for token in sorted(self._token_to_value, key=len, reverse=True):
+                if token in restored:
+                    restored = restored.replace(token, _escape_spl_value(self._token_to_value[token].value))
             return restored
 
     def restore_payload(self, payload: Any) -> Any:
@@ -111,7 +148,6 @@ class TokenVault:
             return ()
         # Never match inside already-redacted opaque tokens such as [USER_17] or [HOST_1].
         scrubbed = re.sub(r"\[[A-Z]+_\d+\]", " ", text)
-        lowered = scrubbed.casefold()
         found: list[tuple[str, str]] = []
         with self._lock:
             for record in self._token_to_value.values():
@@ -119,16 +155,8 @@ class TokenVault:
                     continue
                 if record.kind == "SECRET":
                     hit = record.value in scrubbed
-                elif record.kind in {"USER", "HOST", "EMAIL"}:
-                    hit = bool(
-                        re.search(
-                            rf"(?<![A-Za-z0-9]){re.escape(record.value)}(?![A-Za-z0-9])",
-                            scrubbed,
-                            flags=re.IGNORECASE,
-                        )
-                    )
                 else:
-                    hit = record.value.casefold() in lowered
+                    hit = bool(_compiled_value_pattern(record).search(scrubbed))
                 if hit:
                     found.append((record.kind, record.token))
         return tuple(found)
