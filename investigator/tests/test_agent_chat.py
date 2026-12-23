@@ -179,6 +179,65 @@ class AgentChatTests(unittest.TestCase):
             self.assertIn("List notables", out["reply"]["content"])
             self.assertIn("All writes need approval.", out["reply"]["content"])
 
+    def test_manager_spawns_findings_analyst_and_triage_hierarchy(self):
+        captured_prompts: list[str] = []
+
+        class _ManagerProvider:
+            def __init__(self):
+                self.n = 0
+
+            def complete_json(self, system: str, user: str):
+                if "Findings Analyst" in system:
+                    captured_prompts.append(user)
+                    return {"summary": "2 of 2 alerts are PID-reuse false positives; prioritize tuning Rule A."}
+                self.n += 1
+                if self.n == 1:
+                    return {
+                        "type": "tool",
+                        "tool": "spawn_agent",
+                        "args": {"role": "analyst", "instruction": "Cluster recent false positives"},
+                    }
+                if self.n == 2:
+                    return {
+                        "type": "tool",
+                        "tool": "spawn_agent",
+                        "args": {"role": "triage", "ref_id": "evt-55", "instruction": "Triage alert"},
+                    }
+                return {"reply": "Manager dispatched Findings Analyst and Triage Investigator."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(
+                Path(tmp) / "agent_chat.sqlite3",
+                list_jobs_fn=lambda: [
+                    {"id": "j1", "state": "completed", "label": "Rule A", "assessment": {"verdict": "False Positive", "verdict_summary": "PID reuse on secret-host-01.corp.internal"}},
+                    {"id": "j2", "state": "completed", "label": "Rule A", "assessment": {"verdict": "False Positive", "verdict_summary": "PID reuse on secret-host-02.corp.internal"}},
+                ],
+                list_notables_fn=lambda status="all": [{"event_id": "evt-55", "search_name": "Rule B"}],
+                stage_notable_fn=lambda row: "job-t55",
+                start_job_fn=lambda jid, model="", live=True: {"id": jid, "state": "running"},
+            )
+            out = mgr.send_message(
+                "",
+                "Analyze recent findings and investigate evt-55",
+                model="gemini-4-neon",
+                worker_model="gemini-4-hydrogen",
+                provider=_ManagerProvider(),
+                run_specialists_async=False,
+            )
+            self.assertEqual(len(out["tool_calls"]), 2)
+            # Verify raw hostnames were redacted before hitting the Findings Analyst LLM
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertNotIn("secret-host-01.corp.internal", captured_prompts[0])
+            tasks = mgr.list_tasks()
+            mgr_task = next(t for t in tasks if t["role"] == "manager")
+            analyst_task = next(t for t in tasks if t["role"] == "analyst")
+            triage_task = next(t for t in tasks if t["role"] == "triage")
+            self.assertEqual(analyst_task["parent_task_id"], mgr_task["id"])
+            self.assertEqual(triage_task["parent_task_id"], mgr_task["id"])
+            self.assertEqual(analyst_task["status"], "completed")
+            self.assertIn("PID-reuse", analyst_task["summary"])
+            self.assertEqual(triage_task["job_id"], "job-t55")
+
 
 if __name__ == "__main__":
     unittest.main()

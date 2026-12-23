@@ -148,7 +148,13 @@ SYSTEM_PROMPT = (
     '5. {"tool":"search_splunk","args":{"spl":"<bounded readonly SPL>","earliest":"-24h","latest":"now","max_rows":25}}\n'
     '6. {"tool":"suggest_rule_tune","args":{"search_name":"<exact rule name>","tuning_recommendation":"<text>"}}\n'
     '7. {"tool":"propose_notable_update","args":{"event_id":"<event_id>","owner":"<optional>","status":"<optional>","disposition":"<optional>","comment":"<optional>"}}\n'
-    '8. {"tool":"propose_rule_update","args":{"search_name":"<exact rule name>","proposed_search":"<optional full SPL>","proposed_drilldown":"<optional full SPL>","rationale":"<why>"}}\n\n'
+    '8. {"tool":"propose_rule_update","args":{"search_name":"<exact rule name>","proposed_search":"<optional full SPL>","proposed_drilldown":"<optional full SPL>","rationale":"<why>"}}\n'
+    '9. {"tool":"spawn_agent","args":{"role":"analyst"|"triage"|"tuning"|"cve_hunt","instruction":"<goal for this specialist>","ref_id":"<optional event_id, rule name, or CVE ID>"}}\n\n'
+    "As the Manager Agent, break broad requests into specialist sub-tasks with spawn_agent:\n"
+    "- analyst: analyzes recent completed investigation reports locally (no Splunk calls) to cluster repeat FPs, correlated entities, and top tuning priorities.\n"
+    "- triage: launches a background autonomous investigation for a specific event_id.\n"
+    "- tuning: drafts a scoped SPL tuning suggestion for a specific rule name.\n"
+    "- cve_hunt: runs a CVE exposure check for a specific CVE ID (e.g. CVE-2026-1234).\n\n"
     "Respond ONLY with a valid JSON object matching ONE of these two schemas:\n"
     '- To call a tool: {"type":"tool","tool":"<name>","args":{...},"note":"short progress note"}\n'
     '- To answer the analyst: {"type":"reply","message":"concise markdown answer"}\n'
@@ -173,6 +179,7 @@ class AgentChatManager:
         search_splunk_fn: Callable[..., list[dict[str, Any]]] | None = None,
         update_notable_fn: Callable[..., dict[str, Any]] | None = None,
         apply_rule_update_fn: Callable[..., dict[str, Any]] | None = None,
+        investigate_cve_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,6 +193,7 @@ class AgentChatManager:
         self._search_splunk = search_splunk_fn
         self._update_notable = update_notable_fn
         self._apply_rule_update = apply_rule_update_fn
+        self._investigate_cve = investigate_cve_fn
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -221,15 +229,21 @@ class AgentChatManager:
                     job_id TEXT,
                     summary TEXT NOT NULL DEFAULT '',
                     approval_payload_json TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'general',
+                    parent_task_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
                 """
             )
-            # Upgrade older DB files cleanly if the column is missing.
+            # Upgrade older DB files cleanly if columns are missing.
             cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_tasks)").fetchall()}
             if "approval_payload_json" not in cols:
                 conn.execute("ALTER TABLE agent_tasks ADD COLUMN approval_payload_json TEXT NOT NULL DEFAULT ''")
+            if "role" not in cols:
+                conn.execute("ALTER TABLE agent_tasks ADD COLUMN role TEXT NOT NULL DEFAULT 'general'")
+            if "parent_task_id" not in cols:
+                conn.execute("ALTER TABLE agent_tasks ADD COLUMN parent_task_id TEXT")
             conn.commit()
 
     def create_thread(self, title: str = "New SOC Chat") -> dict[str, Any]:
@@ -304,15 +318,17 @@ class AgentChatManager:
         job_id: str | None = None,
         summary: str = "",
         approval_payload: dict[str, Any] | None = None,
+        role: str = "general",
+        parent_task_id: str | None = None,
     ) -> dict[str, Any]:
         task_id = uuid.uuid4().hex[:10]
         now = _utc_now()
         payload_json = json.dumps(approval_payload, default=str) if approval_payload else ""
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO agent_tasks (id, thread_id, task_type, title, status, job_id, summary, approval_payload_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (task_id, thread_id, task_type, title[:180], status, job_id, summary[:600], payload_json, now, now),
+                "INSERT INTO agent_tasks (id, thread_id, task_type, title, status, job_id, summary, approval_payload_json, role, parent_task_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, thread_id, task_type, title[:180], status, job_id, summary[:1200], payload_json, role, parent_task_id, now, now),
             )
             conn.commit()
         return {
@@ -322,36 +338,38 @@ class AgentChatManager:
             "title": title[:180],
             "status": status,
             "job_id": job_id,
-            "summary": summary[:600],
+            "summary": summary[:1200],
             "approval_payload": approval_payload,
+            "role": role,
+            "parent_task_id": parent_task_id,
             "created_at": now,
             "updated_at": now,
         }
 
-    def update_task(self, task_id: str, *, status: str | None = None, summary: str | None = None) -> None:
+    def update_task(
+        self, task_id: str, *, status: str | None = None, summary: str | None = None, job_id: str | None = None
+    ) -> None:
         now = _utc_now()
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now]
+        if status is not None:
+            sets.append("status = ?")
+            params.append(status)
+        if summary is not None:
+            sets.append("summary = ?")
+            params.append(summary[:1200])
+        if job_id is not None:
+            sets.append("job_id = ?")
+            params.append(job_id)
+        params.append(task_id)
         with self._lock, self._connect() as conn:
-            if status is not None and summary is not None:
-                conn.execute(
-                    "UPDATE agent_tasks SET status = ?, summary = ?, updated_at = ? WHERE id = ?",
-                    (status, summary[:600], now, task_id),
-                )
-            elif status is not None:
-                conn.execute(
-                    "UPDATE agent_tasks SET status = ?, updated_at = ? WHERE id = ?",
-                    (status, now, task_id),
-                )
-            elif summary is not None:
-                conn.execute(
-                    "UPDATE agent_tasks SET summary = ?, updated_at = ? WHERE id = ?",
-                    (summary[:600], now, task_id),
-                )
+            conn.execute(f"UPDATE agent_tasks SET {', '.join(sets)} WHERE id = ?", tuple(params))
             conn.commit()
 
     def list_tasks(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, thread_id, task_type, title, status, job_id, summary, approval_payload_json, created_at, updated_at "
+                "SELECT id, thread_id, task_type, title, status, job_id, summary, approval_payload_json, role, parent_task_id, created_at, updated_at "
                 "FROM agent_tasks ORDER BY updated_at DESC LIMIT ?",
                 (max(1, min(int(limit), 200)),),
             ).fetchall()
@@ -384,8 +402,168 @@ class AgentChatManager:
             tasks.append(item)
         return tasks
 
+    def _run_findings_analyst(
+        self,
+        task_id: str,
+        instruction: str,
+        ref_id: str,
+        worker_model: str,
+        explicit_provider: Any | None = None,
+    ) -> None:
+        try:
+            jobs = self._list_jobs() if self._list_jobs else []
+            completed = [j for j in jobs if str(j.get("state") or "").lower() == "completed"]
+            if ref_id:
+                needle = ref_id.lower()
+                filtered = [
+                    j for j in completed
+                    if needle in str(j.get("id") or "").lower()
+                    or needle in str(j.get("label") or j.get("title") or "").lower()
+                ]
+                if filtered:
+                    completed = filtered
+            reports: list[dict[str, Any]] = []
+            for j in completed[:15]:
+                jid = str(j.get("id") or "")
+                detail = self._job_status(jid) if (jid and self._job_status) else j
+                a = (detail or {}).get("assessment") or {}
+                reports.append({
+                    "job_id": jid,
+                    "label": j.get("label") or j.get("title") or "",
+                    "verdict": a.get("verdict"),
+                    "confidence": a.get("confidence"),
+                    "disposition": a.get("recommended_disposition"),
+                    "verdict_summary": str(a.get("verdict_summary") or "")[:400],
+                    "tuning_recommendation": str(a.get("tuning_recommendation") or "")[:400],
+                })
+            if not reports:
+                self.update_task(task_id, status="completed", summary="No completed investigation reports found to analyze.")
+                return
+            provider = _resolve_provider(model=worker_model, explicit_provider=explicit_provider)
+            if provider is None:
+                verdicts: dict[str, int] = {}
+                for r in reports:
+                    v = str(r.get("verdict") or "Unknown")
+                    verdicts[v] = verdicts.get(v, 0) + 1
+                summary = f"Analyzed {len(reports)} completed run(s) (offline): " + ", ".join(f"{k}={v}" for k, v in verdicts.items())
+                self.update_task(task_id, status="completed", summary=summary)
+                return
+            from llm.redaction import redact_payload
+            from llm.token_vault import TokenVault
+
+            vault = TokenVault(f"analyst-{task_id}")
+            try:
+                wire = redact_payload({"instruction": instruction, "completed_reports": reports}, vault)
+                raw = provider.complete_json(
+                    "You are the Findings Analyst SOC sub-agent. Review the redacted completed investigation reports "
+                    "and summarize recurring false positives, correlated entities/hosts, evidence gaps, and the top "
+                    '1-3 rule-tuning priorities. Respond ONLY with JSON: {"summary":"concise actionable findings"}.',
+                    json.dumps(wire, indent=2),
+                )
+                parsed = _parse_json_object(raw)
+                summary = vault.restore(_extract_reply_text(parsed, raw)) or f"Analyzed {len(reports)} completed run(s)."
+            finally:
+                vault.close()
+            self.update_task(task_id, status="completed", summary=summary)
+        except Exception as exc:
+            self.update_task(task_id, status="failed", summary=f"Analyst failed: {exc}")
+
+    def _spawn_specialist(
+        self,
+        *,
+        thread_id: str,
+        parent_task_id: str | None,
+        role: str,
+        instruction: str,
+        ref_id: str,
+        worker_model: str,
+        explicit_provider: Any | None = None,
+        run_async: bool = True,
+    ) -> dict[str, Any]:
+        clean_role = str(role or "").strip().lower()
+        if clean_role not in {"analyst", "triage", "tuning", "cve_hunt"}:
+            return {"error": f"Unknown agent role: {clean_role}. Use analyst, triage, tuning, or cve_hunt."}
+        title_suffix = f" ({ref_id})" if ref_id else (f": {instruction[:70]}" if instruction else "")
+        role_titles = {
+            "analyst": f"Findings Analyst{title_suffix}",
+            "triage": f"Triage Investigator{title_suffix}",
+            "tuning": f"Rule-Tuning Engineer{title_suffix}",
+            "cve_hunt": f"CVE Hunter{title_suffix}",
+        }
+        task = self.record_task(
+            thread_id=thread_id,
+            task_type=f"agent_{clean_role}",
+            title=role_titles[clean_role],
+            status="running",
+            summary=instruction or f"Assigned to {clean_role} agent",
+            role=clean_role,
+            parent_task_id=parent_task_id,
+        )
+
+        if clean_role == "triage":
+            if not ref_id or not (self._list_notables and self._stage_notable and self._start_job):
+                self.update_task(task["id"], status="failed", summary="triage agent requires event_id ref_id and notable tools.")
+                return {"task_id": task["id"], "error": "triage agent requires event_id ref_id."}
+            notable_row = next(
+                (r for r in self._list_notables(status="all") if str(r.get("event_id") or r.get("eventId") or "") == ref_id),
+                None,
+            )
+            if notable_row is None:
+                self.update_task(task["id"], status="failed", summary=f"Notable not found: {ref_id}")
+                return {"task_id": task["id"], "error": f"Notable not found: {ref_id}"}
+            job_id = self._stage_notable(notable_row)
+            self._start_job(job_id, model=worker_model, live=True)
+            self.update_task(task["id"], status="running", job_id=job_id, summary=f"Running triage job {job_id} ({worker_model or 'default'})")
+            return {"task_id": task["id"], "role": clean_role, "job_id": job_id, "status": "running", "parent_task_id": parent_task_id}
+
+        def _bg() -> None:
+            if clean_role == "analyst":
+                self._run_findings_analyst(task["id"], instruction, ref_id, worker_model, explicit_provider=explicit_provider)
+            elif clean_role == "tuning":
+                if not ref_id or self._suggest_tune is None:
+                    self.update_task(task["id"], status="failed", summary="tuning agent requires rule name ref_id.")
+                    return
+                try:
+                    res = self._suggest_tune(
+                        search_name=ref_id,
+                        current_search="",
+                        current_drilldown="",
+                        tuning_recommendation=instruction,
+                        model=worker_model,
+                    )
+                    self.update_task(
+                        task["id"],
+                        status="completed",
+                        summary=f"target={res.get('target', 'none')} — {str(res.get('rationale') or '')[:300]}",
+                    )
+                except Exception as exc:
+                    self.update_task(task["id"], status="failed", summary=str(exc))
+            elif clean_role == "cve_hunt":
+                if not ref_id or self._investigate_cve is None:
+                    self.update_task(task["id"], status="failed", summary="cve_hunt agent requires CVE ID ref_id and CVE handler.")
+                    return
+                try:
+                    res = self._investigate_cve(ref_id, {"model": worker_model})
+                    self.update_task(task["id"], status="completed", summary=str(res.get("summary") or f"CVE hunt finished for {ref_id}"))
+                except Exception as exc:
+                    self.update_task(task["id"], status="failed", summary=str(exc))
+
+        if run_async:
+            threading.Thread(target=_bg, daemon=True).start()
+        else:
+            _bg()
+        return {"task_id": task["id"], "role": clean_role, "status": "running", "parent_task_id": parent_task_id}
+
     def _execute_tool(
-        self, thread_id: str, tool: str, args: dict[str, Any], model: str, worker_model: str = ""
+        self,
+        thread_id: str,
+        tool: str,
+        args: dict[str, Any],
+        model: str,
+        worker_model: str = "",
+        parent_task_id: str | None = None,
+        explicit_provider: Any | None = None,
+        run_async: bool = True,
     ) -> dict[str, Any]:
         started = time.monotonic()
         t_name = str(tool or "").strip()
@@ -469,6 +647,8 @@ class AgentChatManager:
                 status="running",
                 job_id=job_id,
                 summary=f"Spawned background investigation for event_id={event_id}",
+                role="triage",
+                parent_task_id=parent_task_id,
             )
             return {
                 "task_id": task["id"],
@@ -516,6 +696,8 @@ class AgentChatManager:
                 title=f"Tune: {search_name}",
                 status="running",
                 summary=rec[:200],
+                role="tuning",
+                parent_task_id=parent_task_id,
             )
             try:
                 res = self._suggest_tune(
@@ -555,6 +737,8 @@ class AgentChatManager:
                 status="pending_approval",
                 summary=summary,
                 approval_payload=payload,
+                role="hygiene",
+                parent_task_id=parent_task_id,
             )
             return {
                 "task_id": task["id"],
@@ -583,12 +767,26 @@ class AgentChatManager:
                 status="pending_approval",
                 summary=summary,
                 approval_payload=payload,
+                role="tuning",
+                parent_task_id=parent_task_id,
             )
             return {
                 "task_id": task["id"],
                 "status": "pending_approval",
                 "summary": summary,
             }
+
+        if t_name == "spawn_agent":
+            return self._spawn_specialist(
+                thread_id=thread_id,
+                parent_task_id=parent_task_id,
+                role=str(args.get("role") or ""),
+                instruction=str(args.get("instruction") or ""),
+                ref_id=str(args.get("ref_id") or "").strip(),
+                worker_model=delegated_model,
+                explicit_provider=explicit_provider,
+                run_async=run_async,
+            )
 
         return {"error": f"Unknown tool: {t_name}"}
 
@@ -643,6 +841,7 @@ class AgentChatManager:
         worker_model: str = "",
         tools_mode: str = "auto",
         provider: Any | None = None,
+        run_specialists_async: bool = True,
     ) -> dict[str, Any]:
         text = (user_text or "").strip()
         if not text:
@@ -688,6 +887,7 @@ class AgentChatManager:
             else:
                 scratchpad: list[dict[str, Any]] = []
                 final_message = ""
+                manager_task_id: str | None = None
                 for _step in range(MAX_TOOL_STEPS):
                     wire_payload = redact_payload(
                         {
@@ -701,13 +901,33 @@ class AgentChatManager:
                     dtype = str(decision.get("type") or "").strip().lower()
                     if dtype == "tool" or (decision.get("tool") and dtype != "reply"):
                         tool_name = str(decision.get("tool") or "").strip()
+                        if manager_task_id is None and tool_name in {
+                            "spawn_agent", "start_investigation", "suggest_rule_tune",
+                            "propose_notable_update", "propose_rule_update",
+                        }:
+                            mgr_task = self.record_task(
+                                thread_id=thread_id,
+                                task_type="manager_goal",
+                                title=f"Manager: {text[:90]}",
+                                status="running",
+                                summary=f"Orchestrating sub-tasks via {model or 'default'} (workers: {worker_model or model or 'default'})",
+                                role="manager",
+                            )
+                            manager_task_id = mgr_task["id"]
                         raw_args = decision.get("args") if isinstance(decision.get("args"), dict) else {}
                         restored_args = {
                             k: vault.restore(v) if isinstance(v, str) else v
                             for k, v in raw_args.items()
                         }
                         result = self._execute_tool(
-                            thread_id, tool_name, restored_args, model, worker_model=worker_model
+                            thread_id,
+                            tool_name,
+                            restored_args,
+                            model,
+                            worker_model=worker_model,
+                            parent_task_id=manager_task_id,
+                            explicit_provider=provider,
+                            run_async=run_specialists_async,
                         )
                         note = vault.restore(str(decision.get("note") or "").strip())
                         tool_trace.append({
@@ -716,7 +936,8 @@ class AgentChatManager:
                             "note": note,
                             "ok": "error" not in result,
                             "summary": result.get("error") or (
-                                f"Spawned job {result['job_id']}" if result.get("job_id")
+                                f"Spawned {result['role']} agent" if result.get("role")
+                                else f"Spawned job {result['job_id']}" if result.get("job_id")
                                 else f"{result.get('count')} notable(s)" if "notables" in result
                                 else f"{result.get('row_count')} row(s)" if "row_count" in result
                                 else f"target={result.get('target')}" if "target" in result
@@ -733,6 +954,12 @@ class AgentChatManager:
                 else:
                     final_message = (
                         "Reached the maximum tool steps for this turn. Check the **Active Agents** tab for spawned tasks."
+                    )
+                if manager_task_id is not None:
+                    self.update_task(
+                        manager_task_id,
+                        status="completed",
+                        summary=f"Dispatched {len(tool_trace)} action(s). " + final_message[:240],
                     )
         finally:
             vault.close()

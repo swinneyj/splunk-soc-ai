@@ -283,6 +283,7 @@ class InvestigationWebApp:
             search_splunk_fn=self._agent_search_splunk,
             update_notable_fn=self.update_notable,
             apply_rule_update_fn=self.apply_rule_update,
+            investigate_cve_fn=self.investigate_cve,
         )
         threading.Thread(target=self._auto_triage_loop, daemon=True).start()
         atexit.register(self.cleanup)
@@ -2626,6 +2627,13 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .agent-tool-badge{font-size:.7rem;padding:.14rem .48rem;border-radius:999px;border:1px solid rgba(56,189,248,.35);background:rgba(7,89,133,.25);color:#7dd3fc}
 .agent-tool-badge.err{border-color:rgba(244,63,94,.45);background:rgba(136,19,55,.25);color:#fda4af}
 .agent-task-card{border:1px solid var(--border);border-radius:8px;background:#09111f;padding:.75rem .9rem;margin-bottom:.6rem;display:flex;flex-direction:column;gap:.4rem}
+.agent-task-card.child{margin-left:1.5rem;border-left:2px solid rgba(56,189,248,.45)}
+.agent-role-badge{font-size:.66rem;font-weight:700;padding:.12rem .45rem;border-radius:999px;text-transform:uppercase;letter-spacing:.04em;border:1px solid rgba(148,163,184,.35);color:#cbd5e1;background:rgba(30,41,59,.6)}
+.agent-role-badge.manager{border-color:rgba(168,85,247,.5);color:#e9d5ff;background:rgba(88,28,135,.35)}
+.agent-role-badge.analyst{border-color:rgba(56,189,248,.5);color:#bae6fd;background:rgba(12,74,110,.35)}
+.agent-role-badge.triage{border-color:rgba(245,158,11,.5);color:#fde68a;background:rgba(120,53,15,.35)}
+.agent-role-badge.tuning{border-color:rgba(16,185,129,.5);color:#a7f3d0;background:rgba(6,78,59,.35)}
+.agent-role-badge.cve_hunt{border-color:rgba(244,63,94,.5);color:#fecdd3;background:rgba(136,19,55,.35)}
 .agent-task-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
 .agent-task-payload{font-family:Consolas,monospace;font-size:.74rem;background:#050912;border:1px solid rgba(148,163,184,.18);border-radius:6px;padding:.45rem .6rem;white-space:pre-wrap;word-break:break-word;margin:0}
 </style>
@@ -5388,8 +5396,9 @@ async function loadAgentTasks() {
       container.innerHTML = '<span class="muted">No spawned agent tasks yet.</span>';
       return;
     }
-    container.innerHTML = tasks.map(t => {
+    const renderTaskCard = (t, isChild) => {
       const st = String(t.status || 'running').toLowerCase();
+      const role = String(t.role || 'general').toLowerCase();
       const pillCls = st === 'completed' ? 'ok' : (st === 'failed' || st === 'rejected' ? 'err' : (st === 'pending_approval' ? 'warn' : 'ro'));
       const payloadHtml = t.approval_payload ? `<pre class="agent-task-payload">${escHtml(JSON.stringify(t.approval_payload, null, 2))}</pre>` : '';
       const approveBtns = st === 'pending_approval'
@@ -5399,20 +5408,37 @@ async function loadAgentTasks() {
         ? `<button type="button" class="xs secondary agent-open-job-btn" data-job="${escHtml(t.job_id)}">Open in Console</button>`
         : '';
       const elapsed = typeof t.elapsed_seconds === 'number' ? `<span class="muted" style="font-size:.74rem">${t.elapsed_seconds}s</span>` : '';
-      return `<div class="agent-task-card">
+      return `<div class="agent-task-card${isChild ? ' child' : ''}">
         <div class="agent-task-head">
-          <strong>${escHtml(t.title)}</strong>
+          <div style="display:flex;gap:.45rem;align-items:center;flex-wrap:wrap">
+            <span class="agent-role-badge ${escHtml(role)}">${escHtml(role.replace('_', ' '))}</span>
+            <strong>${escHtml(t.title)}</strong>
+          </div>
           <div style="display:flex;gap:.4rem;align-items:center">
             ${elapsed}
             <span class="badge ${pillCls}">${escHtml(st.replace('_', ' ').toUpperCase())}</span>
             ${openBtn}
           </div>
         </div>
-        <div class="muted" style="font-size:.78rem">${escHtml(t.task_type)}${t.summary ? ' · ' + escHtml(t.summary) : ''}</div>
+        <div class="muted" style="font-size:.78rem;white-space:pre-wrap">${escHtml(t.summary || t.task_type)}</div>
         ${payloadHtml}
         ${approveBtns}
       </div>`;
-    }).join('');
+    };
+    const byIdMap = {};
+    tasks.forEach(t => { byIdMap[t.id] = t; });
+    const childrenByParent = {};
+    const roots = [];
+    tasks.forEach(t => {
+      if (t.parent_task_id && byIdMap[t.parent_task_id]) {
+        (childrenByParent[t.parent_task_id] = childrenByParent[t.parent_task_id] || []).push(t);
+      } else {
+        roots.push(t);
+      }
+    });
+    container.innerHTML = roots.map(r =>
+      renderTaskCard(r, false) + (childrenByParent[r.id] || []).map(c => renderTaskCard(c, true)).join('')
+    ).join('');
     container.querySelectorAll('.agent-approve-btn').forEach(btn => {
       btn.onclick = () => decideAgentTask(btn.dataset.id, 'approve');
     });
