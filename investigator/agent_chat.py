@@ -60,6 +60,35 @@ _TOOL_INTENT_RE = re.compile(
 )
 
 
+_DIRECT_SPAWN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:spawn|start|launch|run)\s+(?:an?\s+)?(analyst|triage|tuning|cve_hunt|findings\s+analyst|cve\s+hunter)\s+agent(?:\s+(?:for|on|to)\s+(.+))?$",
+    re.IGNORECASE,
+)
+
+
+def _parse_direct_spawn(text: str) -> dict[str, str] | None:
+    """Fast-path explicit 'spawn a <role> agent for <ref>' commands with zero LLM overhead."""
+    m = _DIRECT_SPAWN_RE.match(text or "")
+    if not m:
+        return None
+    raw_role = re.sub(r"\s+", " ", m.group(1).strip().lower())
+    role_map = {
+        "analyst": "analyst",
+        "findings analyst": "analyst",
+        "triage": "triage",
+        "tuning": "tuning",
+        "cve_hunt": "cve_hunt",
+        "cve hunter": "cve_hunt",
+    }
+    role = role_map.get(raw_role, "")
+    if not role:
+        return None
+    tail = (m.group(2) or "").strip()
+    cve_match = re.search(r"(CVE-\d{4}-\d{4,})", tail, flags=re.IGNORECASE)
+    ref_id = cve_match.group(1).upper() if cve_match else (tail if role in {"triage", "tuning", "cve_hunt"} else "")
+    return {"role": role, "ref_id": ref_id, "instruction": tail or f"Run {role} agent"}
+
+
 def _needs_tools(text: str) -> bool:
     return bool(_TOOL_INTENT_RE.search(text or ""))
 
@@ -1028,6 +1057,61 @@ class AgentChatManager:
         self._append_message(thread_id, "user", text)
 
         turn_started = time.monotonic()
+        mode = str(tools_mode or "auto").strip().lower()
+        allowed_tools = (
+            [t for t in enabled_tools if t in ALL_TOOL_IDS]
+            if enabled_tools is not None
+            else list(DEFAULT_ENABLED_TOOLS)
+        )
+        allowed_set = set(allowed_tools)
+        direct_spawn = _parse_direct_spawn(text) if ("spawn_agent" in allowed_set and mode != "off") else None
+        if direct_spawn is not None:
+            mgr_task = self.record_task(
+                thread_id=thread_id,
+                task_type="manager_goal",
+                title=f"Manager: {text[:90]}",
+                status="running",
+                summary=f"Direct dispatch to {direct_spawn['role']} agent (workers: {worker_model or model or 'default'})",
+                role="manager",
+            )
+            result = self._execute_tool(
+                thread_id,
+                "spawn_agent",
+                direct_spawn,
+                model,
+                worker_model=worker_model,
+                parent_task_id=mgr_task["id"],
+                explicit_provider=provider,
+                run_async=run_specialists_async,
+            )
+            ok = "error" not in result
+            summary = (
+                f"Spawned **{direct_spawn['role']}** agent"
+                + (f" for `{direct_spawn['ref_id']}`" if direct_spawn["ref_id"] else "")
+                + f" (task `{result.get('task_id', '')}`). Check the **Active Agents** tab for live status."
+                if ok
+                else f"Could not spawn **{direct_spawn['role']}** agent: {result.get('error')}"
+            )
+            self.update_task(mgr_task["id"], status="completed" if ok else "failed", summary=summary)
+            tc = {
+                "tool": "spawn_agent",
+                "args": direct_spawn,
+                "note": "Direct dispatch (0 LLM tokens)",
+                "ok": ok,
+                "summary": result.get("error") or f"Spawned {direct_spawn['role']} agent",
+            }
+            elapsed_s = round(time.monotonic() - turn_started, 2)
+            reply = self._append_message(thread_id, "assistant", summary, tool_calls=[tc])
+            return {
+                "thread_id": thread_id,
+                "reply": reply,
+                "tool_calls": [tc],
+                "tools_enabled": True,
+                "elapsed_seconds": elapsed_s,
+                "model_used": "direct-dispatch",
+                "worker_model_used": worker_model or model or "default",
+            }
+
         active_provider = _resolve_provider(model=model, explicit_provider=provider, thinking_effort="low")
         if active_provider is None:
             reply = self._append_message(
@@ -1037,13 +1121,6 @@ class AgentChatManager:
             )
             return {"thread_id": thread_id, "reply": reply, "tool_calls": [], "tools_enabled": False}
 
-        mode = str(tools_mode or "auto").strip().lower()
-        allowed_tools = (
-            [t for t in enabled_tools if t in ALL_TOOL_IDS]
-            if enabled_tools is not None
-            else list(DEFAULT_ENABLED_TOOLS)
-        )
-        allowed_set = set(allowed_tools)
         use_tools = bool(allowed_tools) and (mode == "on" or (mode != "off" and _needs_tools(text)))
         turn_usage: dict[str, Any] = {
             "turn_in": 0,

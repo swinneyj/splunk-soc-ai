@@ -331,6 +331,25 @@ class AgentChatTests(unittest.TestCase):
             self.assertEqual(out["usage"]["context_window"], 100_000)
             self.assertEqual(mgr.get_thread_usage(out["thread_id"])["total_tokens"], 300)
 
+    def test_direct_spawn_fast_path_executes_without_llm_call(self):
+        hunted: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(
+                Path(tmp) / "agent_chat.sqlite3",
+                investigate_cve_fn=lambda cve_id, opts: (hunted.append(cve_id) or {"summary": f"Checked {cve_id}"}),
+            )
+            out = mgr.send_message(
+                "",
+                "Spawn a cve_hunt agent for CVE-2026-66240",
+                enabled_tools=["spawn_agent"],
+                run_specialists_async=False,
+            )
+            self.assertEqual(hunted, ["CVE-2026-66240"])
+            self.assertEqual(out["tool_calls"][0]["tool"], "spawn_agent")
+            self.assertEqual(out["model_used"], "direct-dispatch")
+            self.assertIn("CVE-2026-66240", out["reply"]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

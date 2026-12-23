@@ -3391,6 +3391,8 @@ function setActiveTab(tab) {
     byId(name + 'Panel').hidden = name !== tab;
   });
   syncConsoleVisibility();
+  const mStrip = byId('modelConfigStrip');
+  if (mStrip) mStrip.hidden = !(tab === 'evidence' || tab === 'notable');
   if (tab === 'history') loadHistory();
   if (tab === 'cve' && !cveLoadedOnce) loadCveFeed('priority', false);
   if (tab === 'agentChat') loadAgentThreads();
