@@ -271,6 +271,23 @@ class AgentChatTests(unittest.TestCase):
             self.assertEqual(mgr.list_threads(include_archived=True), [])
             self.assertEqual(mgr.get_messages(t["id"]), [])
 
+    def test_list_agents_tool_returns_soc_roles(self):
+        class _ListAgentsProvider:
+            def __init__(self):
+                self.n = 0
+
+            def complete_json(self, system: str, user: str):
+                self.n += 1
+                if self.n == 1:
+                    return {"type": "tool", "tool": "list_agents", "args": {}}
+                return {"reply": "You have manager, analyst, triage, tuning, cve_hunt, and hygiene agents."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(Path(tmp) / "agent_chat.sqlite3")
+            out = mgr.send_message("", "can you list out what agents I have?", provider=_ListAgentsProvider())
+            self.assertEqual(out["tool_calls"][0]["tool"], "list_agents")
+            self.assertIn("analyst", out["reply"]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -138,7 +138,9 @@ def _derive_thread_title(text: str, max_len: int = 48) -> str:
     return clean[0].upper() + clean[1:]
 
 
-def _resolve_provider(model: str = "", explicit_provider: Any | None = None) -> Any | None:
+def _resolve_provider(
+    model: str = "", explicit_provider: Any | None = None, *, thinking_effort: str = "low"
+) -> Any | None:
     if explicit_provider is not None:
         return explicit_provider
     if model == "mock":
@@ -156,14 +158,22 @@ def _resolve_provider(model: str = "", explicit_provider: Any | None = None) -> 
         cfg = GeminiConfig.from_env()
         if model and model != "mock":
             cfg = replace(cfg, model=model)
+        if thinking_effort and hasattr(cfg, "thinking_effort"):
+            cfg = replace(cfg, thinking_effort=thinking_effort)
         return GeminiProvider(cfg)
     return None
 
 
 SYSTEM_PROMPT = (
-    "You are the SOC Orchestrator Agent inside Splunk Evidence Investigator.\n"
-    "You help analysts triage notables, run bounded read-only Splunk searches, draft rule tunes, "
-    "and spawn background investigations.\n"
+    "You are the SOC Orchestrator (Manager) Agent inside Splunk Evidence Investigator.\n"
+    "IMPORTANT: When asked what agents exist, list ONLY this app's built-in SOC agents below "
+    "(do NOT mention Gemini Enterprise's Document Generation or File and Coding agents):\n"
+    "- Manager (you): breaks down requests, coordinates sub-tasks, summarizes results.\n"
+    "- analyst (Findings Analyst): reviews completed local investigation reports to cluster repeat FPs and top tuning priorities.\n"
+    "- triage (Triage Investigator): runs autonomous Splunk triage on a specific notable (event_id).\n"
+    "- tuning (Rule-Tuning Engineer): drafts scoped SPL tuning edits for correlation/drilldown searches.\n"
+    "- cve_hunt (CVE Hunter): checks exposure for a specific CVE ID.\n"
+    "- hygiene (Queue Hygiene): proposes notable assign/close updates behind explicit analyst approval.\n\n"
     "All sensitive identifiers in prompts and tool outputs are redacted with placeholders "
     "(e.g. [HOST_1], [USER_1], [IP_1]). Preserve placeholders verbatim.\n\n"
     "Available tools:\n"
@@ -175,12 +185,8 @@ SYSTEM_PROMPT = (
     '6. {"tool":"suggest_rule_tune","args":{"search_name":"<exact rule name>","tuning_recommendation":"<text>"}}\n'
     '7. {"tool":"propose_notable_update","args":{"event_id":"<event_id>","owner":"<optional>","status":"<optional>","disposition":"<optional>","comment":"<optional>"}}\n'
     '8. {"tool":"propose_rule_update","args":{"search_name":"<exact rule name>","proposed_search":"<optional full SPL>","proposed_drilldown":"<optional full SPL>","rationale":"<why>"}}\n'
-    '9. {"tool":"spawn_agent","args":{"role":"analyst"|"triage"|"tuning"|"cve_hunt","instruction":"<goal for this specialist>","ref_id":"<optional event_id, rule name, or CVE ID>"}}\n\n'
-    "As the Manager Agent, break broad requests into specialist sub-tasks with spawn_agent:\n"
-    "- analyst: analyzes recent completed investigation reports locally (no Splunk calls) to cluster repeat FPs, correlated entities, and top tuning priorities.\n"
-    "- triage: launches a background autonomous investigation for a specific event_id.\n"
-    "- tuning: drafts a scoped SPL tuning suggestion for a specific rule name.\n"
-    "- cve_hunt: runs a CVE exposure check for a specific CVE ID (e.g. CVE-2026-1234).\n\n"
+    '9. {"tool":"spawn_agent","args":{"role":"analyst"|"triage"|"tuning"|"cve_hunt","instruction":"<goal for this specialist>","ref_id":"<optional event_id, rule name, or CVE ID>"}}\n'
+    '10. {"tool":"list_agents","args":{}}\n\n'
     "Respond ONLY with a valid JSON object matching ONE of these two schemas:\n"
     '- To call a tool: {"type":"tool","tool":"<name>","args":{...},"note":"short progress note"}\n'
     '- To answer the analyst: {"type":"reply","message":"concise markdown answer"}\n'
@@ -852,6 +858,21 @@ class AgentChatManager:
                 "summary": summary,
             }
 
+        if t_name == "list_agents":
+            tasks = self.list_tasks(limit=25)
+            return {
+                "roles": [
+                    {"role": "manager", "description": "Orchestrates requests and summarizes specialist results."},
+                    {"role": "analyst", "description": "Findings Analyst: clusters repeat FPs and tuning priorities across completed local reports."},
+                    {"role": "triage", "description": "Triage Investigator: runs autonomous Splunk triage on a notable event_id."},
+                    {"role": "tuning", "description": "Rule-Tuning Engineer: drafts scoped correlation/drilldown SPL edits."},
+                    {"role": "cve_hunt", "description": "CVE Hunter: checks Splunk exposure for a CVE ID."},
+                    {"role": "hygiene", "description": "Queue Hygiene: proposes notable assign/close updates behind approval."},
+                ],
+                "active_task_count": sum(1 for t in tasks if t.get("status") in {"running", "pending_approval"}),
+                "total_task_count": len(tasks),
+            }
+
         if t_name == "spawn_agent":
             return self._spawn_specialist(
                 thread_id=thread_id,
@@ -936,7 +957,8 @@ class AgentChatManager:
                     self.rename_thread(thread_id, derived)
         self._append_message(thread_id, "user", text)
 
-        active_provider = _resolve_provider(model=model, explicit_provider=provider)
+        turn_started = time.monotonic()
+        active_provider = _resolve_provider(model=model, explicit_provider=provider, thinking_effort="low")
         if active_provider is None:
             reply = self._append_message(
                 thread_id,
@@ -1046,11 +1068,18 @@ class AgentChatManager:
             vault.close()
 
         reply = self._append_message(thread_id, "assistant", final_message, tool_calls=tool_trace)
+        elapsed_s = round(time.monotonic() - turn_started, 2)
+        print(
+            f"[agent] chat turn model={model or 'default'} worker={worker_model or model or 'default'} "
+            f"tools={use_tools} steps={len(tool_trace)} elapsed={elapsed_s}s",
+            flush=True,
+        )
         return {
             "thread_id": thread_id,
             "reply": reply,
             "tool_calls": tool_trace,
             "tools_enabled": use_tools,
+            "elapsed_seconds": elapsed_s,
             "model_used": model or "default",
             "worker_model_used": worker_model or model or "default",
         }
