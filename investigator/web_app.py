@@ -1213,9 +1213,22 @@ class InvestigationWebApp:
             target = str(raw_resp.get("target") or "none").strip().lower()
             if target not in {"correlation", "drilldown", "both", "none"}:
                 target = "none"
-            rationale = vault.restore(str(raw_resp.get("rationale") or raw_resp.get("reason") or raw_resp.get("explanation") or "").strip())
+            raw_rationale = (
+                raw_resp.get("rationale")
+                or raw_resp.get("reason")
+                or raw_resp.get("explanation")
+                or raw_resp.get("changes_summary")
+                or raw_resp.get("root_cause")
+                or raw_resp.get("summary")
+                or ""
+            )
+            if isinstance(raw_rationale, list):
+                raw_rationale = " ".join(str(x).strip() for x in raw_rationale if str(x).strip())
+            rationale = vault.restore(str(raw_rationale).strip())
             raw_ps = vault.restore(str(
                 raw_resp.get("proposed_search")
+                or raw_resp.get("tuned_correlation_search")
+                or raw_resp.get("tuned_search")
                 or raw_resp.get("updated_search")
                 or raw_resp.get("correlation_search")
                 or raw_resp.get("new_search")
@@ -1224,6 +1237,8 @@ class InvestigationWebApp:
             ).strip())
             raw_pd = vault.restore(str(
                 raw_resp.get("proposed_drilldown")
+                or raw_resp.get("tuned_drilldown_search")
+                or raw_resp.get("tuned_drilldown")
                 or raw_resp.get("updated_drilldown")
                 or raw_resp.get("drilldown_search")
                 or raw_resp.get("new_drilldown")
