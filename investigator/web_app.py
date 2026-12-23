@@ -271,8 +271,35 @@ class InvestigationWebApp:
         self._bind_history_db()
         self._init_history_db()
         self._load_persisted_jobs()
+        from agent_chat import AgentChatManager
+        self.agent_chat = AgentChatManager(
+            self._history_db.with_name(self._history_db.stem + "_agent_chat.sqlite3"),
+            list_notables_fn=lambda status="open": self.list_notables(status=status),
+            list_jobs_fn=self.list_jobs,
+            job_status_fn=self._safe_job_status,
+            stage_notable_fn=self.stage_notable,
+            start_job_fn=lambda jid, model="", live=True: self.start_job(jid, model=model or None, live=live),
+            suggest_tune_fn=self.suggest_rule_tune,
+            search_splunk_fn=self._agent_search_splunk,
+            update_notable_fn=self.update_notable,
+            apply_rule_update_fn=self.apply_rule_update,
+            investigate_cve_fn=self.investigate_cve,
+        )
         threading.Thread(target=self._auto_triage_loop, daemon=True).start()
         atexit.register(self.cleanup)
+
+    def _safe_job_status(self, job_id: str) -> dict[str, Any] | None:
+        try:
+            return self.job_status(job_id)
+        except KeyError:
+            return None
+
+    def _agent_search_splunk(self, spl: str, earliest: str, latest: str, max_rows: int) -> list[dict[str, Any]]:
+        if not investigator.runner.splunk_connected(self.environment):
+            raise RuntimeError("No Splunk environment connected (switch Target to lab or cloud-es).")
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=max_rows)
+        result = client.search("agent-chat-readonly", spl, earliest, latest)
+        return result.rows[:max_rows]
 
     def _bind_history_db(self) -> None:
         db_override = os.environ.get("SPLUNK_INVESTIGATOR_SQLITE", "").strip()
@@ -2398,6 +2425,10 @@ header p{margin:0;color:var(--muted);font-size:.76rem}
 .badge.ro{border-color:rgba(56,189,248,.4);color:#7dd3fc;background:rgba(7,89,133,.35)}
 main{max-width:1920px;width:100%;margin:0 auto;padding:.9rem 1.25rem 1.5rem;display:grid;grid-template-columns:minmax(320px,400px) minmax(0,1fr);gap:.95rem;align-items:start;overflow-x:hidden}
 main.cve-wide{max-width:1920px;grid-template-columns:minmax(480px,1fr) minmax(480px,1.05fr)}
+main.console-hidden{grid-template-columns:minmax(0,1fr)}
+#investigationConsoleCard[hidden]{display:none}
+.badge.running-jump{cursor:pointer;border-color:rgba(56,189,248,.5);color:#bae6fd;background:rgba(12,74,110,.45)}
+.badge.running-jump:hover{border-color:#38bdf8;background:rgba(14,116,144,.55)}
 @media(max-width:1280px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:.85rem 1rem;min-width:0;max-width:100%}
@@ -2604,6 +2635,28 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .status-msg{font-size:.78rem;margin-top:.35rem}
 .status-msg.ok{color:#6ee7b7}
 .status-msg.err{color:#fda4af}
+.agent-chat-log{display:flex;flex-direction:column;gap:.65rem;max-height:58vh;min-height:18rem;overflow-y:auto;padding:.75rem;border:1px solid var(--border);border-radius:8px;background:#070c17}
+.agent-msg{padding:.65rem .8rem;border-radius:8px;border:1px solid var(--border);max-width:85%;font-size:.86rem;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+.agent-msg.user{align-self:flex-end;background:rgba(37,99,235,.22);border-color:rgba(59,130,246,.4)}
+.agent-msg.assistant{align-self:flex-start;background:#0f172a;border-color:rgba(148,163,184,.25)}
+.agent-tool-badges{display:flex;flex-wrap:wrap;gap:.35rem;margin-bottom:.45rem}
+.agent-tool-badge{font-size:.7rem;padding:.14rem .48rem;border-radius:999px;border:1px solid rgba(56,189,248,.35);background:rgba(7,89,133,.25);color:#7dd3fc}
+.agent-tool-badge.err{border-color:rgba(244,63,94,.45);background:rgba(136,19,55,.25);color:#fda4af}
+.agent-task-card{border:1px solid var(--border);border-radius:8px;background:#09111f;padding:.75rem .9rem;margin-bottom:.6rem;display:flex;flex-direction:column;gap:.4rem}
+.agent-task-card.child{margin-left:1.5rem;border-left:2px solid rgba(56,189,248,.45)}
+.agent-role-badge{font-size:.66rem;font-weight:700;padding:.12rem .45rem;border-radius:999px;text-transform:uppercase;letter-spacing:.04em;border:1px solid rgba(148,163,184,.35);color:#cbd5e1;background:rgba(30,41,59,.6)}
+.agent-role-badge.manager{border-color:rgba(168,85,247,.5);color:#e9d5ff;background:rgba(88,28,135,.35)}
+.agent-role-badge.analyst{border-color:rgba(56,189,248,.5);color:#bae6fd;background:rgba(12,74,110,.35)}
+.agent-role-badge.triage{border-color:rgba(245,158,11,.5);color:#fde68a;background:rgba(120,53,15,.35)}
+.agent-role-badge.tuning{border-color:rgba(16,185,129,.5);color:#a7f3d0;background:rgba(6,78,59,.35)}
+.agent-role-badge.cve_hunt{border-color:rgba(244,63,94,.5);color:#fecdd3;background:rgba(136,19,55,.35)}
+.agent-task-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+.agent-task-payload{font-family:Consolas,monospace;font-size:.74rem;background:#050912;border:1px solid rgba(148,163,184,.18);border-radius:6px;padding:.45rem .6rem;white-space:pre-wrap;word-break:break-word;margin:0}
+.agent-tools-box{border:1px solid var(--border);border-radius:8px;background:#09111f;padding:.45rem .65rem;margin-bottom:.5rem;font-size:.76rem}
+.agent-tools-box summary{cursor:pointer;color:#cbd5e1;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.agent-tools-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:.35rem .75rem;margin-top:.5rem}
+.agent-tool-opt{display:flex;align-items:flex-start;gap:.4rem;color:#cbd5e1;margin:0;cursor:pointer;font-size:.75rem}
+.agent-tool-opt input{width:auto;margin:.15rem 0 0}
 </style>
 </head>
 <body>
@@ -2618,12 +2671,15 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     <button class="tab" id="cveTab" type="button">CVE Hunt</button>
     <button class="tab" id="historyTab" type="button">Recent runs</button>
     <button class="tab" id="redactTab" type="button">Redact Text</button>
+    <button class="tab" id="agentChatTab" type="button">Agent Chat</button>
+    <button class="tab" id="activeAgentsTab" type="button">Active Agents</button>
   </nav>
   <div class="badges" id="envBadges">
     <label class="env-switch">
       <span>Target</span>
       <select id="envSelect" title="Switch between Splunk environments without restarting"></select>
     </label>
+    <span class="badge running-jump" id="activeConsoleChip" role="button" tabindex="0" hidden>Running</span>
     <span class="badge ok" id="autoTriageHeaderPill" hidden>Auto-Triage ON</span>
     <span class="badge" id="badgeRuntime">Checking…</span>
   </div>
@@ -2906,6 +2962,67 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <textarea id="redactOutput" rows="7" readonly placeholder="Redacted text will appear here..."></textarea>
     </div>
 
+    <div id="agentChatPanel" hidden>
+      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem">
+        <div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">
+          <select id="agentThreadSelect" style="min-width:190px;max-width:300px;margin:0"></select>
+          <button id="agentNewThreadBtn" type="button" class="secondary xs" style="white-space:nowrap">New Chat</button>
+          <button id="agentArchiveThreadBtn" type="button" class="secondary xs" style="white-space:nowrap" title="Archive or restore current chat">Archive</button>
+          <button id="agentDeleteThreadBtn" type="button" class="danger xs" style="white-space:nowrap" title="Delete current chat">Delete</button>
+          <label style="margin:0;display:flex;align-items:center;gap:.25rem;color:#94a3b8;font-size:.73rem;white-space:nowrap;cursor:pointer">
+            <input type="checkbox" id="agentShowArchived" style="width:auto;margin:0"> Archived
+          </label>
+        </div>
+        <div style="display:flex;gap:.45rem;align-items:center;flex-wrap:wrap;font-size:.75rem">
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8;white-space:nowrap">Chat
+            <select id="agentChatModelSelect" style="min-width:140px;margin:0;padding:.2rem .4rem;font-size:.75rem"></select>
+          </label>
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8;white-space:nowrap">Sub-task
+            <select id="agentWorkerModelSelect" style="min-width:140px;margin:0;padding:.2rem .4rem;font-size:.75rem"></select>
+          </label>
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8;white-space:nowrap">Tools
+            <select id="agentToolsModeSelect" style="margin:0;padding:.2rem .4rem;font-size:.75rem">
+              <option value="auto" selected>Auto (when needed)</option>
+              <option value="on">Always On</option>
+              <option value="off">Off (chat only)</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <details class="agent-tools-box" id="agentToolsDrawer">
+        <summary>
+          <span id="agentToolsSummary">Available Tools</span>
+          <span class="muted" style="font-weight:400;font-size:.72rem">Only enabled tools are included in the system prompt</span>
+        </summary>
+        <div class="btn-row" style="margin:.45rem 0 .2rem;gap:.35rem">
+          <button type="button" class="secondary xs" id="agentToolsAllBtn">Enable All</button>
+          <button type="button" class="secondary xs" id="agentToolsReadOnlyBtn">Read-Only Only</button>
+          <button type="button" class="secondary xs" id="agentToolsNoneBtn">Disable All</button>
+        </div>
+        <div class="agent-tools-grid" id="agentToolsGrid"></div>
+      </details>
+      <div class="token-bar" id="agentTokenBar" hidden>
+        <span id="agentTokenText">API tokens: —</span>
+        <span id="agentContextText">Context: —</span>
+      </div>
+      <div class="agent-chat-log" id="agentChatLog">
+        <div class="muted">Ask the SOC Orchestrator to list notables, run bounded SPL, draft rule tunes, spawn investigations, or queue approval-gated Splunk updates.</div>
+      </div>
+      <div style="display:flex;gap:.5rem;margin-top:.65rem;align-items:flex-end">
+        <textarea id="agentChatInput" rows="2" placeholder="Ask the SOC Agent... (Enter to send, Shift+Enter for newline)" style="flex:1;margin:0"></textarea>
+        <button id="agentChatSendBtn" type="button" style="height:2.5rem">Send</button>
+      </div>
+      <div id="agentChatStatus" class="status-msg"></div>
+    </div>
+
+    <div id="activeAgentsPanel" hidden>
+      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap">
+        <span class="muted" style="font-size:.8rem">All spawned investigations, searches, rule tunes, and pending approvals.</span>
+        <button id="agentTasksRefreshBtn" type="button" class="secondary xs">Refresh</button>
+      </div>
+      <div id="agentTasksList"><span class="muted">No spawned agent tasks yet.</span></div>
+    </div>
+
     <div class="review-box" id="reviewBox" hidden>
       <h3 style="margin-top:0">2. Analyst Review Gate</h3>
       <p class="muted" id="reviewSummary" style="margin:.25rem 0 .5rem">Inspect staged parameters before launching the read-only runner.</p>
@@ -2917,7 +3034,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     </div>
   </section>
 
-  <section class="card">
+  <section class="card" id="investigationConsoleCard">
     <h2>
       <span>Investigation Console</span>
       <span style="display:flex;gap:.4rem;align-items:center">
@@ -3236,21 +3353,66 @@ const tokenUsageBar = byId('tokenUsageBar');
 const tokenUsageText = byId('tokenUsageText');
 const contextWindowText = byId('contextWindowText');
 
+let currentTopTab = 'evidence';
+let consoleOriginTab = 'evidence';
+let lastJobState = '';
+const TAB_LABELS = {
+  evidence: 'Ad hoc evidence',
+  notable: 'Incident Review',
+  cve: 'CVE Hunt',
+  history: 'Recent runs',
+  redact: 'Redact Text',
+  agentChat: 'Agent Chat',
+  activeAgents: 'Active Agents',
+};
+let agentTasksTimer = null;
+function syncConsoleVisibility() {
+  const card = byId('investigationConsoleCard');
+  const mainEl = document.querySelector('main');
+  const chip = byId('activeConsoleChip');
+  const showConsole = (currentTopTab === consoleOriginTab);
+  if (card) card.hidden = !showConsole;
+  if (mainEl) {
+    mainEl.classList.toggle('cve-wide', currentTopTab === 'cve');
+    mainEl.classList.toggle('console-hidden', !showConsole && currentTopTab !== 'cve');
+  }
+  if (chip) {
+    const activeElsewhere = !showConsole && Boolean(jobId) && lastJobState === 'running';
+    chip.hidden = !activeElsewhere;
+    if (activeElsewhere) {
+      chip.textContent = '● Running in ' + (TAB_LABELS[consoleOriginTab] || consoleOriginTab);
+    }
+  }
+}
 function setActiveTab(tab) {
-  ['evidence', 'notable', 'cve', 'history', 'redact'].forEach(name => {
+  currentTopTab = tab;
+  ['evidence', 'notable', 'cve', 'history', 'redact', 'agentChat', 'activeAgents'].forEach(name => {
     byId(name + 'Tab').classList.toggle('active', name === tab);
     byId(name + 'Panel').hidden = name !== tab;
   });
-  const mainEl = document.querySelector('main');
-  if (mainEl) mainEl.classList.toggle('cve-wide', tab === 'cve');
+  syncConsoleVisibility();
   if (tab === 'history') loadHistory();
   if (tab === 'cve' && !cveLoadedOnce) loadCveFeed('priority', false);
+  if (tab === 'agentChat') loadAgentThreads();
+  if (tab === 'activeAgents') {
+    loadAgentTasks();
+    if (!agentTasksTimer) agentTasksTimer = setInterval(() => { if (currentTopTab === 'activeAgents') loadAgentTasks(); }, 3000);
+  } else if (agentTasksTimer) {
+    clearInterval(agentTasksTimer);
+    agentTasksTimer = null;
+  }
 }
+byId('activeConsoleChip').onclick = () => setActiveTab(consoleOriginTab);
+byId('activeConsoleChip').onkeydown = ev => {
+  if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setActiveTab(consoleOriginTab); }
+};
 byId('evidenceTab').onclick = () => setActiveTab('evidence');
 byId('notableTab').onclick = () => setActiveTab('notable');
 byId('cveTab').onclick = () => setActiveTab('cve');
 byId('historyTab').onclick = () => setActiveTab('history');
 byId('redactTab').onclick = () => setActiveTab('redact');
+byId('agentChatTab').onclick = () => setActiveTab('agentChat');
+byId('activeAgentsTab').onclick = () => setActiveTab('activeAgents');
 
 let cveCurrentTab = 'priority';
 let cveLoadedOnce = false;
@@ -3781,11 +3943,13 @@ function renderStatus(data) {
   cancelBtn.hidden = data.state !== 'running';
   liveDot.className = 'dot ' + (data.state === 'running' ? 'live' : (data.state === 'failed' || data.state === 'cancelled' ? 'err' : ''));
 
+  lastJobState = String(data.state || '');
   if (data.state === 'running') {
     if (!elapsedTimer) startElapsedTicker(data.elapsed_seconds || 0);
   } else {
     stopElapsedTicker(data.elapsed_seconds || 0);
   }
+  syncConsoleVisibility();
 
   if (Array.isArray(data.events)) {
     for (const ev of data.events) appendTerminalEvent(ev);
@@ -3964,6 +4128,7 @@ async function stageJob(url, body, autoStart) {
     closeStream();
     clearTerminal();
     jobId = data.id;
+    consoleOriginTab = currentTopTab;
     byId('details').textContent = JSON.stringify(data.submission, null, 2);
     byId('reviewBox').hidden = false;
     byId('confirmStartBtn').disabled = false;
@@ -4267,6 +4432,7 @@ async function loadHistory() {
     el.onclick = async () => {
       const id = el.dataset.id;
       jobId = id;
+      consoleOriginTab = 'history';
       list.querySelectorAll('.history-item').forEach(n => n.classList.toggle('active', n === el));
       const r = await fetch('/api/submissions/' + id);
       if (!r.ok) return;
@@ -5178,6 +5344,342 @@ byId('jumpToRuleEditorBtn').onclick = async () => {
   if (byId(id)) byId(id).addEventListener('change', updateModelConfigSummary);
 });
 
+// --- Agent Chat & Active Agents ---
+let activeAgentThreadId = '';
+
+function syncAgentModelSelectors() {
+  const src = byId('modelSelect');
+  if (!src) return;
+  ['agentChatModelSelect', 'agentWorkerModelSelect'].forEach((id, idx) => {
+    const dest = byId(id);
+    if (!dest) return;
+    const prev = dest.value;
+    dest.innerHTML = src.innerHTML;
+    if (prev && Array.from(dest.options).some(o => o.value === prev)) {
+      dest.value = prev;
+    } else if (idx === 1 && byId('conclusionModelSelect') && byId('conclusionModelSelect').value) {
+      dest.value = byId('conclusionModelSelect').value;
+    } else {
+      dest.value = src.value;
+    }
+  });
+}
+
+let agentToolSpecs = [];
+const AGENT_TOOLS_STORAGE_KEY = 'splunk_soc_agent_enabled_tools_v1';
+
+function _getEnabledAgentTools() {
+  const checks = Array.from(document.querySelectorAll('#agentToolsGrid input[type="checkbox"]'));
+  if (!checks.length) return null;
+  return checks.filter(c => c.checked).map(c => c.dataset.toolId);
+}
+
+function _saveEnabledAgentTools(ids) {
+  try { localStorage.setItem(AGENT_TOOLS_STORAGE_KEY, JSON.stringify(ids)); } catch (_) {}
+  const sum = byId('agentToolsSummary');
+  if (sum) sum.textContent = `Available Tools (${ids.length}/${agentToolSpecs.length} enabled)`;
+}
+
+async function loadAgentTools() {
+  const grid = byId('agentToolsGrid');
+  if (!grid || agentToolSpecs.length) return;
+  try {
+    const res = await fetch('/api/agent/tools');
+    if (!res.ok) return;
+    const data = await res.json();
+    agentToolSpecs = data.tools || [];
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(AGENT_TOOLS_STORAGE_KEY) || 'null'); } catch (_) {}
+    const enabledSet = new Set(Array.isArray(saved) ? saved : agentToolSpecs.filter(t => t.default_enabled).map(t => t.id));
+    grid.innerHTML = agentToolSpecs.map(t => {
+      const cat = t.category === 'write_gated' ? ' <span style="color:#fde68a">(approval)</span>' : (t.category === 'spawn' ? ' <span style="color:#7dd3fc">(spawn)</span>' : '');
+      return `<label class="agent-tool-opt" title="${escHtml(t.description || '')}"><input type="checkbox" data-tool-id="${escHtml(t.id)}"${enabledSet.has(t.id) ? ' checked' : ''}><span><strong>${escHtml(t.label)}</strong>${cat}<br><span class="muted" style="font-size:.7rem">${escHtml(t.description || '')}</span></span></label>`;
+    }).join('');
+    grid.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+      cb.onchange = () => _saveEnabledAgentTools(_getEnabledAgentTools() || []);
+    });
+    _saveEnabledAgentTools(_getEnabledAgentTools() || []);
+  } catch (_) {}
+}
+
+function _renderAgentTokenBar(usage, elapsed) {
+  const bar = byId('agentTokenBar');
+  const tEl = byId('agentTokenText');
+  const cEl = byId('agentContextText');
+  if (!bar || !usage || (!usage.session_total && !usage.turn_total && !usage.calls && !usage.session_calls)) {
+    if (bar) bar.hidden = true;
+    return;
+  }
+  const fmt = n => (typeof n === 'number' ? n.toLocaleString() : '—');
+  bar.hidden = false;
+  const latStr = typeof elapsed === 'number' ? ` · ${elapsed}s` : '';
+  tEl.innerHTML = `API tokens: <strong>${fmt(usage.turn_in || 0)}</strong> in · <strong>${fmt(usage.turn_out || 0)}</strong> out · Thread total: <strong>${fmt(usage.session_total ?? usage.turn_total ?? 0)}</strong> (${usage.session_calls ?? usage.calls ?? 0} calls)${latStr}`;
+  if (typeof usage.context_window === 'number' && usage.context_window > 0 && typeof usage.turn_in === 'number') {
+    const pct = ((usage.turn_in / usage.context_window) * 100).toFixed(2);
+    cEl.innerHTML = `Context: <strong>${fmt(usage.turn_in)} / ${fmt(usage.context_window)}</strong> (${pct}%)`;
+  } else {
+    cEl.innerHTML = `Context: <strong>${fmt(usage.turn_in || 0)} / unknown</strong>`;
+  }
+}
+
+byId('agentToolsAllBtn').onclick = () => {
+  document.querySelectorAll('#agentToolsGrid input[type="checkbox"]').forEach(cb => { cb.checked = true; });
+  _saveEnabledAgentTools(_getEnabledAgentTools() || []);
+};
+byId('agentToolsReadOnlyBtn').onclick = () => {
+  const roSet = new Set(agentToolSpecs.filter(t => t.category === 'read').map(t => t.id));
+  document.querySelectorAll('#agentToolsGrid input[type="checkbox"]').forEach(cb => { cb.checked = roSet.has(cb.dataset.toolId); });
+  _saveEnabledAgentTools(_getEnabledAgentTools() || []);
+};
+byId('agentToolsNoneBtn').onclick = () => {
+  document.querySelectorAll('#agentToolsGrid input[type="checkbox"]').forEach(cb => { cb.checked = false; });
+  _saveEnabledAgentTools([]);
+};
+
+async function loadAgentThreads() {
+  syncAgentModelSelectors();
+  loadAgentTools();
+  try {
+    const showArch = byId('agentShowArchived') && byId('agentShowArchived').checked;
+    const res = await fetch('/api/agent/threads' + (showArch ? '?archived=1' : ''));
+    if (!res.ok) return;
+    const data = await res.json();
+    const sel = byId('agentThreadSelect');
+    const threads = data.threads || [];
+    const archBtn = byId('agentArchiveThreadBtn');
+    const delBtn = byId('agentDeleteThreadBtn');
+    if (!threads.length) {
+      sel.innerHTML = '<option value="">No chats yet</option>';
+      activeAgentThreadId = '';
+      if (archBtn) archBtn.disabled = true;
+      if (delBtn) delBtn.disabled = true;
+      byId('agentChatLog').innerHTML = '<div class="muted">Start typing below or click New Chat to talk to the SOC Orchestrator Agent.</div>';
+      return;
+    }
+    if (!activeAgentThreadId || !threads.some(t => t.id === activeAgentThreadId)) {
+      activeAgentThreadId = threads[0].id;
+    }
+    sel.innerHTML = threads.map(t => `<option value="${escHtml(t.id)}"${t.id === activeAgentThreadId ? ' selected' : ''}>${t.archived ? '[Archived] ' : ''}${escHtml(t.title)}</option>`).join('');
+    const currentThread = threads.find(t => t.id === activeAgentThreadId);
+    if (archBtn) {
+      archBtn.disabled = false;
+      archBtn.textContent = (currentThread && currentThread.archived) ? 'Unarchive' : 'Archive';
+    }
+    if (delBtn) delBtn.disabled = false;
+    await loadAgentMessages(activeAgentThreadId);
+  } catch (_) {}
+}
+
+async function loadAgentMessages(threadId) {
+  const log = byId('agentChatLog');
+  if (!threadId) return;
+  try {
+    const res = await fetch('/api/agent/messages?thread_id=' + encodeURIComponent(threadId));
+    if (!res.ok) return;
+    const data = await res.json();
+    const msgs = data.messages || [];
+    if (data.usage) {
+      const lastU = msgs.slice().reverse().find(m => m.usage);
+      _renderAgentTokenBar({
+        turn_in: lastU ? lastU.usage.turn_in : 0,
+        turn_out: lastU ? lastU.usage.turn_out : 0,
+        session_total: data.usage.total_tokens || 0,
+        session_calls: data.usage.calls || 0,
+        context_window: data.usage.context_window || null,
+      }, lastU ? lastU.usage.elapsed_seconds : undefined);
+    }
+    if (!msgs.length) {
+      log.innerHTML = '<div class="muted">Start typing below to talk to the SOC Orchestrator Agent.</div>';
+      return;
+    }
+    log.innerHTML = msgs.map(m => {
+      const tcs = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      const badges = tcs.length
+        ? '<div class="agent-tool-badges">' + tcs.map(tc =>
+            `<span class="agent-tool-badge${tc.ok === false ? ' err' : ''}" title="${escHtml(tc.summary || '')}">${escHtml(tc.tool)}: ${escHtml(tc.summary || '')}</span>`
+          ).join('') + '</div>'
+        : '';
+      return `<div class="agent-msg ${m.role === 'user' ? 'user' : 'assistant'}">${badges}${escHtml(m.content)}</div>`;
+    }).join('');
+    log.scrollTop = log.scrollHeight;
+  } catch (_) {}
+}
+
+async function sendAgentMessage() {
+  const input = byId('agentChatInput');
+  const statusEl = byId('agentChatStatus');
+  const btn = byId('agentChatSendBtn');
+  const text = (input.value || '').trim();
+  if (!text) return;
+  btn.disabled = true;
+  input.value = '';
+  const startedAt = Date.now();
+  setStatusMsg(statusEl, 'Agent thinking / running tools... (0s)', '');
+  const timer = setInterval(() => {
+    setStatusMsg(statusEl, `Agent thinking / running tools... (${Math.round((Date.now() - startedAt) / 1000)}s)`, '');
+  }, 1000);
+  try {
+    const res = await fetch('/api/agent/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        thread_id: activeAgentThreadId,
+        message: text,
+        model: (byId('agentChatModelSelect') && byId('agentChatModelSelect').value) || (byId('modelSelect') ? byId('modelSelect').value : ''),
+        worker_model: (byId('agentWorkerModelSelect') && byId('agentWorkerModelSelect').value) || '',
+        tools_mode: (byId('agentToolsModeSelect') && byId('agentToolsModeSelect').value) || 'auto',
+        enabled_tools: _getEnabledAgentTools(),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Agent chat failed');
+    activeAgentThreadId = data.thread_id || activeAgentThreadId;
+    if (data.usage) _renderAgentTokenBar(data.usage, data.elapsed_seconds);
+    setStatusMsg(statusEl, '', '');
+    await loadAgentThreads();
+    await loadAgentMessages(activeAgentThreadId);
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Agent chat failed'), 'err');
+  } finally {
+    clearInterval(timer);
+    btn.disabled = false;
+  }
+}
+
+async function loadAgentTasks() {
+  const container = byId('agentTasksList');
+  try {
+    const res = await fetch('/api/agent/tasks');
+    if (!res.ok) return;
+    const data = await res.json();
+    const tasks = data.tasks || [];
+    if (!tasks.length) {
+      container.innerHTML = '<span class="muted">No spawned agent tasks yet.</span>';
+      return;
+    }
+    const renderTaskCard = (t, isChild) => {
+      const st = String(t.status || 'running').toLowerCase();
+      const role = String(t.role || 'general').toLowerCase();
+      const pillCls = st === 'completed' ? 'ok' : (st === 'failed' || st === 'rejected' ? 'err' : (st === 'pending_approval' ? 'warn' : 'ro'));
+      const payloadHtml = t.approval_payload ? `<pre class="agent-task-payload">${escHtml(JSON.stringify(t.approval_payload, null, 2))}</pre>` : '';
+      const approveBtns = st === 'pending_approval'
+        ? `<div class="btn-row" style="margin:0"><button type="button" class="xs success agent-approve-btn" data-id="${escHtml(t.id)}">Approve &amp; Apply</button><button type="button" class="xs danger agent-reject-btn" data-id="${escHtml(t.id)}">Reject</button></div>`
+        : '';
+      const openBtn = t.job_id
+        ? `<button type="button" class="xs secondary agent-open-job-btn" data-job="${escHtml(t.job_id)}">Open in Console</button>`
+        : '';
+      const elapsed = typeof t.elapsed_seconds === 'number' ? `<span class="muted" style="font-size:.74rem">${t.elapsed_seconds}s</span>` : '';
+      return `<div class="agent-task-card${isChild ? ' child' : ''}">
+        <div class="agent-task-head">
+          <div style="display:flex;gap:.45rem;align-items:center;flex-wrap:wrap">
+            <span class="agent-role-badge ${escHtml(role)}">${escHtml(role.replace('_', ' '))}</span>
+            <strong>${escHtml(t.title)}</strong>
+          </div>
+          <div style="display:flex;gap:.4rem;align-items:center">
+            ${elapsed}
+            <span class="badge ${pillCls}">${escHtml(st.replace('_', ' ').toUpperCase())}</span>
+            ${openBtn}
+          </div>
+        </div>
+        <div class="muted" style="font-size:.78rem;white-space:pre-wrap">${escHtml(t.summary || t.task_type)}</div>
+        ${payloadHtml}
+        ${approveBtns}
+      </div>`;
+    };
+    const byIdMap = {};
+    tasks.forEach(t => { byIdMap[t.id] = t; });
+    const childrenByParent = {};
+    const roots = [];
+    tasks.forEach(t => {
+      if (t.parent_task_id && byIdMap[t.parent_task_id]) {
+        (childrenByParent[t.parent_task_id] = childrenByParent[t.parent_task_id] || []).push(t);
+      } else {
+        roots.push(t);
+      }
+    });
+    container.innerHTML = roots.map(r =>
+      renderTaskCard(r, false) + (childrenByParent[r.id] || []).map(c => renderTaskCard(c, true)).join('')
+    ).join('');
+    container.querySelectorAll('.agent-approve-btn').forEach(btn => {
+      btn.onclick = () => decideAgentTask(btn.dataset.id, 'approve');
+    });
+    container.querySelectorAll('.agent-reject-btn').forEach(btn => {
+      btn.onclick = () => decideAgentTask(btn.dataset.id, 'reject');
+    });
+    container.querySelectorAll('.agent-open-job-btn').forEach(btn => {
+      btn.onclick = async () => {
+        const jid = btn.dataset.job;
+        const r = await fetch('/api/submissions/' + jid);
+        if (!r.ok) return;
+        const d = await r.json();
+        jobId = jid;
+        consoleOriginTab = 'history';
+        setActiveTab('history');
+        closeStream();
+        clearTerminal();
+        renderStatus(d);
+        if (d.state === 'running') connectStream(jid);
+      };
+    });
+  } catch (_) {}
+}
+
+async function decideAgentTask(taskId, decision) {
+  try {
+    const res = await fetch('/api/agent/tasks/' + encodeURIComponent(taskId) + '/decision', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({decision}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Action failed');
+    await loadAgentTasks();
+  } catch (err) {
+    alert(friendlyFetchError(err, 'Failed to ' + decision + ' task'));
+  }
+}
+
+byId('agentNewThreadBtn').onclick = async () => {
+  const res = await fetch('/api/agent/threads', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({title: 'New SOC Chat'})});
+  if (!res.ok) return;
+  const data = await res.json();
+  activeAgentThreadId = data.thread.id;
+  await loadAgentThreads();
+};
+byId('agentThreadSelect').onchange = async ev => {
+  activeAgentThreadId = ev.target.value;
+  await loadAgentThreads();
+};
+byId('agentShowArchived').onchange = loadAgentThreads;
+byId('agentArchiveThreadBtn').onclick = async () => {
+  if (!activeAgentThreadId) return;
+  const isUnarchiving = byId('agentArchiveThreadBtn').textContent === 'Unarchive';
+  const res = await fetch('/api/agent/threads/' + encodeURIComponent(activeAgentThreadId) + '/archive', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({archived: !isUnarchiving}),
+  });
+  if (!res.ok) return;
+  if (!isUnarchiving) activeAgentThreadId = '';
+  await loadAgentThreads();
+};
+byId('agentDeleteThreadBtn').onclick = async () => {
+  if (!activeAgentThreadId) return;
+  if (!confirm('Delete this chat thread and its messages?')) return;
+  const res = await fetch('/api/agent/threads/' + encodeURIComponent(activeAgentThreadId) + '/delete', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: '{}',
+  });
+  if (!res.ok) return;
+  activeAgentThreadId = '';
+  await loadAgentThreads();
+};
+byId('agentChatSendBtn').onclick = sendAgentMessage;
+byId('agentChatInput').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendAgentMessage(); }
+});
+byId('agentTasksRefreshBtn').onclick = loadAgentTasks;
 // --- Single-Box Centered SPL Zoom Modal (click any of the 4 Correlation/Drilldown boxes) ---
 let activeZoomTargetId = null;
 let activeZoomReadOnly = true;
@@ -5425,6 +5927,27 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/auto-triage":
                 self.send_json(HTTPStatus.OK, self.app.auto_triage_status())
                 return
+            if path == "/api/agent/tools":
+                from agent_chat import TOOL_SPECS
+                self.send_json(HTTPStatus.OK, {"tools": TOOL_SPECS})
+                return
+            if path == "/api/agent/threads":
+                inc_arch = query.get("archived", ["0"])[0] in {"1", "true", "yes"}
+                self.send_json(HTTPStatus.OK, {"threads": self.app.agent_chat.list_threads(include_archived=inc_arch)})
+                return
+            if path == "/api/agent/messages":
+                tid = query.get("thread_id", [""])[0]
+                self.send_json(
+                    HTTPStatus.OK,
+                    {
+                        "messages": self.app.agent_chat.get_messages(tid) if tid else [],
+                        "usage": self.app.agent_chat.get_thread_usage(tid) if tid else None,
+                    },
+                )
+                return
+            if path == "/api/agent/tasks":
+                self.send_json(HTTPStatus.OK, {"tasks": self.app.agent_chat.list_tasks()})
+                return
             match_events = re.fullmatch(r"/api/submissions/([0-9a-f-]+)/events", path)
             if match_events:
                 since_raw = query.get("since", [self.headers.get("Last-Event-ID", "0")])[0]
@@ -5612,6 +6135,61 @@ class Handler(BaseHTTPRequestHandler):
             match_cve = re.fullmatch(r"/api/cves/([A-Za-z0-9-]+)/investigate", path)
             if match_cve:
                 self.send_json(HTTPStatus.OK, self.app.investigate_cve(match_cve.group(1), payload or {}))
+                return
+            if path == "/api/agent/threads":
+                title = str((payload or {}).get("title") or "New SOC Chat")
+                self.send_json(HTTPStatus.OK, {"thread": self.app.agent_chat.create_thread(title)})
+                return
+            if path == "/api/agent/chat":
+                body = payload or {}
+                try:
+                    out = self.app.agent_chat.send_message(
+                        str(body.get("thread_id") or ""),
+                        str(body.get("message") or ""),
+                        model=str(body.get("model") or ""),
+                        worker_model=str(body.get("worker_model") or ""),
+                        tools_mode=str(body.get("tools_mode") or "auto"),
+                        enabled_tools=body.get("enabled_tools") if isinstance(body.get("enabled_tools"), list) else None,
+                    )
+                    self.send_json(HTTPStatus.OK, out)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            match_thread_arch = re.fullmatch(r"/api/agent/threads/([A-Za-z0-9_-]+)/archive", path)
+            if match_thread_arch:
+                body = payload or {}
+                try:
+                    res = self.app.agent_chat.archive_thread(
+                        match_thread_arch.group(1),
+                        bool(body.get("archived", True)),
+                    )
+                    self.send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            match_thread_del = re.fullmatch(r"/api/agent/threads/([A-Za-z0-9_-]+)/delete", path)
+            if match_thread_del:
+                try:
+                    res = self.app.agent_chat.delete_thread(match_thread_del.group(1))
+                    self.send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            match_agent_decision = re.fullmatch(r"/api/agent/tasks/([A-Za-z0-9_-]+)/decision", path)
+            if match_agent_decision:
+                body = payload or {}
+                try:
+                    res = self.app.agent_chat.decide_task(
+                        match_agent_decision.group(1),
+                        str(body.get("decision") or ""),
+                    )
+                    self.send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
         except (KeyError, ValueError, json.JSONDecodeError) as exc:
