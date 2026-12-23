@@ -2934,12 +2934,26 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     </div>
 
     <div id="agentChatPanel" hidden>
-      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap">
-        <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
-          <select id="agentThreadSelect" style="min-width:220px;margin:0"></select>
-          <button id="agentNewThreadBtn" type="button" class="secondary xs">New Chat</button>
+      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem">
+        <div style="display:flex;gap:.45rem;align-items:center;flex-wrap:nowrap">
+          <select id="agentThreadSelect" style="min-width:190px;margin:0"></select>
+          <button id="agentNewThreadBtn" type="button" class="secondary xs" style="white-space:nowrap">New Chat</button>
         </div>
-        <span class="muted" style="font-size:.76rem">Redacted tool-calling loop · Splunk CAC calls serialized</span>
+        <div style="display:flex;gap:.45rem;align-items:center;flex-wrap:wrap;font-size:.75rem">
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8">Chat
+            <select id="agentChatModelSelect" style="min-width:140px;margin:0;padding:.2rem .4rem;font-size:.75rem"></select>
+          </label>
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8">Sub-task
+            <select id="agentWorkerModelSelect" style="min-width:140px;margin:0;padding:.2rem .4rem;font-size:.75rem"></select>
+          </label>
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8">Tools
+            <select id="agentToolsModeSelect" style="margin:0;padding:.2rem .4rem;font-size:.75rem">
+              <option value="auto" selected>Auto (when needed)</option>
+              <option value="on">Always On</option>
+              <option value="off">Off (chat only)</option>
+            </select>
+          </label>
+        </div>
       </div>
       <div class="agent-chat-log" id="agentChatLog">
         <div class="muted">Ask the SOC Orchestrator to list notables, run bounded SPL, draft rule tunes, spawn investigations, or queue approval-gated Splunk updates.</div>
@@ -5260,7 +5274,26 @@ byId('jumpToRuleEditorBtn').onclick = async () => {
 // --- Agent Chat & Active Agents ---
 let activeAgentThreadId = '';
 
+function syncAgentModelSelectors() {
+  const src = byId('modelSelect');
+  if (!src) return;
+  ['agentChatModelSelect', 'agentWorkerModelSelect'].forEach((id, idx) => {
+    const dest = byId(id);
+    if (!dest) return;
+    const prev = dest.value;
+    dest.innerHTML = src.innerHTML;
+    if (prev && Array.from(dest.options).some(o => o.value === prev)) {
+      dest.value = prev;
+    } else if (idx === 1 && byId('conclusionModelSelect') && byId('conclusionModelSelect').value) {
+      dest.value = byId('conclusionModelSelect').value;
+    } else {
+      dest.value = src.value;
+    }
+  });
+}
+
 async function loadAgentThreads() {
+  syncAgentModelSelectors();
   try {
     const res = await fetch('/api/agent/threads');
     if (!res.ok) return;
@@ -5325,7 +5358,9 @@ async function sendAgentMessage() {
       body: JSON.stringify({
         thread_id: activeAgentThreadId,
         message: text,
-        model: byId('modelSelect') ? byId('modelSelect').value : '',
+        model: (byId('agentChatModelSelect') && byId('agentChatModelSelect').value) || (byId('modelSelect') ? byId('modelSelect').value : ''),
+        worker_model: (byId('agentWorkerModelSelect') && byId('agentWorkerModelSelect').value) || '',
+        tools_mode: (byId('agentToolsModeSelect') && byId('agentToolsModeSelect').value) || 'auto',
       }),
     });
     const data = await res.json();
@@ -5806,6 +5841,8 @@ class Handler(BaseHTTPRequestHandler):
                         str(body.get("thread_id") or ""),
                         str(body.get("message") or ""),
                         model=str(body.get("model") or ""),
+                        worker_model=str(body.get("worker_model") or ""),
+                        tools_mode=str(body.get("tools_mode") or "auto"),
                     )
                     self.send_json(HTTPStatus.OK, out)
                 except ValueError as exc:

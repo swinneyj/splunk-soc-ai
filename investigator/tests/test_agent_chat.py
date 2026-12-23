@@ -71,7 +71,7 @@ class AgentChatTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             mgr = AgentChatManager(Path(tmp) / "agent_chat.sqlite3", list_jobs_fn=lambda: [])
-            out = mgr.send_message("", "loop forever", provider=_LoopProvider())
+            out = mgr.send_message("", "loop forever", tools_mode="on", provider=_LoopProvider())
             self.assertEqual(len(out["tool_calls"]), 5)
             self.assertIn("maximum tool steps", out["reply"]["content"].lower())
 
@@ -121,6 +121,52 @@ class AgentChatTests(unittest.TestCase):
             self.assertEqual(len(applied_notables), 1)
             self.assertEqual(applied_notables[0]["event_id"], "evt-7")
             self.assertEqual(applied_rules, [])
+
+    def test_casual_chat_skips_tools_and_accepts_alternate_reply_keys(self):
+        seen_prompts: list[str] = []
+
+        class _ChatProvider:
+            def complete_json(self, system: str, user: str):
+                seen_prompts.append(system)
+                return {"response": "Doing great! How can I help?"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(Path(tmp) / "agent_chat.sqlite3")
+            out = mgr.send_message("", "hi how are you?", tools_mode="auto", provider=_ChatProvider())
+            self.assertFalse(out["tools_enabled"])
+            self.assertEqual(out["reply"]["content"], "Doing great! How can I help?")
+            self.assertNotIn("Available tools:", seen_prompts[0])
+
+    def test_worker_model_forwarded_to_spawned_investigation(self):
+        started_models: list[str] = []
+
+        class _SpawnProvider:
+            def __init__(self):
+                self.n = 0
+
+            def complete_json(self, system: str, user: str):
+                self.n += 1
+                if self.n == 1:
+                    return {"type": "tool", "tool": "start_investigation", "args": {"event_id": "evt-9"}}
+                return {"reply": "Delegated to worker model."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(
+                Path(tmp) / "agent_chat.sqlite3",
+                list_notables_fn=lambda status="all": [{"event_id": "evt-9", "search_name": "Worker Rule"}],
+                stage_notable_fn=lambda row: "job-w1",
+                start_job_fn=lambda jid, model="", live=True: (started_models.append(model) or {"id": jid}),
+            )
+            out = mgr.send_message(
+                "",
+                "Please investigate evt-9",
+                model="gemini-4-neon",
+                worker_model="gemini-4-hydrogen",
+                tools_mode="auto",
+                provider=_SpawnProvider(),
+            )
+            self.assertTrue(out["tools_enabled"])
+            self.assertEqual(started_models, ["gemini-4-hydrogen"])
 
 
 if __name__ == "__main__":

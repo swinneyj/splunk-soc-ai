@@ -55,6 +55,37 @@ def _is_safe_readonly_spl(spl: str) -> tuple[bool, str]:
     return True, ""
 
 
+_TOOL_INTENT_RE = re.compile(
+    r"(?i)\b(notables?|alerts?|splunk|spl|index=|sourcetype=|query|search\w*|investigat\w*|triage\w*|runs?|jobs?|rules?|tun(?:e|ing)|close|assign|update|approve|sub-?tasks?|spawn|agents?|cves?|hosts?|users?|ip)\b"
+)
+
+
+def _needs_tools(text: str) -> bool:
+    return bool(_TOOL_INTENT_RE.search(text or ""))
+
+
+CHAT_SYSTEM_PROMPT = (
+    "You are the SOC Assistant inside Splunk Evidence Investigator. "
+    "All sensitive identifiers are redacted with placeholders (e.g. [HOST_1], [USER_1], [IP_1]). "
+    "Preserve placeholders verbatim. "
+    'Respond ONLY with a valid JSON object: {"type":"reply","message":"concise helpful answer"}.'
+)
+
+
+def _extract_reply_text(decision: dict[str, Any], raw: Any) -> str:
+    for key in ("message", "reply", "answer", "response", "content", "text", "output"):
+        val = decision.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, list):
+            joined = " ".join(str(x).strip() for x in val if str(x).strip())
+            if joined:
+                return joined
+    if isinstance(raw, str) and raw.strip() and not raw.strip().startswith("{"):
+        return raw.strip()
+    return ""
+
+
 def _resolve_provider(model: str = "", explicit_provider: Any | None = None) -> Any | None:
     if explicit_provider is not None:
         return explicit_provider
@@ -328,10 +359,11 @@ class AgentChatManager:
         return tasks
 
     def _execute_tool(
-        self, thread_id: str, tool: str, args: dict[str, Any], model: str
+        self, thread_id: str, tool: str, args: dict[str, Any], model: str, worker_model: str = ""
     ) -> dict[str, Any]:
         started = time.monotonic()
         t_name = str(tool or "").strip()
+        delegated_model = (worker_model or model or "").strip()
         if t_name == "list_notables":
             if self._list_notables is None:
                 return {"error": "list_notables tool is not configured."}
@@ -401,7 +433,7 @@ class AgentChatManager:
             if notable_row is None:
                 return {"error": f"Notable not found for event_id={event_id}"}
             job_id = self._stage_notable(notable_row)
-            chosen_model = str(args.get("model") or model or "").strip()
+            chosen_model = str(args.get("model") or delegated_model or "").strip()
             self._start_job(job_id, model=chosen_model, live=True)
             title = str(notable_row.get("search_name") or notable_row.get("rule_name") or event_id)
             task = self.record_task(
@@ -465,7 +497,7 @@ class AgentChatManager:
                     current_search="",
                     current_drilldown="",
                     tuning_recommendation=rec,
-                    model=model,
+                    model=delegated_model,
                 )
                 self.update_task(
                     task["id"],
@@ -582,6 +614,8 @@ class AgentChatManager:
         user_text: str,
         *,
         model: str = "",
+        worker_model: str = "",
+        tools_mode: str = "auto",
         provider: Any | None = None,
     ) -> dict[str, Any]:
         text = (user_text or "").strip()
@@ -603,7 +637,10 @@ class AgentChatManager:
                 "assistant",
                 "No live LLM endpoint is configured (offline/mock mode). Configure `gemini` or `api_gateway` in `.env` to use Agent Chat.",
             )
-            return {"thread_id": thread_id, "reply": reply, "tool_calls": []}
+            return {"thread_id": thread_id, "reply": reply, "tool_calls": [], "tools_enabled": False}
+
+        mode = str(tools_mode or "auto").strip().lower()
+        use_tools = mode == "on" or (mode != "off" and _needs_tools(text))
 
         from llm.redaction import redact_payload
         from llm.token_vault import TokenVault
@@ -612,56 +649,74 @@ class AgentChatManager:
         vault = TokenVault(f"agent-chat-{thread_id}")
         tool_trace: list[dict[str, Any]] = []
         try:
-            scratchpad: list[dict[str, Any]] = []
-            final_message = ""
-            for _step in range(MAX_TOOL_STEPS):
+            if not use_tools:
                 wire_payload = redact_payload(
-                    {
-                        "conversation": [{"role": m["role"], "content": m["content"]} for m in history],
-                        "tool_results": scratchpad,
-                    },
+                    {"conversation": [{"role": m["role"], "content": m["content"]} for m in history]},
                     vault,
                 )
-                raw = active_provider.complete_json(SYSTEM_PROMPT, json.dumps(wire_payload, indent=2))
+                raw = active_provider.complete_json(CHAT_SYSTEM_PROMPT, json.dumps(wire_payload, indent=2))
                 decision = _parse_json_object(raw)
-                dtype = str(decision.get("type") or "").strip().lower()
-                if dtype == "tool" or (decision.get("tool") and dtype != "reply"):
-                    tool_name = str(decision.get("tool") or "").strip()
-                    raw_args = decision.get("args") if isinstance(decision.get("args"), dict) else {}
-                    restored_args = {
-                        k: vault.restore(v) if isinstance(v, str) else v
-                        for k, v in raw_args.items()
-                    }
-                    result = self._execute_tool(thread_id, tool_name, restored_args, model)
-                    note = vault.restore(str(decision.get("note") or "").strip())
-                    tool_trace.append({
-                        "tool": tool_name,
-                        "args": restored_args,
-                        "note": note,
-                        "ok": "error" not in result,
-                        "summary": result.get("error") or (
-                            f"Spawned job {result['job_id']}" if result.get("job_id")
-                            else f"{result.get('count')} notable(s)" if "notables" in result
-                            else f"{result.get('row_count')} row(s)" if "row_count" in result
-                            else f"target={result.get('target')}" if "target" in result
-                            else "Completed"
-                        ),
-                    })
-                    scratchpad.append({"tool": tool_name, "result": result})
-                    continue
-
-                final_message = vault.restore(
-                    str(decision.get("message") or decision.get("reply") or decision.get("answer") or "").strip()
-                )
+                final_message = vault.restore(_extract_reply_text(decision, raw))
                 if not final_message:
-                    final_message = "Done." if tool_trace else "I could not parse a valid response from the model."
-                break
+                    final_message = "I could not parse a valid response from the model."
             else:
-                final_message = (
-                    "Reached the maximum tool steps for this turn. Check the **Active Agents** tab for spawned tasks."
-                )
+                scratchpad: list[dict[str, Any]] = []
+                final_message = ""
+                for _step in range(MAX_TOOL_STEPS):
+                    wire_payload = redact_payload(
+                        {
+                            "conversation": [{"role": m["role"], "content": m["content"]} for m in history],
+                            "tool_results": scratchpad,
+                        },
+                        vault,
+                    )
+                    raw = active_provider.complete_json(SYSTEM_PROMPT, json.dumps(wire_payload, indent=2))
+                    decision = _parse_json_object(raw)
+                    dtype = str(decision.get("type") or "").strip().lower()
+                    if dtype == "tool" or (decision.get("tool") and dtype != "reply"):
+                        tool_name = str(decision.get("tool") or "").strip()
+                        raw_args = decision.get("args") if isinstance(decision.get("args"), dict) else {}
+                        restored_args = {
+                            k: vault.restore(v) if isinstance(v, str) else v
+                            for k, v in raw_args.items()
+                        }
+                        result = self._execute_tool(
+                            thread_id, tool_name, restored_args, model, worker_model=worker_model
+                        )
+                        note = vault.restore(str(decision.get("note") or "").strip())
+                        tool_trace.append({
+                            "tool": tool_name,
+                            "args": restored_args,
+                            "note": note,
+                            "ok": "error" not in result,
+                            "summary": result.get("error") or (
+                                f"Spawned job {result['job_id']}" if result.get("job_id")
+                                else f"{result.get('count')} notable(s)" if "notables" in result
+                                else f"{result.get('row_count')} row(s)" if "row_count" in result
+                                else f"target={result.get('target')}" if "target" in result
+                                else "Completed"
+                            ),
+                        })
+                        scratchpad.append({"tool": tool_name, "result": result})
+                        continue
+
+                    final_message = vault.restore(_extract_reply_text(decision, raw))
+                    if not final_message:
+                        final_message = "Done." if tool_trace else "I could not parse a valid response from the model."
+                    break
+                else:
+                    final_message = (
+                        "Reached the maximum tool steps for this turn. Check the **Active Agents** tab for spawned tasks."
+                    )
         finally:
             vault.close()
 
         reply = self._append_message(thread_id, "assistant", final_message, tool_calls=tool_trace)
-        return {"thread_id": thread_id, "reply": reply, "tool_calls": tool_trace}
+        return {
+            "thread_id": thread_id,
+            "reply": reply,
+            "tool_calls": tool_trace,
+            "tools_enabled": use_tools,
+            "model_used": model or "default",
+            "worker_model_used": worker_model or model or "default",
+        }
