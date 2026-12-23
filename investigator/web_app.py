@@ -2943,9 +2943,14 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 
     <div id="agentChatPanel" hidden>
       <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem">
-        <div style="display:flex;gap:.45rem;align-items:center;flex-wrap:nowrap">
-          <select id="agentThreadSelect" style="min-width:190px;margin:0"></select>
+        <div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">
+          <select id="agentThreadSelect" style="min-width:190px;max-width:300px;margin:0"></select>
           <button id="agentNewThreadBtn" type="button" class="secondary xs" style="white-space:nowrap">New Chat</button>
+          <button id="agentArchiveThreadBtn" type="button" class="secondary xs" style="white-space:nowrap" title="Archive or restore current chat">Archive</button>
+          <button id="agentDeleteThreadBtn" type="button" class="danger xs" style="white-space:nowrap" title="Delete current chat">Delete</button>
+          <label style="margin:0;display:flex;align-items:center;gap:.25rem;color:#94a3b8;font-size:.73rem;white-space:nowrap;cursor:pointer">
+            <input type="checkbox" id="agentShowArchived" style="width:auto;margin:0"> Archived
+          </label>
         </div>
         <div style="display:flex;gap:.45rem;align-items:center;flex-wrap:wrap;font-size:.75rem">
           <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8;white-space:nowrap">Chat
@@ -5303,20 +5308,32 @@ function syncAgentModelSelectors() {
 async function loadAgentThreads() {
   syncAgentModelSelectors();
   try {
-    const res = await fetch('/api/agent/threads');
+    const showArch = byId('agentShowArchived') && byId('agentShowArchived').checked;
+    const res = await fetch('/api/agent/threads' + (showArch ? '?archived=1' : ''));
     if (!res.ok) return;
     const data = await res.json();
     const sel = byId('agentThreadSelect');
     const threads = data.threads || [];
+    const archBtn = byId('agentArchiveThreadBtn');
+    const delBtn = byId('agentDeleteThreadBtn');
     if (!threads.length) {
-      sel.innerHTML = '<option value="">Default new chat</option>';
+      sel.innerHTML = '<option value="">No chats yet</option>';
       activeAgentThreadId = '';
+      if (archBtn) archBtn.disabled = true;
+      if (delBtn) delBtn.disabled = true;
+      byId('agentChatLog').innerHTML = '<div class="muted">Start typing below or click New Chat to talk to the SOC Orchestrator Agent.</div>';
       return;
     }
     if (!activeAgentThreadId || !threads.some(t => t.id === activeAgentThreadId)) {
       activeAgentThreadId = threads[0].id;
     }
-    sel.innerHTML = threads.map(t => `<option value="${escHtml(t.id)}"${t.id === activeAgentThreadId ? ' selected' : ''}>${escHtml(t.title)}</option>`).join('');
+    sel.innerHTML = threads.map(t => `<option value="${escHtml(t.id)}"${t.id === activeAgentThreadId ? ' selected' : ''}>${t.archived ? '[Archived] ' : ''}${escHtml(t.title)}</option>`).join('');
+    const currentThread = threads.find(t => t.id === activeAgentThreadId);
+    if (archBtn) {
+      archBtn.disabled = false;
+      archBtn.textContent = (currentThread && currentThread.archived) ? 'Unarchive' : 'Archive';
+    }
+    if (delBtn) delBtn.disabled = false;
     await loadAgentMessages(activeAgentThreadId);
   } catch (_) {}
 }
@@ -5487,7 +5504,32 @@ byId('agentNewThreadBtn').onclick = async () => {
 };
 byId('agentThreadSelect').onchange = async ev => {
   activeAgentThreadId = ev.target.value;
-  await loadAgentMessages(activeAgentThreadId);
+  await loadAgentThreads();
+};
+byId('agentShowArchived').onchange = loadAgentThreads;
+byId('agentArchiveThreadBtn').onclick = async () => {
+  if (!activeAgentThreadId) return;
+  const isUnarchiving = byId('agentArchiveThreadBtn').textContent === 'Unarchive';
+  const res = await fetch('/api/agent/threads/' + encodeURIComponent(activeAgentThreadId) + '/archive', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({archived: !isUnarchiving}),
+  });
+  if (!res.ok) return;
+  if (!isUnarchiving) activeAgentThreadId = '';
+  await loadAgentThreads();
+};
+byId('agentDeleteThreadBtn').onclick = async () => {
+  if (!activeAgentThreadId) return;
+  if (!confirm('Delete this chat thread and its messages?')) return;
+  const res = await fetch('/api/agent/threads/' + encodeURIComponent(activeAgentThreadId) + '/delete', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: '{}',
+  });
+  if (!res.ok) return;
+  activeAgentThreadId = '';
+  await loadAgentThreads();
 };
 byId('agentChatSendBtn').onclick = sendAgentMessage;
 byId('agentChatInput').addEventListener('keydown', ev => {
@@ -5659,7 +5701,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.OK, self.app.auto_triage_status())
                 return
             if path == "/api/agent/threads":
-                self.send_json(HTTPStatus.OK, {"threads": self.app.agent_chat.list_threads()})
+                inc_arch = query.get("archived", ["0"])[0] in {"1", "true", "yes"}
+                self.send_json(HTTPStatus.OK, {"threads": self.app.agent_chat.list_threads(include_archived=inc_arch)})
                 return
             if path == "/api/agent/messages":
                 tid = query.get("thread_id", [""])[0]
@@ -5875,6 +5918,26 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except Exception as exc:
                     self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            match_thread_arch = re.fullmatch(r"/api/agent/threads/([A-Za-z0-9_-]+)/archive", path)
+            if match_thread_arch:
+                body = payload or {}
+                try:
+                    res = self.app.agent_chat.archive_thread(
+                        match_thread_arch.group(1),
+                        bool(body.get("archived", True)),
+                    )
+                    self.send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            match_thread_del = re.fullmatch(r"/api/agent/threads/([A-Za-z0-9_-]+)/delete", path)
+            if match_thread_del:
+                try:
+                    res = self.app.agent_chat.delete_thread(match_thread_del.group(1))
+                    self.send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             match_agent_decision = re.fullmatch(r"/api/agent/tasks/([A-Za-z0-9_-]+)/decision", path)
             if match_agent_decision:

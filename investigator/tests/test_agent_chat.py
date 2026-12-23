@@ -239,6 +239,38 @@ class AgentChatTests(unittest.TestCase):
             self.assertIn("PID-reuse", analyst_task["summary"])
             self.assertEqual(triage_task["job_id"], "job-t55")
 
+    def test_auto_title_archive_and_delete_threads(self):
+        class _EchoProvider:
+            def complete_json(self, system: str, user: str):
+                return {"reply": "ok"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(Path(tmp) / "agent_chat.sqlite3")
+            t = mgr.create_thread("New SOC Chat")
+            # Pure greeting keeps placeholder title
+            mgr.send_message(t["id"], "hi how are you?", provider=_EchoProvider())
+            self.assertEqual(mgr.list_threads()[0]["title"], "New SOC Chat")
+            # First real SOC prompt auto-titles the chat
+            mgr.send_message(t["id"], "Please analyze recent Splunkd false positives", provider=_EchoProvider())
+            title = mgr.list_threads()[0]["title"]
+            self.assertNotEqual(title, "New SOC Chat")
+            self.assertIn("Splunkd", title)
+
+            # Archive hides from default list, shown when include_archived=True
+            mgr.archive_thread(t["id"], True)
+            self.assertEqual(mgr.list_threads(), [])
+            self.assertEqual(len(mgr.list_threads(include_archived=True)), 1)
+            self.assertTrue(mgr.list_threads(include_archived=True)[0]["archived"])
+
+            # Unarchive restores
+            mgr.archive_thread(t["id"], False)
+            self.assertEqual(len(mgr.list_threads()), 1)
+
+            # Delete removes thread and messages
+            mgr.delete_thread(t["id"])
+            self.assertEqual(mgr.list_threads(include_archived=True), [])
+            self.assertEqual(mgr.get_messages(t["id"]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

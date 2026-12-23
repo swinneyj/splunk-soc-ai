@@ -112,6 +112,32 @@ def _extract_reply_text(decision: dict[str, Any], raw: Any) -> str:
     return ""
 
 
+_GREETING_ONLY_RE = re.compile(
+    r"^\s*(hi|hello|hey|yo|sup|good\s+(morning|afternoon|evening)|how\s+are\s+you|hi\s+how\s+are\s+you|what\s+can\s+you\s+do|help)\b[?!.\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _derive_thread_title(text: str, max_len: int = 48) -> str:
+    """Build a concise readable thread title from user text without an extra LLM call."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean or _GREETING_ONLY_RE.match(clean):
+        return ""
+    clean = re.sub(
+        r"^(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+|help\s+me\s+|i\s+want\s+(?:you\s+)?to\s+|let'?s\s+)",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
+    clean = clean.strip(" ?!.,;:")
+    if not clean:
+        return ""
+    if len(clean) > max_len:
+        cut = clean[:max_len].rsplit(" ", 1)[0].strip()
+        clean = (cut or clean[:max_len]).rstrip(" ,;:-") + "…"
+    return clean[0].upper() + clean[1:]
+
+
 def _resolve_provider(model: str = "", explicit_provider: Any | None = None) -> Any | None:
     if explicit_provider is not None:
         return explicit_provider
@@ -208,6 +234,7 @@ class AgentChatManager:
                 CREATE TABLE IF NOT EXISTS agent_threads (
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
+                    archived INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -244,6 +271,9 @@ class AgentChatManager:
                 conn.execute("ALTER TABLE agent_tasks ADD COLUMN role TEXT NOT NULL DEFAULT 'general'")
             if "parent_task_id" not in cols:
                 conn.execute("ALTER TABLE agent_tasks ADD COLUMN parent_task_id TEXT")
+            tcols = {row[1] for row in conn.execute("PRAGMA table_info(agent_threads)").fetchall()}
+            if "archived" not in tcols:
+                conn.execute("ALTER TABLE agent_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
             conn.commit()
 
     def create_thread(self, title: str = "New SOC Chat") -> dict[str, Any]:
@@ -252,18 +282,64 @@ class AgentChatManager:
         clean_title = (title or "New SOC Chat").strip()[:120]
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO agent_threads (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO agent_threads (id, title, archived, created_at, updated_at) VALUES (?, ?, 0, ?, ?)",
                 (tid, clean_title, now, now),
             )
             conn.commit()
-        return {"id": tid, "title": clean_title, "created_at": now, "updated_at": now}
+        return {"id": tid, "title": clean_title, "archived": False, "created_at": now, "updated_at": now}
 
-    def list_threads(self) -> list[dict[str, Any]]:
+    def list_threads(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, title, created_at, updated_at FROM agent_threads ORDER BY updated_at DESC LIMIT 50"
-            ).fetchall()
-        return [dict(r) for r in rows]
+            if include_archived:
+                rows = conn.execute(
+                    "SELECT id, title, archived, created_at, updated_at FROM agent_threads ORDER BY updated_at DESC LIMIT 50"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, title, archived, created_at, updated_at FROM agent_threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT 50"
+                ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["archived"] = bool(item.get("archived"))
+            out.append(item)
+        return out
+
+    def rename_thread(self, thread_id: str, title: str) -> dict[str, Any]:
+        clean_title = (title or "").strip()[:120]
+        if not clean_title:
+            raise ValueError("Thread title cannot be empty.")
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE agent_threads SET title = ?, updated_at = ? WHERE id = ?",
+                (clean_title, now, thread_id),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                raise ValueError(f"Thread not found: {thread_id}")
+        return {"ok": True, "id": thread_id, "title": clean_title}
+
+    def archive_thread(self, thread_id: str, archived: bool = True) -> dict[str, Any]:
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE agent_threads SET archived = ?, updated_at = ? WHERE id = ?",
+                (1 if archived else 0, now, thread_id),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                raise ValueError(f"Thread not found: {thread_id}")
+        return {"ok": True, "id": thread_id, "archived": bool(archived)}
+
+    def delete_thread(self, thread_id: str) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM agent_messages WHERE thread_id = ?", (thread_id,))
+            cur = conn.execute("DELETE FROM agent_threads WHERE id = ?", (thread_id,))
+            conn.commit()
+            if cur.rowcount == 0:
+                raise ValueError(f"Thread not found: {thread_id}")
+        return {"ok": True, "id": thread_id, "deleted": True}
 
     def get_messages(self, thread_id: str) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -847,12 +923,17 @@ class AgentChatManager:
         if not text:
             raise ValueError("Message cannot be empty.")
         if not thread_id:
-            thread = self.create_thread(text[:60])
+            initial_title = _derive_thread_title(text) or "New SOC Chat"
+            thread = self.create_thread(initial_title)
             thread_id = thread["id"]
         else:
-            existing = [t for t in self.list_threads() if t["id"] == thread_id]
+            existing = [t for t in self.list_threads(include_archived=True) if t["id"] == thread_id]
             if not existing:
-                self.create_thread(text[:60])
+                self.create_thread(_derive_thread_title(text) or "New SOC Chat")
+            elif existing[0]["title"] == "New SOC Chat":
+                derived = _derive_thread_title(text)
+                if derived:
+                    self.rename_thread(thread_id, derived)
         self._append_message(thread_id, "user", text)
 
         active_provider = _resolve_provider(model=model, explicit_provider=provider)
