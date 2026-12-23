@@ -203,6 +203,30 @@ def _locate_leak_context(
     return hits
 
 
+def _safe_pattern_snippet(kind: str, val: str) -> str:
+    """Mask the matched sensitive value while keeping the surrounding syntax visible."""
+    if kind in {"HOSTNAME", "FQDN", "IPV4", "EDIPI", "EMAIL", "BEARER", "PEM"}:
+        return f"<VALUE len={len(val)}>"
+    if kind == "DOMAIN_USER" and "\\" in val:
+        return "<DOMAIN>\\<VALUE>"
+    if kind == "SECRET":
+        m = re.match(r"(?i)^([A-Za-z_-]+\s*[:=]\s*)(.+)$", val)
+        if m:
+            return f"{m.group(1)}<VALUE>"
+        return f"<VALUE len={len(val)}>"
+    if kind == "LOG_USER_PHRASE":
+        return re.sub(
+            r"""(\s+)(["']?)([A-Za-z][A-Za-z0-9._-]{2,63})\2(?=["'\s,;()]|$)$""",
+            r"\1\2<VALUE>\2",
+            val,
+        )
+    if kind in {"LOG_USER", "LOG_HOST"}:
+        m = re.match(r"""^([A-Za-z_]+\s*=\s*"?)([^"]+)("?)$""", val)
+        if m:
+            return f"{m.group(1)}<VALUE>{m.group(3)}"
+    return f"<VALUE len={len(val)}>"
+
+
 def audit_file(audit_path: Path) -> list[str]:
     """Audit one .gemini_redacted_audit.json file and cross-check its local report."""
     errors: list[str] = []
@@ -211,7 +235,8 @@ def audit_file(audit_path: Path) -> list[str]:
     all_text = "\n".join(_iter_strings(turns))
 
     for kind, snippet in scan_redacted_text(all_text):
-        errors.append(f"{audit_path.name}: pattern {kind} matched {snippet!r}")
+        safe_snippet = _safe_pattern_snippet(kind, snippet)
+        errors.append(f"{audit_path.name}: pattern {kind} matched {safe_snippet!r}")
 
     local_report_path = audit_path.with_name(
         audit_path.name.replace(".gemini_redacted_audit.json", ".json")

@@ -43,6 +43,7 @@ LOG_USER_ASSIGN_RE = re.compile(
 LOG_USER_PHRASE_RE = re.compile(
     r"""(?i)\b(for(?:\s+invalid)?\s+user|of\s+user|by\s+user|as\s+user|kinit|ipa\s+user-(?:add|mod|del)|sudo\s+-u|su\s+-|session\s+(?:opened|closed)\s+for\s+user(?:\s+\S+\s+by)?)\s+(["']?)([A-Za-z][A-Za-z0-9._-]{2,63})\2(?=["'\s,;()]|$)"""
 )
+USER_AUID_RE = re.compile(r"""(?i)\b(administrator|account|user)\s+([A-Za-z][A-Za-z0-9._-]{2,63})(?=\s*\(AUID\b)""")
 LOG_HOST_ASSIGN_RE = re.compile(
     r'(?i)\b(host|hostname|src_host|dest_host|orig_host|dvc)\s*=\s*"?([A-Za-z0-9][A-Za-z0-9._-]{2,63})"?'
 )
@@ -202,13 +203,31 @@ def redact_text(text: str, vault: TokenVault) -> str:
     redacted = LOG_USER_ASSIGN_RE.sub(_log_user_assign, redacted)
 
     def _log_user_phrase(match: re.Match[str]) -> str:
+        prefix = match.group(1)
         quote = match.group(2)
         user_part = match.group(3)
+        # In "session opened/closed for user <u1> by <u2>", redact <u1> as well.
+        sess_m = re.match(
+            r"""(?i)^(session\s+(?:opened|closed)\s+for\s+user\s+)(\S+)(\s+by)$""",
+            prefix,
+        )
+        if sess_m:
+            u1 = sess_m.group(2).strip("\"'")
+            if _is_redactable_user(u1):
+                prefix = f"{sess_m.group(1)}{vault.intern('USER', u1)}{sess_m.group(3)}"
         if not _is_redactable_user(user_part):
-            return match.group(0)
-        return f"{match.group(1)} {quote}{vault.intern('USER', user_part)}{quote}"
+            return f"{prefix} {quote}{user_part}{quote}"
+        return f"{prefix} {quote}{vault.intern('USER', user_part)}{quote}"
 
     redacted = LOG_USER_PHRASE_RE.sub(_log_user_phrase, redacted)
+
+    def _user_auid(match: re.Match[str]) -> str:
+        user_part = match.group(2)
+        if not _is_redactable_user(user_part):
+            return match.group(0)
+        return f"{match.group(1)} {vault.intern('USER', user_part)}"
+
+    redacted = USER_AUID_RE.sub(_user_auid, redacted)
 
     def _ip(match: re.Match[str]) -> str:
         value = match.group(0)
@@ -236,7 +255,12 @@ def _field_kind(name: str) -> str | None:
                    "subjectusername", "userid", "srcuserid", "owner", "alertuser",
                    "ruser", "luser", "suser", "duser", "acct", "funcpoc", "techpoc", "govpoc"}:
         return "USER"
-    if lowered in {"host", "hostname", "srchost", "desthost", "orighost", "dvc", "computer", "affectedhost", "domainname"}:
+    if lowered in {
+        "host", "hostname", "hostshort", "srchost", "srchostshort",
+        "desthost", "desthostshort", "orighost", "orighostshort",
+        "dvc", "computer", "computername", "devicename", "affectedhost",
+        "domainname", "fqdn", "srcdns", "destdns",
+    }:
         return "HOST"
     if lowered in {"src", "dest", "srcip", "destip", "destinationip", "destinationips",
                    "alertdestination", "clientip", "ip", "cip", "privateipaddress"}:
