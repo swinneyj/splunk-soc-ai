@@ -24,6 +24,8 @@ param(
     [string]$Latest    = "now",
     [string]$OutPrefix = "$env:USERPROFILE\Downloads\cloudes_splunk_results",
     [int]$MaxRows = 10000,
+    [string]$RestPostPath = "",
+    [string]$RestPostBodyJson = "",
     [switch]$SaveCredential,
     [switch]$ForceReauth,
     [switch]$ClearSaved,
@@ -36,6 +38,7 @@ if ($MaxRows -lt 1) {
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::Expect100Continue = $false
 Add-Type -AssemblyName System.Security
 
 $ua        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/120.0.0.0"
@@ -244,12 +247,109 @@ function Invoke-SplunkExport {
     return $resp.Content
 }
 
+function Invoke-SplunkRestPost {
+    param($Ctx, [string]$Path, [string]$BodyJson)
+
+    $cleanPath = "/" + $Path.TrimStart("/")
+    $apiHeaders = @{
+        "User-Agent"        = $ua
+        "X-Requested-With"  = "XMLHttpRequest"
+        "X-Splunk-Form-Key" = $Ctx.Csrf
+        "Accept"            = "application/json"
+    }
+    $postUrl = "$($Ctx.BaseUrl)/en-US/splunkd/__raw$cleanPath"
+    $pairs = @("output_mode=json")
+    if (-not [string]::IsNullOrWhiteSpace($BodyJson)) {
+        $obj = $BodyJson | ConvertFrom-Json
+        foreach ($prop in $obj.PSObject.Properties) {
+            if ($null -ne $prop.Value) {
+                $pairs += ("{0}={1}" -f [Uri]::EscapeDataString($prop.Name), [Uri]::EscapeDataString([string]$prop.Value))
+            }
+        }
+    }
+    $formBody = $pairs -join "&"
+    $req = [System.Net.HttpWebRequest]::Create($postUrl)
+    $req.Method = "POST"
+    $req.UserAgent = $ua
+    $req.ContentType = "application/x-www-form-urlencoded"
+    $req.Accept = "application/json"
+    $req.Headers.Add("X-Requested-With", "XMLHttpRequest")
+    $req.Headers.Add("X-Splunk-Form-Key", $Ctx.Csrf)
+    $req.CookieContainer = $Ctx.Session.Cookies
+    $req.ClientCertificates.Add($Ctx.Cert) | Out-Null
+    $req.KeepAlive = $false
+    $req.Timeout = 120000
+    $req.ReadWriteTimeout = 120000
+    $req.AllowAutoRedirect = $true
+    $req.MaximumAutomaticRedirections = 5
+    $req.ServicePoint.Expect100Continue = $false
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($formBody)
+    $req.ContentLength = $bodyBytes.Length
+    $reqStream = $req.GetRequestStream()
+    try {
+        $reqStream.Write($bodyBytes, 0, $bodyBytes.Length)
+    } finally {
+        $reqStream.Close()
+    }
+    try {
+        $webResp = $req.GetResponse()
+        $finalUri = $webResp.ResponseUri.AbsoluteUri
+        $serverHdr = $webResp.Headers["Server"]
+        $sr = New-Object System.IO.StreamReader($webResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try {
+            $content = $sr.ReadToEnd()
+        } finally {
+            $sr.Close()
+            $webResp.Close()
+        }
+    } catch [System.Net.WebException] {
+        $errResp = $_.Exception.Response
+        if ($errResp) {
+            $statusCode = [int]$errResp.StatusCode
+            $sr = New-Object System.IO.StreamReader($errResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            try {
+                $errBody = $sr.ReadToEnd()
+            } finally {
+                $sr.Close()
+                $errResp.Close()
+            }
+            if ($statusCode -eq 401 -or $statusCode -eq 403) {
+                throw "HTTP $statusCode from Splunk POST ${cleanPath}: $errBody"
+            }
+            throw "HTTP $statusCode from Splunk POST ${cleanPath}: $errBody"
+        }
+        throw "Network error on Splunk POST ${cleanPath}: $($_.Exception.Message)"
+    }
+    if ($finalUri -match "my\.policy|/account/login" -or $serverHdr -eq "BigIP") {
+        throw "SESSION_EXPIRED"
+    }
+    return $content
+}
+
 # 1. Reuse cached session if valid for same host & user
 $ctx = $global:CloudEsSplunkCtx
 if ($ForceReauth -or -not $ctx -or $ctx.BaseUrl -ne $BaseUrl -or $ctx.Username -ne $Username) {
     $ctx = Connect-CloudEsSession -ForcePickCert:$ForceReauth -SaveCred:$SaveCredential -ForcePromptPwd:$ForceReauth
 } else {
     Write-Host "[auth] Reusing active cached session for '$Username' on $BaseUrl (0 prompts!)" -ForegroundColor Green
+}
+
+# 1b. Direct REST POST mode (used for notable_update and saved/searches updates)
+if (-not [string]::IsNullOrWhiteSpace($RestPostPath)) {
+    Write-Host "[rest-post] POST $RestPostPath" -ForegroundColor Cyan
+    try {
+        $postContent = Invoke-SplunkRestPost -Ctx $ctx -Path $RestPostPath -BodyJson $RestPostBodyJson
+    } catch {
+        $msg = $_.Exception.Message
+        if ($msg -match "SESSION_EXPIRED|401|403|Unauthorized") {
+            Write-Host "[auth] Cached session expired - refreshing automatically..." -ForegroundColor Yellow
+            $ctx = Connect-CloudEsSession -SaveCred:$SaveCredential
+            $postContent = Invoke-SplunkRestPost -Ctx $ctx -Path $RestPostPath -BodyJson $RestPostBodyJson
+        } else {
+            throw
+        }
+    }
+    return $postContent
 }
 
 # 2. Prepare SPL query

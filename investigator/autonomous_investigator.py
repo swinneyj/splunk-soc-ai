@@ -357,16 +357,37 @@ def drilldown_time_bounds(url: str) -> tuple[str, str]:
     return (values.get("earliest") or ["-30d"])[0], (values.get("latest") or ["now"])[0]
 
 
+def _run_bootstrap_search(
+    client: runner.SplunkClient,
+    name: str,
+    spl: str,
+    earliest: str,
+    latest: str,
+    errors: dict[str, str],
+) -> tuple[runner.SearchResult, str]:
+    """Run a Turn-0 bootstrap search without letting a timeout or error abort the investigation."""
+    try:
+        return client.search(name, spl, earliest, latest), ""
+    except (runner.SearchError, ValueError) as exc:
+        message = str(exc)
+        errors[name] = message
+        print(f"[runner] Turn-0 search '{name}' skipped/failed ({message}); continuing.", flush=True)
+        return runner.SearchResult(name, spl, earliest, latest, []), message
+
+
 def turn_zero_bootstrap(client: runner.SplunkClient, notable: dict, policy: dict) -> tuple[dict, list[runner.SearchResult]]:
     """Collect generic, read-only rule context before model planning."""
     evidence: list[runner.SearchResult] = []
+    bootstrap_errors: dict[str, str] = {}
     raw_event_id = runner.first_value(notable, "event_id")
     if raw_event_id:
-        result = client.search(
+        result, _ = _run_bootstrap_search(
+            client,
             "turn-zero-full-notable",
             f'index=notable event_id="{escape_spl_literal(raw_event_id)}"',
             "-30d",
             "now",
+            bootstrap_errors,
         )
         evidence.append(result)
         if result.rows:
@@ -375,35 +396,44 @@ def turn_zero_bootstrap(client: runner.SplunkClient, notable: dict, policy: dict
     # Collect ES adaptive-response/action outcomes before any model planning.
     # These are finding-specific evidence and must be visible alongside the
     # saved-search drilldown, not inferred from the final conclusion.
-    adaptive_actions = client.search(
-        "turn-zero-adaptive-actions",
-        f'index=notable event_id="{escape_spl_literal(raw_event_id)}" '
-        "| table _time event_id action action_name action_type action_id action_status "
-        "adaptive_response adaptive_response_name adaptive_response_status response_action "
-        "response_status action_result action_message action_time owner status status_label",
-        "-30d",
-        "now",
-    ) if raw_event_id else runner.SearchResult(
-        "turn-zero-adaptive-actions",
-        "index=notable",
-        "-30d",
-        "now",
-        [],
-    )
+    adaptive_actions_error = ""
+    if raw_event_id:
+        adaptive_actions, adaptive_actions_error = _run_bootstrap_search(
+            client,
+            "turn-zero-adaptive-actions",
+            f'index=notable event_id="{escape_spl_literal(raw_event_id)}" '
+            "| table _time event_id action action_name action_type action_id action_status "
+            "adaptive_response adaptive_response_name adaptive_response_status response_action "
+            "response_status action_result action_message action_time owner status status_label",
+            "-30d",
+            "now",
+            bootstrap_errors,
+        )
+    else:
+        adaptive_actions = runner.SearchResult(
+            "turn-zero-adaptive-actions",
+            "index=notable",
+            "-30d",
+            "now",
+            [],
+        )
     evidence.append(adaptive_actions)
 
     # ES Incident Review uses a SID/RID-paired tag=modaction drilldown for the
     # finding. Run only that exact pair (never a broad adaptive-response search)
     # when both values are present on the selected/full notable.
     modaction_spl = adaptive_response_drilldown_spl(notable)
+    modaction_error = ""
     if modaction_spl:
         drilldown_url = runner.first_value(notable, "drilldown_url")
         modaction_earliest, modaction_latest = drilldown_time_bounds(drilldown_url)
-        modaction_result = client.search(
+        modaction_result, modaction_error = _run_bootstrap_search(
+            client,
             "turn-zero-adaptive-response-drilldown",
             modaction_spl,
             modaction_earliest,
             modaction_latest,
+            bootstrap_errors,
         )
         evidence.append(modaction_result)
 
@@ -412,12 +442,13 @@ def turn_zero_bootstrap(client: runner.SplunkClient, notable: dict, policy: dict
     metadata: dict = {
         "search_name": search_name,
         "entity_normalization": normalized,
-        "adaptive_actions_collected": True,
+        "adaptive_actions_collected": not bool(adaptive_actions_error),
         "adaptive_actions_result_count": len(adaptive_actions.rows),
-        "adaptive_response_drilldown_executed": bool(modaction_spl),
+        "adaptive_response_drilldown_executed": bool(modaction_spl) and not bool(modaction_error),
     }
     if search_name:
-        introspection = client.search(
+        introspection, _ = _run_bootstrap_search(
+            client,
             "turn-zero-rule-definition",
             "| rest /servicesNS/-/-/saved/searches splunk_server=local "
             f'| search title="{escape_spl_literal(search_name)}" '
@@ -428,6 +459,7 @@ def turn_zero_bootstrap(client: runner.SplunkClient, notable: dict, policy: dict
             "drilldown_url",
             "-24h",
             "now",
+            bootstrap_errors,
         )
         evidence.append(introspection)
         definition = introspection.rows[0] if introspection.rows else {}
@@ -474,22 +506,30 @@ def turn_zero_bootstrap(client: runner.SplunkClient, notable: dict, policy: dict
                 "drilldown_latest",
                 "action.notable.param.drilldown_latest_offset",
             ) or "now"
-            drilldown_result = client.search("turn-zero-drilldown", safe_drilldown, earliest, latest)
+            drilldown_result, drilldown_error = _run_bootstrap_search(
+                client, "turn-zero-drilldown", safe_drilldown, earliest, latest, bootstrap_errors
+            )
             evidence.append(drilldown_result)
-            metadata["drilldown_executed"] = True
+            metadata["drilldown_executed"] = not bool(drilldown_error)
             metadata["drilldown_bounds"] = {"earliest": earliest, "latest": latest}
+            if drilldown_error:
+                metadata["drilldown_error"] = drilldown_error
         elif errors:
             metadata["drilldown_not_executed"] = errors
 
-        rule_health = client.search(
+        rule_health, _ = _run_bootstrap_search(
+            client,
             "turn-zero-rule-health",
             f'index=notable search_name="{escape_spl_literal(search_name)}" '
             "| stats count dc(src_host) as host_count values(alert_destination) as dests values(process_name) as procs "
             "earliest(_time) as first_seen latest(_time) as last_seen",
             "-30d",
             "now",
+            bootstrap_errors,
         )
         evidence.append(rule_health)
+    if bootstrap_errors:
+        metadata["bootstrap_errors"] = bootstrap_errors
     return {"notable": notable, "rule_metadata": metadata}, evidence
 
 

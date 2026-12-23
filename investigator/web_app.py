@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import difflib
 import json
 import os
 import platform
@@ -17,7 +18,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -261,6 +262,7 @@ class InvestigationWebApp:
         self.auto_triage_last_note = "Off"
         self.auto_triage_active_job_id = ""
         self._notables_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._owners_cache: tuple[float, list[dict[str, str]]] | None = None
         self._contracts_cache: tuple[float, list[dict[str, Any]]] | None = None
         self.cve_cache = cve_hunt.CveFeedCache(
             cache_path=self.workspace / "cve_feed_cache.json",
@@ -322,6 +324,19 @@ class InvestigationWebApp:
                     search_name TEXT NOT NULL DEFAULT '',
                     host TEXT NOT NULL DEFAULT '',
                     job_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS splunk_write_audit (
+                    id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    before_json TEXT NOT NULL,
+                    after_json TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 )
             """)
@@ -663,6 +678,13 @@ class InvestigationWebApp:
             "registered_contracts": contracts,
             "models": (models := available_models()),
             "default_model": default_model_id(models),
+            "splunk_username": (
+                os.environ.get("SPLUNK_CLOUD_USERNAME")
+                or os.environ.get("SPLUNK_Lab_USERNAME")
+                or os.environ.get("SPLUNK_USER")
+                or self.profile.default_username
+                or ""
+            ).strip(),
             "notes": notes,
         }
 
@@ -721,6 +743,7 @@ class InvestigationWebApp:
         self._bind_history_db()
         self._init_history_db()
         self._notables_cache.clear()
+        self._owners_cache = None
         self._contracts_cache = None
         with self.lock:
             keep = {job_id: job for job_id, job in self.jobs.items() if job.state == "running"}
@@ -799,6 +822,471 @@ class InvestigationWebApp:
             })
         self._notables_cache[status_key] = (now, enriched)
         return enriched
+
+    def list_splunk_owners(self, force_refresh: bool = False) -> dict[str, Any]:
+        """Return cached assignable Splunk ES notable owners."""
+        default_owner = (os.environ.get("SPLUNK_DEFAULT_OWNER") or "justin swinney").strip()
+        if not investigator.runner.splunk_connected(self.environment):
+            return {"owners": [], "default_owner": default_owner}
+        now = time.monotonic()
+        if not force_refresh and self._owners_cache and (now - self._owners_cache[0]) < 300.0:
+            return {"owners": self._owners_cache[1], "default_owner": default_owner}
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=500)
+        owners = client.list_assignable_users()
+        self._owners_cache = (now, owners)
+        return {"owners": owners, "default_owner": default_owner}
+
+    def _record_write_audit(
+        self,
+        action: str,
+        target: str,
+        before: dict[str, Any],
+        after: dict[str, Any],
+        response: dict[str, Any],
+        status: str = "applied",
+    ) -> str:
+        audit_id = str(uuid.uuid4())
+        with self._db_lock:
+            with contextlib.closing(sqlite3.connect(self._history_db)) as conn, conn:
+                conn.execute(
+                    """
+                    INSERT INTO splunk_write_audit
+                        (id, environment, action, target, before_json, after_json, response_json, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        audit_id,
+                        self.environment,
+                        action,
+                        target,
+                        json.dumps(before, default=str),
+                        json.dumps(after, default=str),
+                        json.dumps(response, default=str),
+                        status,
+                        _utc_iso(),
+                    ),
+                )
+        return audit_id
+
+    def assign_notable(
+        self,
+        event_id: str,
+        owner: str,
+        status: str = "",
+        comment: str = "",
+    ) -> dict[str, Any]:
+        """Explicitly assign a Splunk ES notable via POST /services/notable_update."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Assigning notables requires a Splunk environment. "
+                "Switch Target to Lab Splunk or Enterprise Cloud ES."
+            )
+        clean_id = (event_id or "").strip()
+        clean_owner = (owner or "").strip()
+        clean_status = (status or "").strip()
+        clean_comment = (comment or "").strip()
+        if not clean_id:
+            raise ValueError("event_id is required.")
+        if not clean_owner:
+            raise ValueError("owner is required.")
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
+        response = client.assign_notable(
+            clean_id,
+            clean_owner,
+            status=clean_status or None,
+            comment=clean_comment,
+        )
+        # Invalidate cached notables so the updated owner appears on next load.
+        self._notables_cache.clear()
+        audit_id = self._record_write_audit(
+            action="assign_notable",
+            target=clean_id,
+            before={"event_id": clean_id},
+            after={"owner": clean_owner, "status": clean_status, "comment": clean_comment},
+            response=response,
+        )
+        return {
+            "ok": True,
+            "audit_id": audit_id,
+            "event_id": clean_id,
+            "owner": clean_owner,
+            "status": clean_status,
+            "response": response,
+        }
+
+    def update_notable(
+        self,
+        event_id: str,
+        *,
+        owner: str | None = None,
+        status: str | None = None,
+        urgency: str | None = None,
+        disposition: str | None = None,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly update/close a Splunk ES notable via POST /services/notable_update."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Updating notables requires a Splunk environment. "
+                "Switch Target to Lab Splunk or Enterprise Cloud ES."
+            )
+        clean_id = (event_id or "").strip()
+        if not clean_id:
+            raise ValueError("event_id is required.")
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
+        response = client.update_notable(
+            clean_id,
+            owner=owner,
+            status=status,
+            urgency=urgency,
+            disposition=disposition,
+            comment=comment,
+        )
+        self._notables_cache.clear()
+        after = {
+            k: v
+            for k, v in {
+                "owner": (owner or "").strip(),
+                "status": (status or "").strip(),
+                "urgency": (urgency or "").strip(),
+                "disposition": (disposition or "").strip(),
+                "comment": (comment or "").strip(),
+            }.items()
+            if v
+        }
+        audit_id = self._record_write_audit(
+            action="update_notable",
+            target=clean_id,
+            before={"event_id": clean_id},
+            after=after,
+            response=response,
+        )
+        return {
+            "ok": True,
+            "audit_id": audit_id,
+            "event_id": clean_id,
+            "updated": after,
+            "response": response,
+        }
+
+    def get_rule_definition(self, search_name: str, app: str = "", owner: str = "") -> dict[str, Any]:
+        """Fetch live correlation search and drilldown search definition from Splunk REST."""
+        if not investigator.runner.splunk_connected(self.environment):
+            raise ValueError(
+                "Reading rule definitions requires a Splunk environment. "
+                "Switch Target to Lab Splunk or Enterprise Cloud ES."
+            )
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
+        return client.get_saved_search(search_name, app=app, owner=owner)
+
+    @staticmethod
+    def _build_rule_diff_payload(
+        current: dict[str, Any],
+        proposed_search: str | None,
+        proposed_drilldown: str | None,
+    ) -> dict[str, Any]:
+        changes: list[dict[str, Any]] = []
+        updates: dict[str, str] = {}
+        current_search = str(current.get("search") or "")
+        current_dd = str(current.get("effective_drilldown_search") or "")
+        dd_mode = str(current.get("drilldown_mode") or "singular")
+
+        if proposed_search is not None and proposed_search != current_search:
+            diff_lines = list(difflib.unified_diff(
+                current_search.splitlines(keepends=False),
+                proposed_search.splitlines(keepends=False),
+                fromfile="current/search",
+                tofile="proposed/search",
+                lineterm="",
+                n=3,
+            ))
+            changes.append({
+                "field": "search",
+                "label": "Correlation Search SPL",
+                "before": current_search,
+                "after": proposed_search,
+                "diff": diff_lines,
+            })
+            updates["search"] = proposed_search
+
+        if proposed_drilldown is not None and proposed_drilldown != current_dd:
+            diff_lines = list(difflib.unified_diff(
+                current_dd.splitlines(keepends=False),
+                proposed_drilldown.splitlines(keepends=False),
+                fromfile="current/drilldown_search",
+                tofile="proposed/drilldown_search",
+                lineterm="",
+                n=3,
+            ))
+            if dd_mode == "plural" and isinstance(current.get("drilldown_searches"), list) and current["drilldown_searches"]:
+                new_plural = [dict(item) for item in current["drilldown_searches"]]
+                new_plural[0]["search"] = proposed_drilldown
+                updates["action.notable.param.drilldown_searches"] = json.dumps(new_plural)
+                target_field = "action.notable.param.drilldown_searches"
+            else:
+                updates["action.notable.param.drilldown_search"] = proposed_drilldown
+                target_field = "action.notable.param.drilldown_search"
+            changes.append({
+                "field": target_field,
+                "label": "Drilldown Search SPL",
+                "before": current_dd,
+                "after": proposed_drilldown,
+                "diff": diff_lines,
+            })
+
+        return {
+            "title": current.get("title", ""),
+            "app": current.get("app", ""),
+            "owner": current.get("owner", ""),
+            "drilldown_mode": dd_mode,
+            "has_changes": bool(changes),
+            "changes": changes,
+            "updates": updates,
+        }
+
+    def preview_rule_diff(
+        self,
+        search_name: str,
+        proposed_search: str | None = None,
+        proposed_drilldown: str | None = None,
+        app: str = "",
+        owner: str = "",
+        current_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Compute unified diff between the current saved search and proposed edits."""
+        if isinstance(current_override, dict) and current_override.get("title"):
+            current = current_override
+        else:
+            current = self.get_rule_definition(search_name, app=app, owner=owner)
+        diff_payload = self._build_rule_diff_payload(current, proposed_search, proposed_drilldown)
+        return {
+            "current": current,
+            **diff_payload,
+        }
+
+    def suggest_rule_tune(
+        self,
+        search_name: str,
+        current_search: str,
+        current_drilldown: str,
+        tuning_recommendation: str = "",
+        verdict: str = "",
+        verdict_summary: str = "",
+        closure_note: str = "",
+        model: str = "",
+        provider: Any | None = None,
+    ) -> dict[str, Any]:
+        """Ask the redacted LLM to turn an investigation's tuning recommendation into
+        concrete SPL edits for the correlation search, drilldown search, both, or none."""
+        rec_text = (tuning_recommendation or "").strip()
+        lower_rec = rec_text.lower()
+        no_tune_markers = (
+            "none required",
+            "no tuning required",
+            "no tuning needed",
+            "no exclusion required",
+            "no exclusion recommended",
+            "no tuning suggested",
+        )
+        if (not rec_text and not verdict_summary) or (
+            rec_text and any(m in lower_rec for m in no_tune_markers) and len(rec_text) < 160
+        ):
+            return {
+                "target": "none",
+                "rationale": rec_text or "No tuning suggested.",
+                "proposed_search": "",
+                "proposed_drilldown": "",
+                "source": "heuristic",
+            }
+
+        # Resolve configured live provider (never send raw identifiers to the LLM).
+        active_provider = provider
+        if active_provider is None:
+            from llm.api_gateway import ApiGatewayConfig, ApiGatewayProvider, api_gateway_configured
+            from llm.gemini import GeminiConfig, GeminiProvider, api_key_configured
+            explicit = (os.environ.get("INVESTIGATOR_LLM_PROVIDER") or "").strip().lower()
+            try:
+                if model == "mock":
+                    active_provider = None
+                elif api_gateway_configured() and explicit in {"", "api_gateway"}:
+                    cfg = ApiGatewayConfig.from_env()
+                    if model and model != "mock":
+                        cfg = replace(cfg, model=model)
+                    active_provider = ApiGatewayProvider(cfg)
+                elif api_key_configured() and explicit in {"", "gemini"}:
+                    cfg = GeminiConfig.from_env()
+                    if model and model != "mock":
+                        cfg = replace(cfg, model=model)
+                    active_provider = GeminiProvider(cfg)
+            except Exception as exc:
+                return {
+                    "target": "none",
+                    "rationale": f"Could not initialize model for tuning suggestion: {exc}",
+                    "proposed_search": "",
+                    "proposed_drilldown": "",
+                    "source": "error",
+                }
+
+        if active_provider is None:
+            return {
+                "target": "none",
+                "rationale": rec_text or "No tuning suggested.",
+                "proposed_search": "",
+                "proposed_drilldown": "",
+                "source": "offline",
+            }
+
+        from llm.redaction import redact_payload
+        from llm.token_vault import TokenVault
+
+        vault = TokenVault(f"tune-{uuid.uuid4().hex[:10]}")
+        try:
+            # First pass: redact structured SPL so hosts/users discovered there
+            # are registered in the vault before scanning free-text prose fields.
+            redacted_spl = redact_payload(
+                {
+                    "current_correlation_search": current_search,
+                    "current_drilldown_search": current_drilldown,
+                },
+                vault,
+            )
+            redacted_meta = redact_payload(
+                {
+                    "search_name": search_name,
+                    "verdict": verdict,
+                    "verdict_summary": verdict_summary,
+                    "closure_note": closure_note,
+                    "tuning_recommendation": rec_text,
+                },
+                vault,
+            )
+            redacted = {**redacted_meta, **redacted_spl}
+            system_prompt = (
+                "You are a Splunk Enterprise Security detection engineer. "
+                "Given a redacted investigation summary, tuning recommendation, and the current "
+                "correlation search and drilldown search SPL, decide whether tuning is warranted "
+                "for the correlation search, the drilldown search, both, or none. "
+                "Rules:\n"
+                "- Respond ONLY with a valid JSON object matching this exact schema:\n"
+                '  {"target":"correlation"|"drilldown"|"both"|"none","rationale":"short 1-2 sentence explanation","proposed_search":"full updated correlation SPL or empty string","proposed_drilldown":"full updated drilldown SPL or empty string"}\n'
+                "- Preserve ALL existing placeholders (like [HOST_1], [USER_1], $dest$, $audit_id$) exactly as given.\n"
+                "- IMPORTANT: When tuning_recommendation asks to add or expand an exclusion (e.g. NOT (...)), you MUST actually splice that exclusion into the current SPL and return the COMPLETE modified SPL in proposed_search (and/or proposed_drilldown).\n"
+                "- IMPORTANT: Pay close attention to secondary improvements mentioning 'drilldown' or 'drill-down' search! Even if the primary correlation search fix is already applied, if the recommendation suggests a new or scoped drill-down SPL, set target='drilldown' and put that FULL updated drilldown SPL in proposed_drilldown.\n"
+                "- Only set target='none' when NEITHER the correlation search NOR the drilldown search has any recommended change.\n"
+                "- Keep exclusions tightly scoped (match existing rule style). Never suggest bare shell exclusions or index=*.\n"
+            )
+            user_prompt = json.dumps(redacted, indent=2)
+            raw_resp = active_provider.complete_json(system_prompt, user_prompt)
+            if isinstance(raw_resp, str):
+                text_resp = raw_resp.strip()
+                if text_resp.startswith("```"):
+                    text_resp = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_resp, flags=re.IGNORECASE | re.DOTALL).strip()
+                try:
+                    raw_resp = json.loads(text_resp)
+                except json.JSONDecodeError:
+                    raw_resp = {}
+            if not isinstance(raw_resp, dict):
+                raw_resp = {}
+            target = str(raw_resp.get("target") or "none").strip().lower()
+            if target not in {"correlation", "drilldown", "both", "none"}:
+                target = "none"
+            rationale = vault.restore(str(raw_resp.get("rationale") or "").strip())
+            raw_ps = vault.restore(str(
+                raw_resp.get("proposed_search")
+                or raw_resp.get("updated_search")
+                or raw_resp.get("correlation_search")
+                or ""
+            ).strip())
+            raw_pd = vault.restore(str(
+                raw_resp.get("proposed_drilldown")
+                or raw_resp.get("updated_drilldown")
+                or raw_resp.get("drilldown_search")
+                or ""
+            ).strip())
+            # If the model returned modified SPL without setting target, infer it.
+            if target == "none" and (
+                (raw_ps and raw_ps != current_search) or (raw_pd and raw_pd != current_drilldown)
+            ):
+                target = "both" if (raw_ps and raw_pd) else ("correlation" if raw_ps else "drilldown")
+            proposed_search = raw_ps if (target in {"correlation", "both"} and raw_ps and raw_ps != current_search) else ""
+            proposed_dd = raw_pd if (target in {"drilldown", "both"} and raw_pd and raw_pd != current_drilldown) else ""
+            # Deterministic fallback: if the recommendation explicitly quotes a new drill-down
+            # SPL inside backticks and the model missed it, extract it directly.
+            if not proposed_dd and rec_text:
+                dd_match = re.search(
+                    r"(?:drill[\s-]?down\s+search|drill[\s-]?down)\s+(?:to|with|:)\s*`([^`]+)`",
+                    rec_text,
+                    flags=re.IGNORECASE,
+                )
+                if dd_match:
+                    candidate_dd = dd_match.group(1).strip()
+                    if candidate_dd and candidate_dd != current_drilldown.strip():
+                        proposed_dd = candidate_dd
+                        if not rationale or rationale.lower() == "no tuning suggested.":
+                            rationale = rec_text
+            if not proposed_search and not proposed_dd:
+                target = "none"
+                if not rationale:
+                    rationale = "No tuning suggested."
+            elif proposed_search and proposed_dd:
+                target = "both"
+            elif proposed_search:
+                target = "correlation"
+            else:
+                target = "drilldown"
+            return {
+                "target": target,
+                "rationale": rationale or ("Suggested tuning ready to review." if target != "none" else "No tuning suggested."),
+                "proposed_search": proposed_search,
+                "proposed_drilldown": proposed_dd,
+                "source": "llm",
+            }
+        finally:
+            vault.close()
+
+    def apply_rule_update(
+        self,
+        search_name: str,
+        proposed_search: str | None = None,
+        proposed_drilldown: str | None = None,
+        app: str = "",
+        owner: str = "",
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        """Guardrailed write: apply approved correlation/drilldown SPL updates to Splunk."""
+        if not approved:
+            raise ValueError("Explicit analyst approval (approved=true) is required before modifying a Splunk rule.")
+        current = self.get_rule_definition(search_name, app=app, owner=owner)
+        diff_payload = self._build_rule_diff_payload(current, proposed_search, proposed_drilldown)
+        if not diff_payload["has_changes"]:
+            raise ValueError("No changes detected between the current Splunk rule and proposed values.")
+        if proposed_search is not None and not proposed_search.strip():
+            raise ValueError("Correlation search SPL cannot be empty.")
+        client = investigator.runner.create_splunk_client(self.environment, max_rows=10)
+        resolved_app = str(current.get("app") or app or "SplunkEnterpriseSecuritySuite")
+        resolved_owner = str(current.get("owner") or owner or "nobody")
+        response = client.update_saved_search(
+            str(current.get("title") or search_name),
+            resolved_owner,
+            resolved_app,
+            diff_payload["updates"],
+        )
+        audit_id = self._record_write_audit(
+            action="update_saved_search",
+            target=f"{resolved_owner}/{resolved_app}/{current.get('title') or search_name}",
+            before={c["field"]: c["before"] for c in diff_payload["changes"]},
+            after={c["field"]: c["after"] for c in diff_payload["changes"]},
+            response=response,
+        )
+        return {
+            "ok": True,
+            "audit_id": audit_id,
+            "title": current.get("title") or search_name,
+            "app": resolved_app,
+            "owner": resolved_owner,
+            "changes": diff_payload["changes"],
+            "response": response,
+        }
 
     def list_recent_cves(self, tab: str = "priority", force_refresh: bool = False) -> dict[str, Any]:
         """Return cached CISA KEV / NVD emergent CVE feed rows."""
@@ -1300,6 +1788,34 @@ class InvestigationWebApp:
             raise ValueError(f"Report file not found: {report_path}")
         return json.loads(path.read_text(encoding="utf-8"))
 
+    @staticmethod
+    def _has_tuning_suggestion(report_path: str) -> bool:
+        if not report_path:
+            return False
+        try:
+            p = Path(report_path)
+            if not p.is_file():
+                return False
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            assessment = data.get("assessment") or data.get("conclusion") or {}
+            rec = str(assessment.get("tuning_recommendation") or "").strip()
+            if not rec:
+                return False
+            lower = rec.lower()
+            no_tune_markers = (
+                "none required",
+                "no tuning required",
+                "no tuning needed",
+                "no exclusion required",
+                "no exclusion recommended",
+                "no tuning suggested",
+            )
+            if any(m in lower for m in no_tune_markers) and len(rec) < 160:
+                return False
+            return True
+        except Exception:
+            return False
+
     def list_jobs(self) -> list[dict[str, Any]]:
         with self.lock:
             ids = list(reversed(self.job_order))
@@ -1349,6 +1865,7 @@ class InvestigationWebApp:
                 "environment": status["environment"],
                 "alert_family": alert_family,
                 "label": label,
+                "has_tuning_suggestion": self._has_tuning_suggestion(status.get("report_path") or ""),
             })
         return summaries
 
@@ -1729,37 +2246,57 @@ PAGE = r"""<!doctype html>
 <title>Splunk Evidence Investigator — Live Console</title>
 <style>
 :root{
-  --bg:#0b1120;--surface:#111827;--panel:#162032;--border:#263348;
-  --text:#e2e8f0;--muted:#94a3b8;--accent:#38bdf8;--accent-strong:#0284c7;
+  --bg:#070b14;--surface:#0d1424;--panel:#131d31;--panel-hover:#182540;--border:rgba(148,163,184,.16);--border-strong:rgba(148,163,184,.28);
+  --text:rgba(241,245,249,.92);--muted:rgba(148,163,184,.88);--accent:#38bdf8;--accent-strong:#0284c7;
   --ok:#34d399;--warn:#fbbf24;--err:#fb7185;--term-bg:#050914;
 }
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-header{background:linear-gradient(90deg,#0f172a,#172554);border-bottom:1px solid var(--border);padding:1rem 1.5rem;display:flex;flex-wrap:wrap;gap:1rem;align-items:center;justify-content:space-between}
-header h1{margin:0;font-size:1.25rem;letter-spacing:.01em}
-header p{margin:.15rem 0 0;color:var(--muted);font-size:.85rem}
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#334155 #090e1a}
+*::-webkit-scrollbar{width:8px;height:8px}
+*::-webkit-scrollbar-track{background:#090e1a;border-radius:6px}
+*::-webkit-scrollbar-thumb{background:#334155;border-radius:6px;border:1px solid #090e1a}
+*::-webkit-scrollbar-thumb:hover{background:#475569}
+html,body{max-width:100%;overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.48 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+header{position:sticky;top:0;z-index:100;background:rgba(11,17,32,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);padding:.55rem 1.25rem;display:flex;flex-wrap:wrap;gap:.85rem;align-items:center;justify-content:space-between}
+header .brand{display:flex;align-items:baseline;gap:.65rem;white-space:nowrap}
+header h1{margin:0;font-size:1.05rem;font-weight:700;letter-spacing:-.01em;color:#f1f5f9}
+header p{margin:0;color:var(--muted);font-size:.76rem}
 .badges{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
-.env-switch{display:flex;flex-direction:column;gap:.15rem;min-width:16rem}
-.env-switch span{font-size:.68rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-weight:700}
-.env-switch select{width:100%;background:#0b1220;color:var(--text);border:1px solid var(--accent);border-radius:6px;padding:.35rem .5rem;font-size:.78rem;font-weight:600}
-.badge{font-size:.75rem;padding:.25rem .6rem;border-radius:999px;border:1px solid var(--border);background:rgba(15,23,42,.8);color:var(--text)}
-.badge.ok{border-color:#065f46;color:#6ee7b7;background:rgba(6,78,59,.35)}
-.badge.warn{border-color:#92400e;color:#fde68a;background:rgba(120,53,15,.35)}
-.badge.ro{border-color:#0369a1;color:#7dd3fc;background:rgba(7,89,133,.35)}
-main{max-width:1400px;margin:0 auto;padding:1.25rem;display:grid;grid-template-columns:minmax(360px,460px) minmax(0,1fr);gap:1.25rem;align-items:start}
-main.cve-wide{max-width:1680px;grid-template-columns:minmax(680px,1.35fr) minmax(380px,1fr)}
-@media(max-width:1100px){main.cve-wide{grid-template-columns:1fr}}
+.env-switch{display:flex;align-items:center;gap:.45rem;min-width:12rem}
+.env-switch span{font-size:.66rem;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;font-weight:700}
+.env-switch select{width:auto;min-width:9.5rem;background:#090f1d;color:var(--text);border:1px solid var(--border-strong);border-radius:7px;padding:.3rem .55rem;font-size:.78rem;font-weight:600}
+.env-switch select:focus{outline:none;border-color:var(--accent)}
+.badge{font-size:.72rem;padding:.24rem .6rem;border-radius:999px;border:1px solid var(--border);background:rgba(15,23,42,.85);color:var(--text);font-weight:600;white-space:nowrap}
+.badge.ok{border-color:rgba(16,185,129,.4);color:#6ee7b7;background:rgba(6,78,59,.35)}
+.badge.warn{border-color:rgba(245,158,11,.45);color:#fde68a;background:rgba(120,53,15,.35)}
+.badge.ro{border-color:rgba(56,189,248,.4);color:#7dd3fc;background:rgba(7,89,133,.35)}
+main{max-width:1920px;width:100%;margin:0 auto;padding:.9rem 1.25rem 1.5rem;display:grid;grid-template-columns:minmax(320px,400px) minmax(0,1fr);gap:.95rem;align-items:start;overflow-x:hidden}
+main.cve-wide{max-width:1920px;grid-template-columns:minmax(480px,1fr) minmax(480px,1.05fr)}
+@media(max-width:1280px){main.cve-wide{grid-template-columns:1fr}}
 @media(max-width:980px){main{grid-template-columns:1fr}}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:1rem;box-shadow:0 6px 24px rgba(0,0,0,.25)}
-.card h2{margin:0 0 .75rem;font-size:1rem;color:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
-.card h3{margin:1rem 0 .5rem;font-size:.9rem;color:#cbd5e1}
-.banner-warn{max-width:1360px;width:calc(100% - 2.5rem);background:rgba(120,53,15,.22);border:1px solid #92400e;border-radius:8px;padding:.45rem .85rem;margin:.85rem auto 0;font-size:.82rem;color:#fde68a;display:none}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:.85rem 1rem;min-width:0;max-width:100%}
+.card h2{margin:0 0 .65rem;font-size:.92rem;font-weight:700;color:#f1f5f9;display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.card h3{margin:.85rem 0 .45rem;font-size:.86rem;color:#cbd5e1}
+.banner-warn{max-width:1920px;width:calc(100% - 2.5rem);background:rgba(120,53,15,.22);border:1px solid rgba(245,158,11,.4);border-radius:8px;padding:.4rem .85rem;margin:.65rem auto 0;font-size:.8rem;color:#fde68a;display:none}
 .banner-warn summary{cursor:pointer;font-weight:600;color:#fde68a;list-style:none}
 .banner-warn summary::-webkit-details-marker{display:none}
-.banner-warn ul{margin:.45rem 0 .2rem 1.1rem;padding:0}
-.tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.4rem;margin-bottom:1rem}
-.tab{background:var(--panel);color:var(--muted);border:1px solid var(--border);padding:.45rem .5rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.82rem;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tab.active{background:var(--accent-strong);color:#fff;border-color:var(--accent)}
+.banner-warn ul{margin:.4rem 0 .15rem 1.1rem;padding:0}
+.tabs{display:flex;flex-wrap:nowrap;gap:.28rem;margin:0;padding:.22rem;background:#090e1a;border:1px solid var(--border);border-radius:8px;overflow-x:auto}
+.tab{background:transparent;color:var(--muted);border:1px solid transparent;padding:.34rem .72rem;border-radius:6px;cursor:pointer;font-weight:600;font-size:.78rem;text-align:center;white-space:nowrap;transition:background .12s,color .12s,border-color .12s}
+.tab:hover{color:#f1f5f9;background:rgba(148,163,184,.08)}
+.tab.active{background:var(--accent-strong);color:#fff;border-color:rgba(56,189,248,.5)}
+.ws-tabs{display:flex;gap:.35rem;border-bottom:1px solid var(--border);margin:.6rem 0 .7rem;padding-bottom:.45rem;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.ws-tab-group{display:flex;gap:.3rem;flex-wrap:wrap}
+.ws-tab{background:transparent;color:var(--muted);border:1px solid transparent;border-radius:6px;padding:.32rem .72rem;font-size:.79rem;font-weight:600;cursor:pointer}
+.ws-tab:hover{color:#f1f5f9;background:rgba(148,163,184,.09)}
+.ws-tab.active{background:var(--panel);color:#f8fafc;border-color:var(--border-strong)}
+.ws-tab .ws-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ok);margin-left:.35rem;vertical-align:middle}
+.model-strip{margin:0 0 .65rem;padding:.4rem .6rem;background:#090f1d;border:1px solid var(--border);border-radius:8px}
+.model-strip>summary{cursor:pointer;font-size:.76rem;color:var(--muted);font-weight:600;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:.4rem}
+.model-strip>summary::-webkit-details-marker{display:none}
+.model-strip[open]>summary{margin-bottom:.5rem;color:#e2e8f0}
+.action-toolbar{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin:.55rem 0 .65rem;padding:.5rem .65rem;background:rgba(15,23,42,.75);border:1px solid var(--border);border-radius:8px}
+.action-toolbar .spacer{flex:1}
 label{display:block;font-size:.8rem;color:#cbd5e1;margin:.55rem 0 .2rem;font-weight:600}
 textarea,input[type=text],input[type=file],select{width:100%;max-width:100%;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem;font:inherit}
 select{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1813,7 +2350,7 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .dot.err{background:#f43f5e}
 .term-controls{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center}
 .term-controls input[type=text]{width:140px;padding:.22rem .45rem;font-size:.75rem;margin:0}
-.terminal{height:28rem;overflow-y:auto;padding:.75rem .9rem;font:12.5px/1.48 Consolas,"Cascadia Mono",ui-monospace,monospace;background:var(--term-bg);color:#e2e8f0}
+.terminal{height:calc(100vh - 280px);min-height:22rem;max-height:42rem;overflow-y:auto;padding:.75rem .9rem;font:12.5px/1.48 Consolas,"Cascadia Mono",ui-monospace,monospace;background:var(--term-bg);color:#e2e8f0}
 .term-empty{color:#64748b;font-style:italic;padding:.35rem 0}
 .tline{white-space:pre-wrap;word-break:break-word;margin:0}
 .tline .ts{color:#475569;margin-right:.55rem;user-select:none}
@@ -1824,14 +2361,20 @@ pre.box{background:#0b1220;border:1px solid var(--border);border-radius:6px;padd
 .tline.highlight{color:#34d399;font-weight:600}
 .tline.row{color:#bbf7d0}
 .tline.error{color:#fb7185;font-weight:600}
-.assessment-card{margin-top:1rem;padding:.9rem;border-radius:8px;border:1px solid #065f46;background:rgba(6,78,59,.2);display:none}
+.assessment-card{margin-top:0;padding:.85rem .95rem;border-radius:8px;border:1px solid rgba(16,185,129,.35);background:rgba(6,78,59,.14);display:block}
 .assessment-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.6rem;margin:.6rem 0}
 .kv{background:rgba(15,23,42,.7);border:1px solid var(--border);border-radius:6px;padding:.5rem .65rem}
 .kv small{display:block;color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.04em}
 .kv strong{font-size:.9rem;color:#f8fafc}
-.history-list,.notable-list{display:flex;flex-direction:column;gap:.4rem;max-height:12rem;overflow-y:auto}
-.history-item,.notable-item{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:#0b1220;cursor:pointer;font-size:.8rem;text-align:left;width:100%}.history-actions{display:flex;align-items:center;gap:.4rem;flex-shrink:0}
-.history-item:hover,.history-item.active,.notable-item:hover,.notable-item.active{border-color:var(--accent);background:#122038}
+.history-list,.notable-list{display:flex;flex-direction:column;gap:.4rem;max-height:26rem;overflow-y:auto}
+.history-item,.notable-item{display:flex;flex-direction:column;gap:.38rem;padding:.52rem .65rem;border:1px solid var(--border);border-radius:7px;background:#0b1220;cursor:pointer;font-size:.8rem;text-align:left;width:100%}
+.history-actions{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;justify-content:flex-end}
+.pill.tuning{background:rgba(245,158,11,.18);color:#fde68a;border:1px solid rgba(245,158,11,.45)}
+.history-item:hover,.notable-item:hover{border-color:rgba(56,189,248,.55);background:#122038}
+.history-item.active,.notable-item.active{border-color:#38bdf8;border-left:4px solid #38bdf8;background:linear-gradient(90deg,rgba(14,116,144,.28),rgba(22,42,74,.9));box-shadow:0 0 0 1px rgba(56,189,248,.45)}
+.history-item.active strong,.notable-item.active strong{color:#7dd3fc}
+.pill.viewing{display:none;background:rgba(56,189,248,.22);color:#bae6fd;border:1px solid rgba(56,189,248,.6)}
+.history-item.active .pill.viewing,.notable-item.active .pill.viewing{display:inline-block}
 .pill{font-size:.7rem;padding:.12rem .45rem;border-radius:999px;font-weight:700;text-transform:uppercase}
 .pill.running{background:#0369a1;color:#e0f2fe}
 .pill.completed{background:#065f46;color:#d1fae5}
@@ -1887,18 +2430,69 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .sev-badge.LOW{background:#047857;color:#d1fae5}
 .tline.cve-block{display:block;margin:.2rem 0;line-height:1.45;white-space:pre-wrap;word-break:break-word}
 .tline.cve-block .ts{margin-right:.5rem}
+.assign-box{margin-top:.65rem;padding:.6rem .75rem;border:1px solid #1e3a5f;background:#0b1322;border-radius:8px}
+.assign-row{display:flex;gap:.45rem;align-items:end;flex-wrap:wrap;margin-top:.35rem}
+.assign-row>div{flex:1;min-width:110px}
+.assign-row input,.assign-row select{margin-top:.2rem}
+.rule-editor-card{margin-top:.85rem;border:1px solid var(--border-strong);background:#09111f;border-radius:10px;padding:.75rem .9rem;min-width:0;max-width:100%;overflow:hidden}
+.rule-editor-card>summary{cursor:pointer;font-weight:700;color:#93c5fd;font-size:.9rem;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:.5rem;min-width:0}
+.rule-editor-card>summary::-webkit-details-marker{display:none}
+.rule-spl-area{width:100%;max-width:100%;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.77rem;line-height:1.5;background:#050a14;color:#e2e8f0;border:1px solid #26354d;border-radius:8px;padding:.6rem .75rem;resize:vertical;min-height:9rem;max-height:26rem;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;overflow-x:hidden;overflow-y:auto;tab-size:2;box-sizing:border-box}
+.rule-spl-area:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 2px rgba(56,189,248,.18)}
+.diff-view{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.76rem;line-height:1.42;background:#050a14;border:1px solid #26354d;border-radius:8px;padding:.55rem .7rem;overflow:auto;max-height:18rem;margin:.35rem 0 .6rem}
+.diff-line{white-space:pre-wrap;word-break:break-word;padding:0 .35rem;border-radius:3px}
+.diff-add{background:rgba(16,185,129,.16);color:#6ee7b7}
+.diff-del{background:rgba(244,63,94,.16);color:#fda4af}
+.diff-hunk{color:#93c5fd;font-weight:600;margin-top:.2rem}
+.diff-ctx{color:#94a3b8}
+.approval-bar{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;margin-top:.65rem;padding:.55rem .7rem;border:1px solid #3f3f46;background:#0d1424;border-radius:8px}
+.approval-bar label{margin:0;display:flex;align-items:center;gap:.45rem;color:#fcd34d;font-size:.82rem;font-weight:600;cursor:pointer}
+.btn-approve{background:#059669;color:#ecfdf5;border:1px solid #10b981;font-weight:700}
+.btn-approve:disabled{background:#1f2937;color:#6b7280;border-color:#374151;cursor:not-allowed}
+.spl-modal-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.82);z-index:9999;display:flex;align-items:center;justify-content:center;padding:1rem}
+.spl-modal-backdrop[hidden]{display:none}
+.spl-modal{width:min(96vw,1440px);height:92vh;display:flex;flex-direction:column;background:#0b1220;border:1px solid #334155;border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,.6);overflow:hidden}
+.spl-modal-head{display:flex;align-items:center;justify-content:space-between;gap:.75rem;padding:.7rem 1rem;border-bottom:1px solid #1e293b;background:#0f172a}
+.spl-modal-body{flex:1;overflow:auto;padding:.9rem 1rem;display:flex;flex-direction:column;gap:.75rem}
+.spl-modal-grid{display:grid;grid-template-columns:1fr 1fr;gap:.85rem;flex:1;min-height:0}
+@media(max-width:980px){.spl-modal-grid{grid-template-columns:1fr}}
+.spl-modal-col{display:flex;flex-direction:column;gap:.4rem;min-height:0}
+.spl-modal-col textarea{flex:1;min-height:14rem}
+.spl-modal-foot{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;padding:.7rem 1rem;border-top:1px solid #1e293b;background:#0f172a}
+.spl-split-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.75rem;margin-top:.45rem;align-items:stretch;min-width:0}
+@media(max-width:1100px){.spl-split-grid{grid-template-columns:minmax(0,1fr)}}
+.spl-split-col{display:flex;flex-direction:column;gap:.35rem;min-width:0;max-width:100%}
+.spl-split-col textarea{flex:1;min-width:0}
+.spl-split-head{display:flex;align-items:center;justify-content:space-between;gap:.4rem;flex-wrap:wrap;font-size:.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em}
+.spl-area-ro{background:#070c17;color:#94a3b8;border-color:rgba(148,163,184,.14)}
+.tune-banner{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;padding:.5rem .7rem;border-radius:8px;border:1px solid var(--border);background:#09111f;margin:.5rem 0;font-size:.8rem}
+.tune-pill{font-size:.67rem;font-weight:700;padding:.14rem .48rem;border-radius:999px;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
+.tune-pill.correlation{background:rgba(245,158,11,.2);color:#fde68a;border:1px solid rgba(245,158,11,.45)}
+.tune-pill.drilldown{background:rgba(56,189,248,.18);color:#7dd3fc;border:1px solid rgba(56,189,248,.45)}
+.tune-pill.both{background:rgba(168,85,247,.2);color:#d8b4fe;border:1px solid rgba(168,85,247,.45)}
+.tune-pill.none{background:rgba(100,116,139,.2);color:#cbd5e1;border:1px solid rgba(148,163,184,.3)}
+.status-msg{font-size:.78rem;margin-top:.35rem}
+.status-msg.ok{color:#6ee7b7}
+.status-msg.err{color:#fda4af}
 </style>
 </head>
 <body>
 <header>
-  <div>
+  <div class="brand">
     <h1>Splunk Evidence Investigator</h1>
-    <p>Read-only autonomous triage</p>
+    <p>Autonomous SOC Triage</p>
   </div>
+  <nav class="tabs" aria-label="Workspace mode">
+    <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
+    <button class="tab" id="notableTab" type="button">Incident Review</button>
+    <button class="tab" id="cveTab" type="button">CVE Hunt</button>
+    <button class="tab" id="historyTab" type="button">Recent runs</button>
+    <button class="tab" id="redactTab" type="button">Redact Text</button>
+  </nav>
   <div class="badges" id="envBadges">
     <label class="env-switch">
       <span>Target</span>
-      <select id="envSelect" title="Switch between Splunk R and Splunk D without restarting"></select>
+      <select id="envSelect" title="Switch between Splunk environments without restarting"></select>
     </label>
     <span class="badge ok" id="autoTriageHeaderPill" hidden>Auto-Triage ON</span>
     <span class="badge" id="badgeRuntime">Checking…</span>
@@ -1909,27 +2503,21 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 
 <main>
   <section class="card">
-    <h2>1. Stage Investigation</h2>
-
-    <div class="tabs">
-      <button class="tab active" id="evidenceTab" type="button">Ad hoc evidence</button>
-      <button class="tab" id="notableTab" type="button">Incident Review</button>
-      <button class="tab" id="cveTab" type="button">CVE Hunt</button>
-      <button class="tab" id="historyTab" type="button">Recent runs</button>
-      <button class="tab" id="redactTab" type="button">Redact Text</button>
-    </div>
-
-    <div style="margin-bottom:.75rem">
+    <details class="model-strip" id="modelConfigStrip">
+      <summary>
+        <span>Model Settings</span>
+        <span id="modelConfigSummary" style="color:#7dd3fc;font-weight:600">Loading…</span>
+      </summary>
       <label for="modelSelect" style="margin-top:0">Reasoning model</label>
       <select id="modelSelect" title="Configured reasoning model"></select>
-      <div class="row" style="margin-top:.45rem">
+      <div class="row" style="margin-top:.4rem">
         <div>
           <label for="thinkingEffort" style="margin-top:0">Thinking effort</label>
           <select id="thinkingEffort" title="Reasoning effort passed to supported gateways (auto-falls back if unsupported)">
             <option value="default">Gateway default</option>
-            <option value="low">Low (fast / fewer tokens)</option>
-            <option value="medium" selected>Medium (balanced)</option>
-            <option value="high">High (deep reasoning)</option>
+            <option value="low">Low (fast)</option>
+            <option value="medium" selected>Medium</option>
+            <option value="high">High (deep)</option>
           </select>
         </div>
         <div>
@@ -1939,7 +2527,7 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           </select>
         </div>
       </div>
-    </div>
+    </details>
 
     <div id="evidencePanel">
       <form id="submission">
@@ -1983,35 +2571,40 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
         <button id="stageNotable" type="button" disabled>Stage notable for review</button>
         <button id="runNotable" type="button" class="success" disabled>Stage &amp; Run Live</button>
       </div>
-      <div class="auto-triage-box">
-        <label class="check" style="margin:0;color:#e2e8f0;font-weight:600">
-          <input id="autoTriageToggle" type="checkbox">
+      <details class="auto-triage-box">
+        <summary style="cursor:pointer;font-size:.78rem;color:#cbd5e1;font-weight:600;list-style:none;display:flex;justify-content:space-between;align-items:center">
           <span>Auto-triage New notables</span>
-        </label>
-        <div class="auto-triage-grid">
-          <div>
-            <label for="autoTriageInterval">Poll</label>
-            <select id="autoTriageInterval">
-              <option value="300" selected>5 min</option>
-              <option value="600">10 min</option>
-              <option value="900">15 min</option>
-            </select>
-          </div>
-          <div>
-            <label for="autoTriageUrgency">Min urgency</label>
-            <select id="autoTriageUrgency">
-              <option value="medium" selected>Medium+</option>
-              <option value="all">All</option>
-              <option value="high">High+</option>
-            </select>
-          </div>
-          <div>
-            <label for="autoTriageMaxHr">Max/hr</label>
-            <input id="autoTriageMaxHr" type="text" value="10">
+          <span class="muted" id="autoTriageStatusText" style="font-size:.73rem;font-weight:400">Off</span>
+        </summary>
+        <div style="margin-top:.45rem">
+          <label class="check" style="margin:0;color:#e2e8f0;font-weight:600">
+            <input id="autoTriageToggle" type="checkbox">
+            <span>Enable auto-triage polling</span>
+          </label>
+          <div class="auto-triage-grid">
+            <div>
+              <label for="autoTriageInterval">Poll</label>
+              <select id="autoTriageInterval">
+                <option value="300" selected>5 min</option>
+                <option value="600">10 min</option>
+                <option value="900">15 min</option>
+              </select>
+            </div>
+            <div>
+              <label for="autoTriageUrgency">Min urgency</label>
+              <select id="autoTriageUrgency">
+                <option value="medium" selected>Medium+</option>
+                <option value="all">All</option>
+                <option value="high">High+</option>
+              </select>
+            </div>
+            <div>
+              <label for="autoTriageMaxHr">Max/hr</label>
+              <input id="autoTriageMaxHr" type="text" value="10">
+            </div>
           </div>
         </div>
-        <div class="muted" id="autoTriageStatusText" style="margin-top:.35rem;font-size:.75rem">Off</div>
-      </div>
+      </details>
       <label for="notableFamily">Alert family</label>
       <select id="notableFamily"><option value="">All alert families</option></select>
       <label>Select notable</label>
@@ -2019,6 +2612,38 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <div class="notable-list" id="notablesList"><span class="muted">— click Load —</span></div>
       <div id="notableContractBadge" class="muted" style="margin:.4rem 0"></div>
       <pre class="box" id="notableDetails">No notable selected.</pre>
+      <div class="assign-box" id="notableAssignBox" hidden>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem">
+          <strong style="font-size:.82rem;color:#93c5fd">Assign Notable</strong>
+          <span class="muted" id="notableCurrentOwner" style="font-size:.74rem"></span>
+        </div>
+        <div class="assign-row">
+          <div>
+            <label for="assignOwnerInput" style="font-size:.73rem;margin:0">New owner</label>
+            <input id="assignOwnerInput" type="text" list="splunkOwnersList" placeholder="Filter or type username (e.g. justin swinney)">
+          </div>
+          <div style="max-width:130px">
+            <label for="assignStatusSelect" style="font-size:.73rem;margin:0">Status (opt)</label>
+            <select id="assignStatusSelect">
+              <option value="">Keep current</option>
+              <option value="2">In Progress</option>
+              <option value="3">Pending</option>
+              <option value="4">Resolved</option>
+              <option value="5">Closed</option>
+            </select>
+          </div>
+          <div style="flex:1.5;min-width:150px">
+            <label for="assignCommentInput" style="font-size:.73rem;margin:0">Comment (opt)</label>
+            <input id="assignCommentInput" type="text" placeholder="Assignment note...">
+          </div>
+          <button type="button" class="xs" id="assignNotableBtn" style="margin-bottom:2px">Assign</button>
+        </div>
+        <div class="status-msg" id="assignNotableStatus"></div>
+      </div>
+      <div class="btn-row" id="notableRuleActionRow" hidden style="margin-top:.4rem">
+        <button type="button" class="xs" id="openEditNotableFromTabBtn">Edit / Close Event…</button>
+        <button type="button" class="secondary xs" id="openRuleFromNotableBtn">Inspect / Tune Rule SPL…</button>
+      </div>
       <details id="sopPreviewWrap" hidden>
         <summary>Matching Advisory SOP preview</summary>
         <pre class="box" id="sopPreview"></pre>
@@ -2110,6 +2735,18 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <option value="archived">Archived</option>
           <option value="all">All</option>
         </select>
+        <select id="historyTuningFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
+          <option value="all" selected>All tuning</option>
+          <option value="needs_tuning">Needs tuning</option>
+          <option value="no_tuning">No tuning</option>
+        </select>
+        <select id="historyStatusFilter" style="width:auto;padding:.25rem .45rem;font-size:.78rem">
+          <option value="all" selected>All status</option>
+          <option value="completed">Completed</option>
+          <option value="failed">Failed / Cancelled</option>
+          <option value="running">Running</option>
+          <option value="review">Review</option>
+        </select>
       </div>
       <select id="historyFamilyFilter" style="margin-bottom:.45rem;padding:.3rem .45rem;font-size:.78rem">
         <option value="">All alert types</option>
@@ -2172,52 +2809,137 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
       <span id="contextWindowText">Context: —</span>
     </div>
 
-    <div class="term-shell">
-      <div class="term-bar">
-        <div class="term-title">
-          <span class="dot" id="liveDot"></span>
-          <span>autonomous_investigator.py --live</span>
-        </div>
-        <div class="term-controls">
-          <input type="text" id="termFilter" placeholder="Filter lines…">
-          <button type="button" class="secondary xs" id="copyLogBtn">Copy</button>
-          <button type="button" class="secondary xs" id="downloadLogBtn">Save .log</button>
-        </div>
+    <div class="ws-tabs">
+      <div class="ws-tab-group">
+        <button type="button" class="ws-tab active" id="wsTabConsole">Live Console</button>
+        <button type="button" class="ws-tab" id="wsTabAssessment">Assessment &amp; Actions<span class="ws-dot" id="wsAssessmentDot" hidden></span></button>
+        <button type="button" class="ws-tab" id="wsTabRule">Rule Editor (SPL)</button>
       </div>
-      <div class="terminal" id="activity"><div class="term-empty">Ready. Paste evidence or load a file on the left, then click Stage &amp; Run Live.</div></div>
+      <span class="muted" id="reportPathText" style="font-size:.73rem"></span>
     </div>
 
-    <div class="assessment-card" id="assessmentCard">
-      <h3 style="margin-top:0;color:#6ee7b7">Evidence-Backed Assessment (Read-Only Recommendation)</h3>
-      <div class="assessment-grid" id="assessmentGrid"></div>
-      <label>Verdict summary</label>
-      <pre class="box" id="verdictSummary"></pre>
-      <label>Closure note (copy/paste into ES Incident Review; not applied)</label>
-      <pre class="box" id="closureNote"></pre>
-      <div class="btn-row" style="margin-top:.35rem">
+    <div id="wsPaneConsole">
+      <div class="term-shell" style="margin-top:0">
+        <div class="term-bar">
+          <div class="term-title">
+            <span class="dot" id="liveDot"></span>
+            <span>autonomous_investigator.py --live</span>
+          </div>
+          <div class="term-controls">
+            <input type="text" id="termFilter" placeholder="Filter lines…">
+            <button type="button" class="secondary xs" id="copyLogBtn">Copy</button>
+            <button type="button" class="secondary xs" id="downloadLogBtn">Save .log</button>
+          </div>
+        </div>
+        <div class="terminal" id="activity"><div class="term-empty">Ready. Paste evidence or select a notable on the left, then click Stage &amp; Run Live.</div></div>
+      </div>
+    </div>
+
+    <div id="wsPaneAssessment" hidden>
+      <div class="action-toolbar">
+        <button type="button" class="xs" id="openEditNotableBtn" hidden style="background:#2563eb;border-color:#3b82f6">Edit / Close Notable…</button>
         <button type="button" class="secondary xs" id="copyClosureBtn">Copy closure note</button>
-        <span class="muted" id="reportPathText" style="align-self:center"></span>
+        <button type="button" class="secondary xs" id="jumpToRuleEditorBtn">Tune Rule SPL…</button>
+        <span class="spacer"></span>
       </div>
-      <label>Tuning recommendation</label>
-      <pre class="box" id="tuningRec"></pre>
-      <div class="compare-card" id="closureComparisonCard" hidden>
-        <div class="compare-head">
-          <h3 style="margin:0;color:#93c5fd">Prior Analyst Closure vs. Investigator</h3>
-          <span class="pill compare" id="compareMatchPill">COMPARE</span>
-        </div>
-        <div class="compare-grid">
-          <div class="compare-col">
-            <h4>Prior Analyst Closure (Splunk ES)</h4>
-            <div class="muted" id="priorClosureMeta" style="margin-bottom:.4rem"></div>
-            <pre class="box" id="priorClosureComment" style="max-height:10rem;margin:0"></pre>
+      <div class="assessment-card" id="assessmentCard">
+        <h3 style="margin-top:0;color:#6ee7b7">Evidence-Backed Assessment</h3>
+        <div class="assessment-grid" id="assessmentGrid"><div class="muted" style="padding:.25rem 0">Run an investigation or select a completed run in Recent runs to view the verdict, closure note, and tuning recommendation here.</div></div>
+        <label>Verdict summary</label>
+        <pre class="box" id="verdictSummary" style="max-height:8rem">—</pre>
+        <label>Closure note</label>
+        <pre class="box" id="closureNote" style="max-height:11rem">—</pre>
+        <label>Tuning recommendation</label>
+        <pre class="box" id="tuningRec" style="max-height:10rem">—</pre>
+        <div class="compare-card" id="closureComparisonCard" hidden>
+          <div class="compare-head">
+            <h3 style="margin:0;color:#93c5fd">Prior Analyst Closure vs. Investigator</h3>
+            <span class="pill compare" id="compareMatchPill">COMPARE</span>
           </div>
-          <div class="compare-col">
-            <h4>Autonomous Investigator</h4>
-            <div class="muted" id="aiClosureMeta" style="margin-bottom:.4rem"></div>
-            <pre class="box" id="aiClosureNote" style="max-height:10rem;margin:0"></pre>
+          <div class="compare-grid">
+            <div class="compare-col">
+              <h4>Prior Analyst Closure (Splunk ES)</h4>
+              <div class="muted" id="priorClosureMeta" style="margin-bottom:.4rem"></div>
+              <pre class="box" id="priorClosureComment" style="max-height:10rem;margin:0"></pre>
+            </div>
+            <div class="compare-col">
+              <h4>Autonomous Investigator</h4>
+              <div class="muted" id="aiClosureMeta" style="margin-bottom:.4rem"></div>
+              <pre class="box" id="aiClosureNote" style="max-height:10rem;margin:0"></pre>
+            </div>
           </div>
         </div>
       </div>
+    </div>
+
+    <div id="wsPaneRule" hidden>
+      <details class="rule-editor-card" id="ruleEditorCard" open style="margin-top:0">
+        <summary>
+          <span>Rule Search &amp; Drilldown Editor</span>
+          <span class="muted" id="ruleEditorMeta" style="font-size:.75rem;font-weight:400">Load a rule to compare &amp; tune</span>
+        </summary>
+        <div style="margin-top:.65rem">
+          <div class="btn-row" style="margin-top:0;align-items:center;flex-wrap:wrap">
+            <input id="ruleNameInput" type="text" placeholder="Correlation search name (exact title)" style="flex:1;min-width:220px;margin:0">
+            <button type="button" class="xs" id="loadRuleBtn">Load Rule</button>
+            <button type="button" class="xs" id="suggestTuneBtn" disabled style="background:#7c3aed;border-color:#8b5cf6">Suggest Tune</button>
+            <button type="button" class="secondary xs" id="formatRuleSplBtn">Format SPL</button>
+            <button type="button" class="secondary xs" id="expandRuleModalBtn">Expand View</button>
+            <button type="button" class="secondary xs" id="previewRuleDiffBtn" disabled>Preview Diff</button>
+          </div>
+          <div class="muted" id="ruleEditorPath" style="font-size:.74rem;margin:.35rem 0"></div>
+          <div class="tune-banner" id="tuneBanner" hidden>
+            <span class="tune-pill none" id="tuneTargetPill">NO TUNING SUGGESTED</span>
+            <span id="tuneRationaleText" style="color:#e2e8f0"></span>
+          </div>
+          <div class="spl-split-head" style="margin-top:.55rem">
+            <span>Correlation Search SPL</span>
+            <span class="muted" style="font-weight:400;text-transform:none">Left: Original (Live) · Right: Suggested / Proposed Edit</span>
+          </div>
+          <div class="spl-split-grid">
+            <div class="spl-split-col">
+              <label for="ruleSearchOrig" style="margin:0;font-size:.73rem;color:#94a3b8">Original</label>
+              <textarea id="ruleSearchOrig" class="rule-spl-area spl-area-ro" readonly spellcheck="false" placeholder="Load a rule to view original correlation SPL..."></textarea>
+            </div>
+            <div class="spl-split-col">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <label for="ruleSearchEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
+                <button type="button" class="secondary xs" id="copySearchFromOrigBtn" style="padding:.12rem .42rem;font-size:.68rem">Copy from Original</button>
+              </div>
+              <textarea id="ruleSearchEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested."></textarea>
+            </div>
+          </div>
+          <div class="spl-split-head" style="margin-top:.7rem">
+            <span>Drilldown Search SPL <span class="muted" id="ruleDrilldownModeLabel" style="font-weight:400"></span></span>
+            <span class="muted" style="font-weight:400;text-transform:none">Left: Original (Live) · Right: Suggested / Proposed Edit</span>
+          </div>
+          <div class="spl-split-grid">
+            <div class="spl-split-col">
+              <label for="ruleDrilldownOrig" style="margin:0;font-size:.73rem;color:#94a3b8">Original</label>
+              <textarea id="ruleDrilldownOrig" class="rule-spl-area spl-area-ro" readonly spellcheck="false" placeholder="Load a rule to view original drilldown SPL..."></textarea>
+            </div>
+            <div class="spl-split-col">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <label for="ruleDrilldownEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
+                <button type="button" class="secondary xs" id="copyDdFromOrigBtn" style="padding:.12rem .42rem;font-size:.68rem">Copy from Original</button>
+              </div>
+              <textarea id="ruleDrilldownEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested."></textarea>
+            </div>
+          </div>
+          <div id="ruleDiffContainer" hidden style="margin-top:.6rem">
+            <strong style="font-size:.82rem;color:#e2e8f0">Proposed Changes Diff (Current vs. Proposed)</strong>
+            <div id="ruleDiffBody"></div>
+          </div>
+          <div class="approval-bar" id="ruleApprovalBar" hidden>
+            <label>
+              <input type="checkbox" id="ruleApproveCheckbox">
+              <span>I have reviewed the diff above and approve modifying this Splunk saved search.</span>
+            </label>
+            <button type="button" class="btn-approve xs" id="applyRuleUpdateBtn" disabled>Approve &amp; Apply to Splunk</button>
+          </div>
+          <div class="status-msg" id="ruleEditorStatus"></div>
+        </div>
+      </details>
     </div>
 
     <details id="redactedAuditDrawer" hidden style="margin-top:.75rem">
@@ -2235,6 +2957,105 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     </details>
   </section>
 </main>
+
+<datalist id="splunkOwnersList"></datalist>
+<div class="spl-modal-backdrop" id="editNotableModal" hidden>
+  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="editNotableTitle" style="width:min(94vw,620px);height:auto;max-height:90vh">
+    <div class="spl-modal-head">
+      <strong id="editNotableTitle" style="color:#f8fafc;font-size:1.05rem">Edit Events</strong>
+      <button type="button" class="secondary xs" id="editNotableCloseTopBtn">×</button>
+    </div>
+    <div class="spl-modal-body" style="gap:.65rem">
+      <div class="muted" id="editNotableBanner" style="font-size:.82rem;padding:.45rem .65rem;background:#0f172a;border:1px solid #1e293b;border-radius:6px">1 event(s) selected.</div>
+      <div style="display:grid;grid-template-columns:120px 1fr;gap:.65rem .85rem;align-items:center">
+        <label for="editNotableStatus" style="margin:0;color:#cbd5e1;font-size:.86rem">Status</label>
+        <select id="editNotableStatus" style="margin:0">
+          <option value="1">New</option>
+          <option value="2">In Progress</option>
+          <option value="3">Pending</option>
+          <option value="4">Resolved</option>
+          <option value="5">Closed</option>
+        </select>
+        <label for="editNotableUrgency" style="margin:0;color:#cbd5e1;font-size:.86rem">Urgency</label>
+        <select id="editNotableUrgency" style="margin:0">
+          <option value="informational">Informational</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="critical">Critical</option>
+        </select>
+        <label for="editNotableOwner" style="margin:0;color:#cbd5e1;font-size:.86rem">Owner</label>
+        <div>
+          <input id="editNotableOwner" type="text" list="splunkOwnersList" placeholder="Filter or type username (e.g. justin swinney)" style="margin:0">
+          <button type="button" id="editNotableAssignMeBtn" style="background:none;border:none;color:#38bdf8;padding:.2rem 0 0;font-size:.78rem;cursor:pointer;text-decoration:none">Assign to me</button>
+        </div>
+        <label for="editNotableDisposition" style="margin:0;color:#cbd5e1;font-size:.86rem">Disposition</label>
+        <select id="editNotableDisposition" style="margin:0">
+          <option value="disposition:6">Undetermined</option>
+          <option value="disposition:1">True Positive - Suspicious Activity</option>
+          <option value="disposition:2">Benign Positive - Suspicious But Expected</option>
+          <option value="disposition:3">False Positive - Incorrect Analytic Logic</option>
+          <option value="disposition:4">False Positive - Inaccurate Data</option>
+          <option value="disposition:5">Other</option>
+        </select>
+        <label for="editNotableComment" style="margin:0;align-self:start;padding-top:.4rem;color:#cbd5e1;font-size:.86rem">Comment</label>
+        <div>
+          <textarea id="editNotableComment" class="rule-spl-area" rows="5" placeholder="Enter closure notes or modify the generated note..." style="white-space:pre-wrap;min-height:7.5rem;font-family:inherit;font-size:.82rem"></textarea>
+          <div class="btn-row" style="margin-top:.3rem;gap:.4rem">
+            <button type="button" class="secondary xs" id="editNotableUseGeneratedBtn">Use Generated Closure Note</button>
+            <button type="button" class="secondary xs" id="editNotableClearCommentBtn">Clear</button>
+          </div>
+        </div>
+      </div>
+      <div class="status-msg" id="editNotableSaveStatus"></div>
+    </div>
+    <div class="spl-modal-foot" style="justify-content:flex-end;gap:.55rem">
+      <button type="button" class="secondary xs" id="editNotableCloseBtn">Close</button>
+      <button type="button" class="xs" id="editNotableSaveBtn" style="background:#2563eb;border-color:#3b82f6;color:#fff;font-weight:600;padding:.45rem 1rem">Save Changes</button>
+    </div>
+  </div>
+</div>
+<div class="spl-modal-backdrop" id="splExpandModal" hidden>
+  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="splModalTitle">
+    <div class="spl-modal-head">
+      <div>
+        <strong id="splModalTitle" style="color:#e2e8f0;font-size:.95rem">Expanded Rule SPL Editor</strong>
+        <div class="muted" id="splModalMeta" style="font-size:.75rem"></div>
+      </div>
+      <div class="btn-row" style="margin:0">
+        <button type="button" class="secondary xs" id="splModalFormatBtn">Format SPL</button>
+        <button type="button" class="secondary xs" id="splModalDiffBtn">Preview Diff</button>
+        <button type="button" class="secondary xs" id="splModalCloseBtn">Close (Esc)</button>
+      </div>
+    </div>
+    <div class="spl-modal-body">
+      <div class="spl-modal-grid">
+        <div class="spl-modal-col">
+          <label for="splModalSearchEdit" style="margin:0">Correlation Search SPL (<code>search</code>)</label>
+          <textarea id="splModalSearchEdit" class="rule-spl-area" spellcheck="false"></textarea>
+        </div>
+        <div class="spl-modal-col">
+          <label for="splModalDrilldownEdit" style="margin:0">Drilldown Search SPL <span class="muted" id="splModalDdMode" style="font-weight:400"></span></label>
+          <textarea id="splModalDrilldownEdit" class="rule-spl-area" spellcheck="false"></textarea>
+        </div>
+      </div>
+      <div id="splModalDiffContainer" hidden>
+        <strong style="font-size:.82rem;color:#e2e8f0">Unified Diff (Current Splunk Value vs. Proposed)</strong>
+        <div id="splModalDiffBody"></div>
+      </div>
+    </div>
+    <div class="spl-modal-foot">
+      <label style="margin:0;display:flex;align-items:center;gap:.45rem;color:#fcd34d;font-size:.82rem;font-weight:600;cursor:pointer">
+        <input type="checkbox" id="splModalApproveCheckbox">
+        <span>I have reviewed the diff and approve modifying this Splunk saved search.</span>
+      </label>
+      <div style="display:flex;align-items:center;gap:.6rem">
+        <span class="status-msg" id="splModalStatus" style="margin:0"></span>
+        <button type="button" class="btn-approve xs" id="splModalApplyBtn" disabled>Approve &amp; Apply to Splunk</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <script>
 const byId = id => document.getElementById(id);
@@ -2464,7 +3285,10 @@ function renderCveResult(data) {
     + '<div><span class="sev-badge ' + escHtml(sev) + '">' + escHtml(sev) + '</span>'
     + '<strong style="font-size:.95rem">' + escHtml(data.cve_id) + '</strong>'
     + '<div class="muted" style="font-size:.8rem;margin-top:.15rem">' + escHtml(v.exposure_status || '') + '</div></div>'
+    + '<div style="display:flex;align-items:center;gap:.45rem">'
     + '<span class="pill review">' + escHtml(formatDurationMs(data.elapsed_ms)) + ' · ' + escHtml(meta.redacted_token_count || 0) + ' tokens redacted</span>'
+    + '<button type="button" class="secondary xs" id="cveReportClearBtn" title="Clear report">× Clear</button>'
+    + '</div>'
     + '</div>'
     + '<div class="cve-kpi-grid">'
     + '<div class="cve-kpi"><small>Q1 Confirmed</small><strong>' + escHtml(s.q1_hits || 0) + ' hits</strong><span>' + escHtml(s.q1_unique_hosts || 0) + ' hosts</span></div>'
@@ -2484,6 +3308,8 @@ function renderCveResult(data) {
     + (steps ? '<div class="cve-section"><h4>Remediation Steps</h4><ul>' + steps + '</ul></div>' : '')
     + (actions ? '<div class="cve-section"><h4>Recommended Next Actions</h4><ul>' + actions + '</ul></div>' : '')
     + '</div>';
+  const clrBtn = byId('cveReportClearBtn');
+  if (clrBtn) clrBtn.onclick = () => { byId('cveResultArea').innerHTML = ''; };
 }
 
 byId('cvePriorityTabBtn').onclick = () => loadCveFeed('priority', false);
@@ -2509,6 +3335,9 @@ byId('cveSearchInput').addEventListener('input', e => {
 byId('cveSearchClear').onclick = () => {
   cveFilterQuery = '';
   byId('cveSearchInput').value = '';
+  byId('cveResultArea').innerHTML = '';
+  const acc = byId('cveListAccordion');
+  if (acc) acc.open = true;
   renderCveTable();
 };
 byId('cveModalCancel').onclick = () => { byId('cveModalBackdrop').hidden = true; };
@@ -2850,6 +3679,8 @@ function renderStatus(data) {
 
 function renderAssessment(a, reportPath, submission) {
   byId('assessmentCard').style.display = 'block';
+  if (byId('wsAssessmentDot')) byId('wsAssessmentDot').hidden = false;
+  if (typeof setWorkspaceTab === 'function') setWorkspaceTab('assessment');
   const items = [
     ['Verdict', a.verdict || '-'],
     ['Confidence', a.confidence != null ? Math.round(Number(a.confidence) * 100) + '%' : '-'],
@@ -2864,6 +3695,23 @@ function renderAssessment(a, reportPath, submission) {
 
   const compCard = byId('closureComparisonCard');
   const notable = (submission && submission.type === 'notable' && submission.notable) ? submission.notable : null;
+  lastAssessmentContext = {
+    notable: notable,
+    assessment: a || null,
+    closureNote: String((a && a.closure_note) || '').trim(),
+  };
+  const editBtn = byId('openEditNotableBtn');
+  if (editBtn) {
+    const eid = notable ? (notable.event_id || notable.eventId || '') : '';
+    editBtn.hidden = !eid;
+  }
+  const activeRuleName = notable ? String(notable.search_name || notable.rule_name || notable.rule_title || '').trim() : '';
+  if (activeRuleName && byId('ruleNameInput')) {
+    byId('ruleNameInput').value = activeRuleName;
+    if (byId('ruleEditorMeta') && !loadedRuleDef) {
+      byId('ruleEditorMeta').textContent = 'Ready: ' + activeRuleName;
+    }
+  }
   const priorStatus = notable ? String(notable.status_label || notable.status || '').trim() : '';
   const priorDisp = notable ? String(notable.disposition_label || '').trim() : '';
   const priorOwner = notable ? String(notable.owner || '').trim() : '';
@@ -3128,7 +3976,22 @@ async function showNotable() {
     : 'No playbook.json yet; a conservative local playbook will be auto-generated from Turn-0 metadata on launch.';
   byId('stageNotable').disabled = false;
   byId('runNotable').disabled = false;
+  const eventId = row.event_id || row.eventId || '';
+  const assignBox = byId('notableAssignBox');
+  if (assignBox) {
+    assignBox.hidden = !eventId;
+    byId('notableCurrentOwner').textContent = 'Current owner: ' + (row.owner || 'unassigned');
+    byId('assignOwnerInput').value = defaultOwnerDisplayValue();
+    byId('assignCommentInput').value = '';
+    byId('assignStatusSelect').value = '';
+    byId('assignNotableStatus').textContent = '';
+    byId('assignNotableStatus').className = 'status-msg';
+  }
   const ruleName = row.search_name || row.rule_name || row.rule_title || '';
+  const ruleActionRow = byId('notableRuleActionRow');
+  if (ruleActionRow) {
+    ruleActionRow.hidden = !ruleName;
+  }
   if (ruleName) {
     const res = await fetch('/api/sop?rule=' + encodeURIComponent(ruleName));
     if (res.ok) {
@@ -3198,6 +4061,8 @@ async function loadHistory() {
   const workflowVal = (byId('historyWorkflowFilter') && byId('historyWorkflowFilter').value) || 'all';
   const filterVal = (byId('historyFilter') && byId('historyFilter').value) || 'all';
   const archiveVal = (byId('historyArchiveFilter') && byId('historyArchiveFilter').value) || 'active';
+  const tuningVal = (byId('historyTuningFilter') && byId('historyTuningFilter').value) || 'all';
+  const statusVal = (byId('historyStatusFilter') && byId('historyStatusFilter').value) || 'all';
   const familyVal = famSel.value || '';
   const visibleJobs = allJobs.filter(j => {
     if (workflowVal !== 'all' && (j.workflow || 'Ad hoc evidence') !== workflowVal) return false;
@@ -3205,6 +4070,10 @@ async function loadHistory() {
     if (filterVal === 'manual' && j.auto_triaged) return false;
     if (archiveVal === 'active' && j.archived) return false;
     if (archiveVal === 'archived' && !j.archived) return false;
+    if (tuningVal === 'needs_tuning' && !j.has_tuning_suggestion) return false;
+    if (tuningVal === 'no_tuning' && j.has_tuning_suggestion) return false;
+    if (statusVal === 'failed' && j.state !== 'failed' && j.state !== 'cancelled') return false;
+    if (statusVal !== 'all' && statusVal !== 'failed' && j.state !== statusVal) return false;
     if (familyVal && (j.alert_family || 'Other') !== familyVal) return false;
     return true;
   });
@@ -3225,7 +4094,10 @@ async function loadHistory() {
     '<input type="checkbox" class="history-check" data-id="' + escapeHtml(j.id) + '"' + (selectedHistoryIds.has(j.id) ? ' checked' : '') + ' style="margin-top:.2rem">' +
     '<span><strong>' + (j.auto_triaged ? '[AUTO] ' : '') + (j.archived ? '[ARCHIVED] ' : '') + (j.demo ? '[DEMO] ' : '') + escapeHtml(j.label || j.type) + '</strong><br><span class="muted">' + escapeHtml(j.alert_family || j.type) + ' · ' + escapeHtml(j.model) + ' · ' + escapeHtml(j.elapsed_seconds) + 's</span></span>' +
     '</span>' +
-    '<span class="history-actions"><span class="pill ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
+    '<span class="history-actions">' +
+    '<span class="pill viewing">VIEWING</span>' +
+    (j.has_tuning_suggestion ? '<span class="pill tuning">TUNING</span>' : '') +
+    '<span class="pill ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
     '<button class="secondary xs archive-run" type="button" data-id="' + escapeHtml(j.id) + '" data-archived="' + (j.archived ? '1' : '0') + '">' + (j.archived ? 'Unarchive' : 'Archive') + '</button>' +
     (j.state === 'running' ? '' : '<button class="danger xs delete-run" type="button" data-id="' + escapeHtml(j.id) + '">Delete</button>') +
     '</span></div>'
@@ -3242,12 +4114,13 @@ async function loadHistory() {
   list.querySelectorAll('.history-item').forEach(el => {
     el.onclick = async () => {
       const id = el.dataset.id;
+      jobId = id;
+      list.querySelectorAll('.history-item').forEach(n => n.classList.toggle('active', n === el));
       const r = await fetch('/api/submissions/' + id);
       if (!r.ok) return;
       const d = await r.json();
       closeStream();
       clearTerminal();
-      jobId = id;
       renderStatus(d);
       if (d.submission && d.submission.type === 'cve_hunt' && d.submission.result) {
         renderCveResult(d.submission.result);
@@ -3295,6 +4168,8 @@ byId('refreshHistory').onclick = loadHistory;
 byId('historyWorkflowFilter').onchange = loadHistory;
 byId('historyFilter').onchange = loadHistory;
 byId('historyArchiveFilter').onchange = loadHistory;
+byId('historyTuningFilter').onchange = loadHistory;
+byId('historyStatusFilter').onchange = loadHistory;
 byId('historyFamilyFilter').onchange = loadHistory;
 byId('historySelectAll').onchange = () => {
   const checked = byId('historySelectAll').checked;
@@ -3448,9 +4323,12 @@ async function initHealth() {
   try {
     const res = await fetch('/api/health');
     const h = await res.json();
+    currentSplunkUser = String(h.splunk_username || '').trim();
     const sel = byId('modelSelect');
     sel.innerHTML = (h.models || []).map(m => '<option value="' + m.id + '"' + (m.id === h.default_model ? ' selected' : '') + '>' + m.label + '</option>').join('');
+    byId('modelConfigSummary').textContent = (sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : h.default_model) + ' · ' + byId('thinkingEffort').value;
     applyHealth(h);
+    loadSplunkOwners(false);
   } catch (_) {}
 }
 byId('envSelect').onchange = async () => {
@@ -3475,6 +4353,636 @@ byId('envSelect').onchange = async () => {
 };
 initHealth();
 loadHistory();
+// --- Notable Assignment & Guarded Rule Search/Drilldown Editor ---
+let loadedRuleDef = null;
+let lastRuleDiffHasChanges = false;
+
+function autoSizeSplArea(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  const maxPx = 420;
+  el.style.height = Math.min(Math.max(el.scrollHeight + 4, 72), maxPx) + 'px';
+}
+
+function formatSplPretty(spl) {
+  const src = String(spl || '').trim();
+  if (!src) return '';
+  let out = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    if (ch === '|' && !inSingle && !inDouble) {
+      out = out.replace(/[ \t]+$/, '');
+      if (out.length && !out.endsWith('\n')) out += '\n';
+      out += '| ';
+      while (i + 1 < src.length && (src[i + 1] === ' ' || src[i + 1] === '\t')) i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function setStatusMsg(el, text, kind) {
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'status-msg' + (kind ? ' ' + kind : '');
+}
+
+function renderDiffHtml(changes) {
+  if (!changes || !changes.length) {
+    return '<div class="muted" style="padding:.4rem 0">No differences detected between live Splunk rule and proposed SPL.</div>';
+  }
+  return changes.map(ch => {
+    const lines = (ch.diff || []).map(line => {
+      let cls = 'diff-ctx';
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) cls = 'diff-hunk';
+      else if (line.startsWith('+')) cls = 'diff-add';
+      else if (line.startsWith('-')) cls = 'diff-del';
+      return '<div class="diff-line ' + cls + '">' + escapeHtml(line) + '</div>';
+    }).join('');
+    return '<div style="margin-top:.4rem"><div class="muted" style="font-size:.76rem;font-weight:600">' +
+      escapeHtml(ch.label || ch.field) + ' <code>(' + escapeHtml(ch.field) + ')</code></div>' +
+      '<div class="diff-view">' + lines + '</div></div>';
+  }).join('');
+}
+
+function resetRuleApproval() {
+  lastRuleDiffHasChanges = false;
+  byId('ruleApproveCheckbox').checked = false;
+  byId('applyRuleUpdateBtn').disabled = true;
+  byId('splModalApproveCheckbox').checked = false;
+  byId('splModalApplyBtn').disabled = true;
+}
+
+function syncApprovalButtons() {
+  byId('applyRuleUpdateBtn').disabled = !(lastRuleDiffHasChanges && byId('ruleApproveCheckbox').checked);
+  byId('splModalApplyBtn').disabled = !(lastRuleDiffHasChanges && byId('splModalApproveCheckbox').checked);
+}
+
+async function handleAssignNotable() {
+  const idx = byId('notables').value;
+  const row = (idx !== '' && rows[idx]) ? rows[idx] : null;
+  const eventId = row ? (row.event_id || row.eventId || '') : '';
+  const owner = resolveOwnerUsername(byId('assignOwnerInput').value);
+  const status = (byId('assignStatusSelect').value || '').trim();
+  const comment = (byId('assignCommentInput').value || '').trim();
+  const statusEl = byId('assignNotableStatus');
+  if (!eventId) { setStatusMsg(statusEl, 'Select a notable first.', 'err'); return; }
+  if (!owner) { setStatusMsg(statusEl, 'Enter a username (or "unassigned").', 'err'); return; }
+  byId('assignNotableBtn').disabled = true;
+  setStatusMsg(statusEl, 'Assigning...', '');
+  try {
+    const res = await fetch('/api/notables/assign', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({event_id: eventId, owner, status, comment}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Assignment failed');
+    row.owner = owner;
+    byId('notableCurrentOwner').textContent = 'Current owner: ' + owner;
+    byId('notableDetails').textContent = JSON.stringify(row, null, 2);
+    setStatusMsg(statusEl, 'Assigned to ' + owner + '.', 'ok');
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Assignment failed'), 'err');
+  } finally {
+    byId('assignNotableBtn').disabled = false;
+  }
+}
+
+async function loadRuleDefinition(explicitName) {
+  const name = String(explicitName || byId('ruleNameInput').value || '').trim();
+  const statusEl = byId('ruleEditorStatus');
+  if (!name) { setStatusMsg(statusEl, 'Enter a correlation search name first.', 'err'); return false; }
+  byId('ruleNameInput').value = name;
+  byId('loadRuleBtn').disabled = true;
+  setStatusMsg(statusEl, 'Loading...', '');
+  resetRuleApproval();
+  byId('ruleDiffContainer').hidden = true;
+  byId('ruleApprovalBar').hidden = true;
+  byId('splModalDiffContainer').hidden = true;
+  byId('tuneBanner').hidden = true;
+  try {
+    const res = await fetch('/api/rules/definition?name=' + encodeURIComponent(name));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to load rule definition');
+    loadedRuleDef = data;
+    const metaText = data.owner + ' / ' + data.app + ' / ' + data.title;
+    byId('ruleEditorMeta').textContent = metaText;
+    byId('ruleEditorPath').textContent = data.app + ' · ' + data.title + (data.updated ? ' · Updated ' + data.updated : '');
+    byId('ruleDrilldownModeLabel').textContent = '';
+    byId('splModalDdMode').textContent = '';
+    byId('splModalMeta').textContent = metaText;
+    const origSearch = data.search || '';
+    const origDd = data.effective_drilldown_search || '';
+    byId('ruleSearchOrig').value = origSearch;
+    byId('ruleDrilldownOrig').value = origDd;
+    byId('ruleSearchEdit').value = '';
+    byId('ruleDrilldownEdit').value = '';
+    byId('ruleSearchEdit').placeholder = 'No tuning suggested.';
+    byId('ruleDrilldownEdit').placeholder = 'No tuning suggested.';
+    byId('splModalSearchEdit').value = '';
+    byId('splModalDrilldownEdit').value = '';
+    autoSizeSplArea(byId('ruleSearchOrig'));
+    autoSizeSplArea(byId('ruleDrilldownOrig'));
+    autoSizeSplArea(byId('ruleSearchEdit'));
+    autoSizeSplArea(byId('ruleDrilldownEdit'));
+    byId('previewRuleDiffBtn').disabled = false;
+    byId('suggestTuneBtn').disabled = false;
+    setStatusMsg(statusEl, 'Loaded.', 'ok');
+    return true;
+  } catch (err) {
+    loadedRuleDef = null;
+    byId('previewRuleDiffBtn').disabled = true;
+    byId('suggestTuneBtn').disabled = true;
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to load rule definition'), 'err');
+    return false;
+  } finally {
+    byId('loadRuleBtn').disabled = false;
+  }
+}
+
+async function suggestRuleTune() {
+  const statusEl = byId('ruleEditorStatus');
+  if (!loadedRuleDef) {
+    const ok = await loadRuleDefinition();
+    if (!ok) return;
+  }
+  const assessment = (lastAssessmentContext && lastAssessmentContext.assessment) || {};
+  const banner = byId('tuneBanner');
+  const pill = byId('tuneTargetPill');
+  const rationaleEl = byId('tuneRationaleText');
+  byId('suggestTuneBtn').disabled = true;
+  banner.hidden = true;
+  byId('ruleDiffContainer').hidden = true;
+  byId('ruleApprovalBar').hidden = true;
+  setStatusMsg(statusEl, 'Generating tuning suggestion...', '');
+  try {
+    const res = await fetch('/api/rules/suggest-tune', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        search_name: loadedRuleDef.title,
+        current_search: loadedRuleDef.search || '',
+        current_drilldown: loadedRuleDef.effective_drilldown_search || '',
+        tuning_recommendation: assessment.tuning_recommendation || '',
+        verdict: assessment.verdict || '',
+        verdict_summary: assessment.verdict_summary || '',
+        closure_note: assessment.closure_note || '',
+        model: byId('modelSelect') ? byId('modelSelect').value : '',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to generate tuning suggestion');
+    const target = String(data.target || 'none').toLowerCase();
+    const labels = {
+      correlation: 'CORRELATION SEARCH',
+      drilldown: 'DRILLDOWN SEARCH',
+      both: 'BOTH SEARCHES',
+      none: 'NO TUNING SUGGESTED',
+    };
+    pill.textContent = labels[target] || 'NO TUNING SUGGESTED';
+    pill.className = 'tune-pill ' + (labels[target] ? target : 'none');
+    rationaleEl.textContent = data.rationale || (target === 'none' ? 'No tuning suggested.' : '');
+    banner.hidden = false;
+    const nextSearch = (target === 'correlation' || target === 'both') ? (data.proposed_search || '') : '';
+    const nextDd = (target === 'drilldown' || target === 'both') ? (data.proposed_drilldown || '') : '';
+    byId('ruleSearchEdit').value = nextSearch;
+    byId('ruleDrilldownEdit').value = nextDd;
+    byId('ruleSearchEdit').placeholder = nextSearch ? '' : (target === 'drilldown' ? 'No tuning suggested for correlation search.' : 'No tuning suggested.');
+    byId('ruleDrilldownEdit').placeholder = nextDd ? '' : (target === 'correlation' ? 'No tuning suggested for drilldown search.' : 'No tuning suggested.');
+    byId('splModalSearchEdit').value = nextSearch;
+    byId('splModalDrilldownEdit').value = nextDd;
+    autoSizeSplArea(byId('ruleSearchEdit'));
+    autoSizeSplArea(byId('ruleDrilldownEdit'));
+    if (target !== 'none') {
+      setStatusMsg(statusEl, 'Suggestion ready.', 'ok');
+      await previewRuleDiff(false);
+    } else {
+      resetRuleApproval();
+      byId('ruleDiffContainer').hidden = true;
+      byId('ruleApprovalBar').hidden = true;
+      setStatusMsg(statusEl, 'No tuning suggested.', '');
+    }
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to generate tuning suggestion'), 'err');
+  } finally {
+    byId('suggestTuneBtn').disabled = false;
+  }
+}
+
+async function previewRuleDiff(fromModal) {
+  const statusEl = fromModal ? byId('splModalStatus') : byId('ruleEditorStatus');
+  if (!loadedRuleDef) { setStatusMsg(statusEl, 'Load a rule first.', 'err'); return; }
+  const rawSearch = fromModal ? byId('splModalSearchEdit').value : byId('ruleSearchEdit').value;
+  const rawDd = fromModal ? byId('splModalDrilldownEdit').value : byId('ruleDrilldownEdit').value;
+  const proposedSearch = rawSearch.trim() ? rawSearch : (loadedRuleDef.search || '');
+  const proposedDd = rawDd.trim() ? rawDd : (loadedRuleDef.effective_drilldown_search || '');
+  byId('ruleSearchEdit').value = rawSearch;
+  byId('ruleDrilldownEdit').value = rawDd;
+  byId('splModalSearchEdit').value = rawSearch;
+  byId('splModalDrilldownEdit').value = rawDd;
+  setStatusMsg(statusEl, 'Checking changes...', '');
+  resetRuleApproval();
+  try {
+    const res = await fetch('/api/rules/diff', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        search_name: loadedRuleDef.title,
+        app: loadedRuleDef.app,
+        owner: loadedRuleDef.owner,
+        proposed_search: proposedSearch,
+        proposed_drilldown: proposedDd,
+        current: loadedRuleDef,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to compute diff');
+    const html = renderDiffHtml(data.changes || []);
+    byId('ruleDiffBody').innerHTML = html;
+    byId('splModalDiffBody').innerHTML = html;
+    byId('ruleDiffContainer').hidden = false;
+    byId('splModalDiffContainer').hidden = false;
+    lastRuleDiffHasChanges = Boolean(data.has_changes);
+    byId('ruleApprovalBar').hidden = !data.has_changes;
+    syncApprovalButtons();
+    setStatusMsg(
+      statusEl,
+      data.has_changes ? 'Diff ready. Check approval box to enable Apply.' : 'No changes detected.',
+      data.has_changes ? '' : 'ok'
+    );
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to compute diff'), 'err');
+  }
+}
+
+async function applyRuleUpdate(fromModal) {
+  const statusEl = fromModal ? byId('splModalStatus') : byId('ruleEditorStatus');
+  const approved = fromModal ? byId('splModalApproveCheckbox').checked : byId('ruleApproveCheckbox').checked;
+  if (!loadedRuleDef || !approved || !lastRuleDiffHasChanges) {
+    setStatusMsg(statusEl, 'Review the diff and check the approval box first.', 'err');
+    return;
+  }
+  const rawSearch = byId('ruleSearchEdit').value;
+  const rawDd = byId('ruleDrilldownEdit').value;
+  const proposedSearch = rawSearch.trim() ? rawSearch : (loadedRuleDef.search || '');
+  const proposedDd = rawDd.trim() ? rawDd : (loadedRuleDef.effective_drilldown_search || '');
+  byId('applyRuleUpdateBtn').disabled = true;
+  byId('splModalApplyBtn').disabled = true;
+  setStatusMsg(statusEl, 'Applying...', '');
+  try {
+    const res = await fetch('/api/rules/update', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        search_name: loadedRuleDef.title,
+        app: loadedRuleDef.app,
+        owner: loadedRuleDef.owner,
+        proposed_search: proposedSearch,
+        proposed_drilldown: proposedDd,
+        approved: true,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update rule');
+    loadedRuleDef.search = proposedSearch;
+    loadedRuleDef.effective_drilldown_search = proposedDd;
+    byId('ruleSearchOrig').value = proposedSearch;
+    byId('ruleDrilldownOrig').value = proposedDd;
+    autoSizeSplArea(byId('ruleSearchOrig'));
+    autoSizeSplArea(byId('ruleDrilldownOrig'));
+    resetRuleApproval();
+    byId('ruleApprovalBar').hidden = true;
+    setStatusMsg(statusEl, 'Saved.', 'ok');
+    setStatusMsg(byId('ruleEditorStatus'), 'Saved.', 'ok');
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to update rule'), 'err');
+    syncApprovalButtons();
+  }
+}
+
+function openSplExpandModal() {
+  byId('splModalSearchEdit').value = byId('ruleSearchEdit').value;
+  byId('splModalDrilldownEdit').value = byId('ruleDrilldownEdit').value;
+  byId('splModalStatus').textContent = '';
+  byId('splModalTitle').textContent = loadedRuleDef ? ('Expanded SPL Editor — ' + loadedRuleDef.title) : 'Expanded Rule SPL Editor';
+  byId('splExpandModal').hidden = false;
+}
+
+function closeSplExpandModal() {
+  if (byId('splExpandModal').hidden) return;
+  byId('ruleSearchEdit').value = byId('splModalSearchEdit').value;
+  byId('ruleDrilldownEdit').value = byId('splModalDrilldownEdit').value;
+  autoSizeSplArea(byId('ruleSearchEdit'));
+  autoSizeSplArea(byId('ruleDrilldownEdit'));
+  byId('splExpandModal').hidden = true;
+}
+
+byId('assignNotableBtn').onclick = handleAssignNotable;
+byId('openRuleFromNotableBtn').onclick = () => {
+  const idx = byId('notables').value;
+  const row = (idx !== '' && rows[idx]) ? rows[idx] : null;
+  const ruleName = row ? (row.search_name || row.rule_name || row.rule_title || '') : '';
+  if (typeof setWorkspaceTab === 'function') setWorkspaceTab('rule');
+  byId('ruleEditorCard').open = true;
+  if (ruleName) {
+    byId('ruleNameInput').value = ruleName;
+    loadRuleDefinition(ruleName);
+  }
+};
+byId('loadRuleBtn').onclick = () => loadRuleDefinition();
+byId('suggestTuneBtn').onclick = () => suggestRuleTune();
+byId('copySearchFromOrigBtn').onclick = () => {
+  byId('ruleSearchEdit').value = byId('ruleSearchOrig').value;
+  autoSizeSplArea(byId('ruleSearchEdit'));
+  resetRuleApproval();
+};
+byId('copyDdFromOrigBtn').onclick = () => {
+  byId('ruleDrilldownEdit').value = byId('ruleDrilldownOrig').value;
+  autoSizeSplArea(byId('ruleDrilldownEdit'));
+  resetRuleApproval();
+};
+byId('previewRuleDiffBtn').onclick = () => previewRuleDiff(false);
+byId('applyRuleUpdateBtn').onclick = () => applyRuleUpdate(false);
+byId('ruleApproveCheckbox').onchange = syncApprovalButtons;
+byId('formatRuleSplBtn').onclick = () => {
+  byId('ruleSearchEdit').value = formatSplPretty(byId('ruleSearchEdit').value);
+  byId('ruleDrilldownEdit').value = formatSplPretty(byId('ruleDrilldownEdit').value);
+  autoSizeSplArea(byId('ruleSearchEdit'));
+  autoSizeSplArea(byId('ruleDrilldownEdit'));
+};
+byId('expandRuleModalBtn').onclick = openSplExpandModal;
+byId('splModalCloseBtn').onclick = closeSplExpandModal;
+byId('splModalFormatBtn').onclick = () => {
+  byId('splModalSearchEdit').value = formatSplPretty(byId('splModalSearchEdit').value);
+  byId('splModalDrilldownEdit').value = formatSplPretty(byId('splModalDrilldownEdit').value);
+};
+byId('splModalDiffBtn').onclick = () => previewRuleDiff(true);
+byId('splModalApplyBtn').onclick = () => applyRuleUpdate(true);
+byId('splModalApproveCheckbox').onchange = syncApprovalButtons;
+byId('splExpandModal').onclick = ev => { if (ev.target === byId('splExpandModal')) closeSplExpandModal(); };
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') {
+    closeSplExpandModal();
+    closeEditNotableModal();
+  }
+});
+['ruleSearchEdit', 'ruleDrilldownEdit'].forEach(id => {
+  byId(id).addEventListener('input', () => {
+    autoSizeSplArea(byId(id));
+    resetRuleApproval();
+  });
+});
+['splModalSearchEdit', 'splModalDrilldownEdit'].forEach(id => {
+  byId(id).addEventListener('input', resetRuleApproval);
+});
+
+// --- Edit / Close Notable Modal (mirrors Splunk ES Edit Events) ---
+let currentSplunkUser = '';
+let splunkOwners = [];
+let splunkOwnerLabelToUser = {};
+let splunkOwnerUserToLabel = {};
+
+function _rebuildOwnerLookups(list) {
+  splunkOwners = Array.isArray(list) ? list : [];
+  splunkOwnerLabelToUser = {};
+  splunkOwnerUserToLabel = {};
+  const dl = byId('splunkOwnersList');
+  const opts = ['<option value="unassigned">unassigned</option>'];
+  splunkOwners.forEach(u => {
+    const uname = String(u.username || '').trim();
+    const rname = String(u.realname || '').trim();
+    const label = String(u.label || uname).trim();
+    if (!uname) return;
+    splunkOwnerLabelToUser[label.toLowerCase()] = uname;
+    if (rname) splunkOwnerLabelToUser[rname.toLowerCase()] = uname;
+    splunkOwnerLabelToUser[uname.toLowerCase()] = uname;
+    splunkOwnerUserToLabel[uname.toLowerCase()] = label;
+    opts.push('<option value="' + escapeHtml(label) + '"></option>');
+  });
+  if (dl) dl.innerHTML = opts.join('');
+}
+
+let defaultOwnerTarget = 'justin swinney';
+
+function ownerDisplayForUsername(username) {
+  const key = String(username || '').trim().toLowerCase();
+  if (!key) return '';
+  if (splunkOwnerUserToLabel[key]) return splunkOwnerUserToLabel[key];
+  // Match against realname or label too (e.g. "justin swinney")
+  const hit = splunkOwners.find(u =>
+    String(u.realname || '').trim().toLowerCase() === key ||
+    String(u.label || '').trim().toLowerCase() === key
+  );
+  if (hit) return String(hit.label || hit.username).trim();
+  return String(username || '').trim();
+}
+
+function defaultOwnerDisplayValue() {
+  return ownerDisplayForUsername(defaultOwnerTarget || 'justin swinney');
+}
+
+function resolveOwnerUsername(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  const lower = text.toLowerCase();
+  if (lower === 'unassigned') return 'unassigned';
+  if (splunkOwnerLabelToUser[lower]) return splunkOwnerLabelToUser[lower];
+  const m = text.match(/\(([^()]+)\)\s*$/);
+  if (m) return m[1].trim();
+  return text;
+}
+
+async function loadSplunkOwners(force) {
+  try {
+    const res = await fetch('/api/splunk/owners' + (force ? '?refresh=1' : ''));
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.default_owner) defaultOwnerTarget = String(data.default_owner).trim();
+    _rebuildOwnerLookups(data.owners || []);
+    if (byId('assignOwnerInput')) {
+      const cur = byId('assignOwnerInput').value.trim();
+      if (!cur || cur.toLowerCase() === 'socjs') {
+        byId('assignOwnerInput').value = defaultOwnerDisplayValue();
+      }
+    }
+  } catch (_) {}
+}
+
+let lastAssessmentContext = {notable: null, assessment: null, closureNote: ''};
+let activeEditNotable = null;
+
+const STATUS_TO_CODE = {
+  'new': '1', 'in progress': '2', 'pending': '3', 'resolved': '4', 'closed': '5',
+  '1': '1', '2': '2', '3': '3', '4': '4', '5': '5',
+};
+const DISP_TO_CODE = {
+  'true positive - suspicious activity': 'disposition:1',
+  'benign positive - suspicious but expected': 'disposition:2',
+  'false positive - incorrect analytic logic': 'disposition:3',
+  'false positive - inaccurate data': 'disposition:4',
+  'other': 'disposition:5',
+  'undetermined': 'disposition:6',
+};
+
+function openEditNotableModal(notableRow, assessment, closureNote) {
+  if (!notableRow) return;
+  const eventId = notableRow.event_id || notableRow.eventId || '';
+  if (!eventId) return;
+  activeEditNotable = {row: notableRow, eventId, closureNote: String(closureNote || '').trim()};
+  const title = notableRow._display_title || notableRow.search_name || notableRow.rule_title || eventId;
+  byId('editNotableBanner').textContent = '1 event(s) selected — ' + title;
+  const recStatus = String((assessment && assessment.recommended_status) || notableRow.status_label || notableRow.status || '2').trim().toLowerCase();
+  byId('editNotableStatus').value = STATUS_TO_CODE[recStatus] || '2';
+  const curUrg = String(notableRow.urgency || 'medium').trim().toLowerCase();
+  byId('editNotableUrgency').value = ['informational','low','medium','high','critical'].includes(curUrg) ? curUrg : 'medium';
+  const rawCurOwner = String(notableRow.owner || '').trim();
+  byId('editNotableOwner').value = (rawCurOwner && rawCurOwner.toLowerCase() !== 'unassigned')
+    ? ownerDisplayForUsername(rawCurOwner)
+    : defaultOwnerDisplayValue();
+  if (!splunkOwners.length) loadSplunkOwners(false);
+  const recDisp = String((assessment && assessment.recommended_disposition) || notableRow.disposition_label || 'undetermined').trim().toLowerCase();
+  byId('editNotableDisposition').value = recDisp.startsWith('disposition:') ? recDisp : (DISP_TO_CODE[recDisp] || 'disposition:6');
+  byId('editNotableComment').value = activeEditNotable.closureNote;
+  byId('editNotableUseGeneratedBtn').disabled = !activeEditNotable.closureNote;
+  setStatusMsg(byId('editNotableSaveStatus'), '', '');
+  byId('editNotableModal').hidden = false;
+}
+
+function closeEditNotableModal() {
+  byId('editNotableModal').hidden = true;
+}
+
+async function saveEditNotableModal() {
+  if (!activeEditNotable || !activeEditNotable.eventId) return;
+  const statusEl = byId('editNotableSaveStatus');
+  const payload = {
+    event_id: activeEditNotable.eventId,
+    status: byId('editNotableStatus').value,
+    urgency: byId('editNotableUrgency').value,
+    owner: resolveOwnerUsername(byId('editNotableOwner').value),
+    disposition: byId('editNotableDisposition').value,
+    comment: byId('editNotableComment').value.trim(),
+  };
+  byId('editNotableSaveBtn').disabled = true;
+  setStatusMsg(statusEl, 'Saving...', '');
+  try {
+    const res = await fetch('/api/notables/update', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update notable');
+    const row = activeEditNotable.row;
+    const statusLabel = byId('editNotableStatus').selectedOptions[0].textContent;
+    const dispLabel = byId('editNotableDisposition').selectedOptions[0].textContent;
+    row.status = payload.status;
+    row.status_label = statusLabel;
+    row.urgency = payload.urgency;
+    if (payload.owner) row.owner = payload.owner;
+    row.disposition_label = dispLabel;
+    if (payload.comment) row.comment = payload.comment;
+    setStatusMsg(statusEl, 'Saved (' + statusLabel + ').', 'ok');
+    if (byId('notables').value !== '' && rows[byId('notables').value]) {
+      byId('notableDetails').textContent = JSON.stringify(rows[byId('notables').value], null, 2);
+      byId('notableCurrentOwner').textContent = 'Current owner: ' + (row.owner || 'unassigned');
+    }
+  } catch (err) {
+    setStatusMsg(statusEl, friendlyFetchError(err, 'Failed to update notable'), 'err');
+  } finally {
+    byId('editNotableSaveBtn').disabled = false;
+  }
+}
+
+byId('openEditNotableBtn').onclick = () => {
+  openEditNotableModal(lastAssessmentContext.notable, lastAssessmentContext.assessment, lastAssessmentContext.closureNote);
+};
+byId('openEditNotableFromTabBtn').onclick = () => {
+  const idx = byId('notables').value;
+  const row = (idx !== '' && rows[idx]) ? rows[idx] : null;
+  if (!row) return;
+  const sameNotable = lastAssessmentContext.notable &&
+    (lastAssessmentContext.notable.event_id || lastAssessmentContext.notable.eventId) === (row.event_id || row.eventId);
+  openEditNotableModal(
+    row,
+    sameNotable ? lastAssessmentContext.assessment : null,
+    sameNotable ? lastAssessmentContext.closureNote : ''
+  );
+};
+byId('editNotableAssignMeBtn').onclick = () => {
+  byId('editNotableOwner').value = defaultOwnerDisplayValue();
+};
+byId('editNotableUseGeneratedBtn').onclick = () => {
+  if (activeEditNotable && activeEditNotable.closureNote) {
+    byId('editNotableComment').value = activeEditNotable.closureNote;
+  }
+};
+byId('editNotableClearCommentBtn').onclick = () => {
+  byId('editNotableComment').value = '';
+};
+byId('editNotableSaveBtn').onclick = saveEditNotableModal;
+byId('editNotableCloseBtn').onclick = closeEditNotableModal;
+byId('editNotableCloseTopBtn').onclick = closeEditNotableModal;
+byId('editNotableModal').onclick = ev => { if (ev.target === byId('editNotableModal')) closeEditNotableModal(); };
+
+// --- Right Workspace Tabs & Compact Model Summary ---
+function setWorkspaceTab(name) {
+  const panes = {
+    console: byId('wsPaneConsole'),
+    assessment: byId('wsPaneAssessment'),
+    rule: byId('wsPaneRule'),
+  };
+  const tabs = {
+    console: byId('wsTabConsole'),
+    assessment: byId('wsTabAssessment'),
+    rule: byId('wsTabRule'),
+  };
+  Object.keys(panes).forEach(k => {
+    if (panes[k]) panes[k].hidden = (k !== name);
+    if (tabs[k]) tabs[k].classList.toggle('active', k === name);
+  });
+}
+function updateModelConfigSummary() {
+  const mSel = byId('modelSelect');
+  const eSel = byId('thinkingEffort');
+  const modelLabel = (mSel && mSel.selectedOptions && mSel.selectedOptions[0]) ? mSel.selectedOptions[0].textContent : 'Mock';
+  const effortLabel = (eSel && eSel.value) ? eSel.value : 'medium';
+  if (byId('modelConfigSummary')) byId('modelConfigSummary').textContent = modelLabel + ' · ' + effortLabel;
+}
+byId('wsTabConsole').onclick = () => setWorkspaceTab('console');
+byId('wsTabAssessment').onclick = () => setWorkspaceTab('assessment');
+byId('wsTabRule').onclick = () => setWorkspaceTab('rule');
+byId('jumpToRuleEditorBtn').onclick = async () => {
+  setWorkspaceTab('rule');
+  byId('ruleEditorCard').open = true;
+  const rn = byId('ruleNameInput').value.trim();
+  if (rn && (!loadedRuleDef || loadedRuleDef.title !== rn)) {
+    const ok = await loadRuleDefinition(rn);
+    if (ok) await suggestRuleTune();
+  } else if (loadedRuleDef) {
+    await suggestRuleTune();
+  }
+};
+['modelSelect', 'thinkingEffort', 'conclusionModelSelect'].forEach(id => {
+  if (byId(id)) byId(id).addEventListener('change', updateModelConfigSummary);
+});
 </script>
 </body>
 </html>
@@ -3601,6 +5109,24 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
+            if path == "/api/splunk/owners":
+                refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.list_splunk_owners(force_refresh=refresh))
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/rules/definition":
+                rule_name = query.get("name", [""])[0]
+                app = query.get("app", [""])[0]
+                owner = query.get("owner", [""])[0]
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.get_rule_definition(rule_name, app=app, owner=owner))
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
             if path == "/api/cves/recent":
                 tab = query.get("tab", ["priority"])[0]
                 refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
@@ -3720,6 +5246,90 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/notable-submissions":
                 job_id = self.app.stage_notable(payload)
                 self.send_json(HTTPStatus.CREATED, self.app.job_status(job_id))
+                return
+            if path == "/api/notables/assign":
+                try:
+                    result = self.app.assign_notable(
+                        str((payload or {}).get("event_id") or ""),
+                        str((payload or {}).get("owner") or ""),
+                        status=str((payload or {}).get("status") or ""),
+                        comment=str((payload or {}).get("comment") or ""),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/notables/update":
+                body = payload or {}
+                try:
+                    result = self.app.update_notable(
+                        str(body.get("event_id") or ""),
+                        owner=body.get("owner"),
+                        status=body.get("status"),
+                        urgency=body.get("urgency"),
+                        disposition=body.get("disposition"),
+                        comment=body.get("comment"),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/rules/diff":
+                body = payload or {}
+                try:
+                    result = self.app.preview_rule_diff(
+                        str(body.get("search_name") or ""),
+                        proposed_search=body.get("proposed_search"),
+                        proposed_drilldown=body.get("proposed_drilldown"),
+                        app=str(body.get("app") or ""),
+                        owner=str(body.get("owner") or ""),
+                        current_override=body.get("current") if isinstance(body.get("current"), dict) else None,
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
+                return
+            if path == "/api/rules/suggest-tune":
+                body = payload or {}
+                try:
+                    result = self.app.suggest_rule_tune(
+                        search_name=str(body.get("search_name") or ""),
+                        current_search=str(body.get("current_search") or ""),
+                        current_drilldown=str(body.get("current_drilldown") or ""),
+                        tuning_recommendation=str(body.get("tuning_recommendation") or ""),
+                        verdict=str(body.get("verdict") or ""),
+                        verdict_summary=str(body.get("verdict_summary") or ""),
+                        closure_note=str(body.get("closure_note") or ""),
+                        model=str(body.get("model") or ""),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            if path == "/api/rules/update":
+                body = payload or {}
+                try:
+                    result = self.app.apply_rule_update(
+                        str(body.get("search_name") or ""),
+                        proposed_search=body.get("proposed_search"),
+                        proposed_drilldown=body.get("proposed_drilldown"),
+                        app=str(body.get("app") or ""),
+                        owner=str(body.get("owner") or ""),
+                        approved=bool(body.get("approved") is True),
+                    )
+                    self.send_json(HTTPStatus.OK, result)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"error": _friendly_splunk_error(str(exc))})
                 return
             match_cve = re.fullmatch(r"/api/cves/([A-Za-z0-9-]+)/investigate", path)
             if match_cve:
