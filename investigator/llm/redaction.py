@@ -77,6 +77,7 @@ _SYSTEM_USER_ALLOWLIST = {
     "mail", "operator", "games", "ftp", "sshd", "dbus", "polkitd",
     "chrony", "postfix", "rpc", "ntp", "systemd-network", "systemd-resolve",
     "tss", "cockpit-ws", "nobody4", "noaccess", "n/a", "-",
+    "git", "nginx", "apache", "www-data", "postgres", "redis",
     "user", "host", "hosts", "hostname", "ip", "edipi", "email", "secret", "mac", "other",
     "false", "true", "local", "splunk", "server", "client",
     "the", "this", "that", "sourcetype", "index", "default", "search", "query", "rule", "alert",
