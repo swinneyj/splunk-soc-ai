@@ -323,6 +323,30 @@ class TestTuningAndRuleEditor(unittest.TestCase):
                     'index=nix sourcetype="linux_audit" (host="$dest$" OR node="$dest$") "$audit_id$"',
                 )
 
+                # Exact key shape seen in production logs: updated_correlation_search / updated_drilldown_search / tuning_summary
+                class _UpdatedKeysProvider:
+                    def complete_json(self, system_prompt: str, user_prompt: str):
+                        return {
+                            "search_name": "Endpoint - Splunkd Unexpected Child Process - Rule",
+                            "tuning_summary": "Match node, pid=ppid, and splunkd UID.",
+                            "changes_made": ["Added UID continuity check"],
+                            "updated_correlation_search": 'index=nix sourcetype="linux_audit" uid=5051',
+                            "updated_drilldown_search": 'index=nix sourcetype="linux_audit" node="$dest$" uid=5051',
+                            "validation_notes": "Low risk.",
+                        }
+
+                uk_tuned = app.suggest_rule_tune(
+                    search_name="Endpoint - Splunkd Unexpected Child Process - Rule",
+                    current_search='index=nix sourcetype="linux_audit"',
+                    current_drilldown='index=nix sourcetype="linux_audit" "$audit_id$"',
+                    tuning_recommendation="Prevent PID-reuse false positives by matching UID.",
+                    provider=_UpdatedKeysProvider(),
+                )
+                self.assertEqual(uk_tuned["target"], "both")
+                self.assertEqual(uk_tuned["rationale"], "Match node, pid=ppid, and splunkd UID.")
+                self.assertEqual(uk_tuned["proposed_search"], 'index=nix sourcetype="linux_audit" uid=5051')
+                self.assertEqual(uk_tuned["proposed_drilldown"], 'index=nix sourcetype="linux_audit" node="$dest$" uid=5051')
+
                 # Prose-wrapped nested JSON with alias key is parsed cleanly
                 class _WrappedProseProvider:
                     def complete_json(self, system_prompt: str, user_prompt: str):

@@ -1241,36 +1241,68 @@ class InvestigationWebApp:
                 target = "none"
             raw_rationale = (
                 raw_resp.get("rationale")
+                or raw_resp.get("tuning_summary")
                 or raw_resp.get("reason")
                 or raw_resp.get("explanation")
                 or raw_resp.get("changes_summary")
+                or raw_resp.get("changes_made")
                 or raw_resp.get("root_cause")
                 or raw_resp.get("summary")
+                or raw_resp.get("validation_notes")
                 or ""
             )
             if isinstance(raw_rationale, list):
                 raw_rationale = " ".join(str(x).strip() for x in raw_rationale if str(x).strip())
             rationale = vault.restore(str(raw_rationale).strip())
-            raw_ps = vault.restore(str(
-                raw_resp.get("proposed_search")
-                or raw_resp.get("tuned_correlation_search")
-                or raw_resp.get("tuned_search")
-                or raw_resp.get("updated_search")
-                or raw_resp.get("correlation_search")
-                or raw_resp.get("new_search")
-                or raw_resp.get("search")
-                or ""
-            ).strip())
-            raw_pd = vault.restore(str(
-                raw_resp.get("proposed_drilldown")
-                or raw_resp.get("tuned_drilldown_search")
-                or raw_resp.get("tuned_drilldown")
-                or raw_resp.get("updated_drilldown")
-                or raw_resp.get("drilldown_search")
-                or raw_resp.get("new_drilldown")
-                or raw_resp.get("drilldown")
-                or ""
-            ).strip())
+
+            def _pick_spl(exact_keys: tuple[str, ...], must_include: str) -> str:
+                for key in exact_keys:
+                    val = raw_resp.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+                # Fuzzy fallback for unexpected model key names like
+                # revised_correlation_search / final_drilldown_spl.
+                for key, val in raw_resp.items():
+                    kl = str(key).lower()
+                    if must_include in kl and not any(
+                        bad in kl for bad in ("current", "original", "old", "before", "diff", "note", "summary", "reason")
+                    ):
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+                return ""
+
+            raw_ps = vault.restore(_pick_spl(
+                (
+                    "proposed_search",
+                    "proposed_correlation_search",
+                    "updated_correlation_search",
+                    "tuned_correlation_search",
+                    "modified_correlation_search",
+                    "tuned_search",
+                    "updated_search",
+                    "modified_search",
+                    "correlation_search",
+                    "new_search",
+                    "search",
+                ),
+                "correlation",
+            ))
+            raw_pd = vault.restore(_pick_spl(
+                (
+                    "proposed_drilldown",
+                    "proposed_drilldown_search",
+                    "updated_drilldown_search",
+                    "tuned_drilldown_search",
+                    "modified_drilldown_search",
+                    "tuned_drilldown",
+                    "updated_drilldown",
+                    "modified_drilldown",
+                    "drilldown_search",
+                    "new_drilldown",
+                    "drilldown",
+                ),
+                "drilldown",
+            ))
             norm_cur_s = (current_search or "").replace("\r\n", "\n").strip()
             norm_cur_d = (current_drilldown or "").replace("\r\n", "\n").strip()
             norm_ps = raw_ps.replace("\r\n", "\n").strip()
