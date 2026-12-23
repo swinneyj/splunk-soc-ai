@@ -102,9 +102,11 @@ def _build_tool_system_prompt(enabled_tool_ids: list[str]) -> str:
     return (
         "SOC Manager in Splunk Evidence Investigator. Preserve [HOST_1]/[USER_1] placeholders.\n"
         + role_hint
-        + "Tools:\n"
+        + "Tools (the host app executes these when you emit a tool JSON; NEVER claim they are unavailable):\n"
         + tool_lines
-        + '\nReply JSON ONLY: {"type":"tool","tool":"<name>","args":{...},"note":"short"} OR {"type":"reply","message":"concise answer"}.'
+        + '\nWhen the user asks to use a tool or spawn an agent (e.g. "spawn a cve_hunt agent for CVE-X"), '
+        'respond ONLY with: {"type":"tool","tool":"<name>","args":{...},"note":"short"}'
+        '\nOtherwise reply JSON ONLY: {"type":"reply","message":"concise answer"}.'
     )
 
 
