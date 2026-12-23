@@ -1172,23 +1172,27 @@ def _fetch_saved_search_via_spl(
         spl = (
             "| rest /servicesNS/-/-/saved/searches splunk_server=local "
             f"| where {where_clause} "
-            "| table title eai:acl.app eai:acl.owner eai:acl.sharing search "
+            "| table title eai:acl.app eai:acl.owner eai:acl.sharing is_scheduled action.notable search "
             "action.notable.param.drilldown_search action.notable.param.drilldown_searches "
             "action.notable.param.drilldown_earliest_offset action.notable.param.drilldown_latest_offset "
             "updated description disabled"
         )
         res = client.search("fetch-saved-search-definition", spl, "-1h", "now")
         if res.rows:
-            # Prefer shared ES definitions (app/global, owner=nobody) over any
-            # private/user-scoped duplicate of the same title.
-            def _rank(r: dict[str, Any]) -> tuple[int, int, str]:
+            # Prefer real ES correlation Alerts (action.notable=1, scheduled,
+            # app/global shared, owner=nobody) over any Report / private copy.
+            def _rank(r: dict[str, Any]) -> tuple[int, int, int, int, str]:
+                is_notable = str(r.get("action.notable") or "").strip().lower() in {"1", "true", "yes"}
+                is_sched = str(r.get("is_scheduled") or "").strip().lower() in {"1", "true", "yes"}
                 sharing = str(r.get("eai:acl.sharing") or "").strip().lower()
                 own = str(r.get("eai:acl.owner") or "").strip().lower()
                 app_name = str(r.get("eai:acl.app") or "").strip().lower()
+                notable_score = 0 if is_notable else 1
+                sched_score = 0 if is_sched else 1
                 sharing_score = 0 if sharing in {"global", "app"} else 1
                 owner_score = 0 if own == "nobody" else 1
                 app_score = 0 if app_name == "splunkenterprisesecuritysuite" else 1
-                return (sharing_score + app_score, owner_score, str(r.get("updated") or ""))
+                return (notable_score, sched_score, sharing_score + app_score, owner_score, str(r.get("updated") or ""))
 
             ranked = sorted(res.rows, key=_rank)
             row = ranked[0]
@@ -1201,6 +1205,8 @@ def _fetch_saved_search_via_spl(
     if row is None:
         raise SearchError(f"Saved search '{clean_name}' was not found via Splunk REST.")
     sharing_val = str(row.get("eai:acl.sharing") or "").strip().lower()
+    is_notable_alert = str(row.get("action.notable") or "").strip().lower() in {"1", "true", "yes"}
+    is_scheduled_val = str(row.get("is_scheduled") or "").strip().lower() in {"1", "true", "yes"}
     singular_dd = str(row.get("action.notable.param.drilldown_search") or "").strip()
     raw_plural = str(row.get("action.notable.param.drilldown_searches") or "").strip()
     plural_list: list[dict[str, Any]] = []
@@ -1219,6 +1225,8 @@ def _fetch_saved_search_via_spl(
         "app": str(row.get("eai:acl.app") or app or "SplunkEnterpriseSecuritySuite"),
         "owner": str(row.get("eai:acl.owner") or owner or "nobody"),
         "sharing": sharing_val,
+        "is_notable_alert": is_notable_alert,
+        "is_scheduled": is_scheduled_val,
         "match_count": match_count,
         "other_copies": other_copies,
         "search": str(row.get("search") or ""),
