@@ -147,6 +147,62 @@ def _collect_local_sensitive_values(payload: Any, out: set[tuple[str, str]]) -> 
             _collect_local_sensitive_values(value, out)
 
 
+def _locate_leak_context(
+    turns: list[dict[str, Any]],
+    raw: str,
+    *,
+    kind: str,
+    max_hits: int = 3,
+) -> list[str]:
+    """Return safe, value-masked locations (turn, side, path, context) for a leaked value."""
+    if kind in {"USER", "HOST", "EMAIL"}:
+        pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(raw)}(?![A-Za-z0-9])", re.IGNORECASE)
+    else:
+        pat = re.compile(re.escape(raw))
+    hits: list[str] = []
+
+    def _walk(obj: Any, path: str, label: str) -> None:
+        if len(hits) >= max_hits:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                _walk(v, f"{path}.{k}" if path else str(k), label)
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                _walk(v, f"{path}[{i}]", label)
+        elif isinstance(obj, str) and pat.search(obj):
+            m = pat.search(obj)
+            if m:
+                ctx = obj[max(0, m.start() - 18) : m.end() + 18].replace("\n", " ")
+                masked = pat.sub("<VALUE>", ctx)
+                hits.append(f"{label} {path or '<text>'} => {masked!r}")
+
+    for turn in turns:
+        if len(hits) >= max_hits:
+            break
+        tnum = turn.get("turn")
+        req = (turn.get("redacted_request") or {}).get("user", "")
+        if isinstance(req, str) and pat.search(req):
+            matched_line = False
+            for line in req.splitlines():
+                if line.startswith(("Investigation:", "Evidence timeline:")):
+                    section, body = line.split(":", 1)
+                    try:
+                        parsed = json.loads(body.strip())
+                    except json.JSONDecodeError:
+                        continue
+                    before = len(hits)
+                    _walk(parsed, "", f"turn={tnum} request({section})")
+                    if len(hits) > before:
+                        matched_line = True
+            if not matched_line:
+                _walk(req, "user_prompt", f"turn={tnum} request")
+        resp = turn.get("redacted_response")
+        if resp is not None:
+            _walk(resp, "", f"turn={tnum} response")
+    return hits
+
+
 def audit_file(audit_path: Path) -> list[str]:
     """Audit one .gemini_redacted_audit.json file and cross-check its local report."""
     errors: list[str] = []
@@ -170,7 +226,14 @@ def audit_file(audit_path: Path) -> list[str]:
             else:
                 hit = raw in all_text
             if hit:
-                errors.append(f"{audit_path.name}: local {kind} value {raw!r} appeared in wire_turns")
+                locations = _locate_leak_context(turns, raw, kind=kind)
+                if locations:
+                    detail = "; ".join(locations)
+                    errors.append(
+                        f"{audit_path.name}: local {kind} value leaked ({detail})"
+                    )
+                else:
+                    errors.append(f"{audit_path.name}: local {kind} value appeared in wire_turns")
     return errors
 
 

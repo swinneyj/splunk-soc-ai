@@ -66,6 +66,32 @@ class HardeningCombinedTests(unittest.TestCase):
         self.assertEqual(scan_unredacted_patterns(redacted), [])
         self.assertEqual(redact_payload({"test-org_id": "ORG-99A"}, vault)["test-org_id"], "[EDIPI_1]")
 
+    def test_audit_reports_masked_turn_location_without_raw_value(self) -> None:
+        from check_redaction_audit import audit_file
+
+        with tempfile.TemporaryDirectory() as td:
+            audit_path = Path(td) / "case.gemini_redacted_audit.json"
+            local_path = Path(td) / "case.json"
+            tl = [{"results": [{"_raw": 'session "50" of user "secret_jdoe" is idle'}]}]
+            audit_path.write_text(
+                json.dumps({
+                    "wire_turns": [{
+                        "turn": 4,
+                        "redacted_request": {"user": f"Evidence timeline: {json.dumps(tl)}"},
+                        "redacted_response": {},
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            local_path.write_text(json.dumps({"user": "secret_jdoe"}), encoding="utf-8")
+            errors = audit_file(audit_path)
+            self.assertEqual(len(errors), 1)
+            msg = errors[0]
+            self.assertNotIn("secret_jdoe", msg)
+            self.assertIn("turn=4", msg)
+            self.assertIn("[0].results[0]._raw", msg)
+            self.assertIn("<VALUE>", msg)
+
     def test_log_user_phrase_handles_quoted_of_user(self) -> None:
         vault = TokenVault("inv-4")
         raw = 'session "50" of user "jdoe_svc" is idle, stop'
