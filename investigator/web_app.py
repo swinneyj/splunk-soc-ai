@@ -1255,11 +1255,23 @@ class InvestigationWebApp:
                 raw_rationale = " ".join(str(x).strip() for x in raw_rationale if str(x).strip())
             rationale = vault.restore(str(raw_rationale).strip())
 
+            def _coerce_spl_text(val: Any) -> str:
+                if isinstance(val, str):
+                    return val.strip()
+                if isinstance(val, list) and all(isinstance(x, str) for x in val):
+                    return "\n".join(x.rstrip() for x in val if x.strip()).strip()
+                if isinstance(val, dict):
+                    for sub_key in ("spl", "search", "query", "value", "updated_search", "proposed_search", "content", "text"):
+                        sub = val.get(sub_key)
+                        if isinstance(sub, str) and sub.strip():
+                            return sub.strip()
+                return ""
+
             def _pick_spl(exact_keys: tuple[str, ...], must_include: str) -> str:
                 for key in exact_keys:
-                    val = raw_resp.get(key)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
+                    text = _coerce_spl_text(raw_resp.get(key))
+                    if text:
+                        return text
                 # Fuzzy fallback for unexpected model key names like
                 # revised_correlation_search / final_drilldown_spl.
                 for key, val in raw_resp.items():
@@ -1267,8 +1279,9 @@ class InvestigationWebApp:
                     if must_include in kl and not any(
                         bad in kl for bad in ("current", "original", "old", "before", "diff", "note", "summary", "reason")
                     ):
-                        if isinstance(val, str) and val.strip():
-                            return val.strip()
+                        text = _coerce_spl_text(val)
+                        if text:
+                            return text
                 return ""
 
             raw_ps = vault.restore(_pick_spl(
@@ -1354,7 +1367,9 @@ class InvestigationWebApp:
             else:
                 target = "drilldown"
             print(
-                f"[web] suggest_rule_tune target={target} keys={raw_keys} ps_len={len(proposed_search)} pd_len={len(proposed_dd)}",
+                f"[web] suggest_rule_tune target={target} keys={raw_keys} "
+                f"ps_len={len(proposed_search)} pd_len={len(proposed_dd)} "
+                f"raw_ps={len(norm_ps)}/{norm_ps == norm_cur_s} raw_pd={len(norm_pd)}/{norm_pd == norm_cur_d}",
                 flush=True,
             )
             return {
