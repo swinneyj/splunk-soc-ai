@@ -2940,13 +2940,13 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <button id="agentNewThreadBtn" type="button" class="secondary xs" style="white-space:nowrap">New Chat</button>
         </div>
         <div style="display:flex;gap:.45rem;align-items:center;flex-wrap:wrap;font-size:.75rem">
-          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8">Chat
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8;white-space:nowrap">Chat
             <select id="agentChatModelSelect" style="min-width:140px;margin:0;padding:.2rem .4rem;font-size:.75rem"></select>
           </label>
-          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8">Sub-task
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8;white-space:nowrap">Sub-task
             <select id="agentWorkerModelSelect" style="min-width:140px;margin:0;padding:.2rem .4rem;font-size:.75rem"></select>
           </label>
-          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8">Tools
+          <label style="margin:0;display:flex;align-items:center;gap:.3rem;color:#94a3b8;white-space:nowrap">Tools
             <select id="agentToolsModeSelect" style="margin:0;padding:.2rem .4rem;font-size:.75rem">
               <option value="auto" selected>Auto (when needed)</option>
               <option value="on">Always On</option>

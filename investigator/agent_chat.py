@@ -72,16 +72,42 @@ CHAT_SYSTEM_PROMPT = (
 )
 
 
+def _format_value_as_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        parts = [_format_value_as_text(x) for x in val]
+        parts = [p for p in parts if p]
+        if not parts:
+            return ""
+        return "\n".join(f"- {p}" for p in parts) if len(parts) > 1 else parts[0]
+    if isinstance(val, dict):
+        lines = []
+        for k, v in val.items():
+            if k in {"type", "role"}:
+                continue
+            rendered = _format_value_as_text(v)
+            if rendered:
+                lines.append(f"**{k}**: {rendered}")
+        return "\n".join(lines)
+    return str(val).strip() if val is not None else ""
+
+
 def _extract_reply_text(decision: dict[str, Any], raw: Any) -> str:
-    for key in ("message", "reply", "answer", "response", "content", "text", "output"):
+    for key in (
+        "message", "reply", "answer", "response", "content", "text", "output",
+        "summary", "explanation", "assistant", "body",
+    ):
         val = decision.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-        if isinstance(val, list):
-            joined = " ".join(str(x).strip() for x in val if str(x).strip())
-            if joined:
-                return joined
-    if isinstance(raw, str) and raw.strip() and not raw.strip().startswith("{"):
+        rendered = _format_value_as_text(val)
+        if rendered:
+            return rendered
+    if decision:
+        formatted = _format_value_as_text(decision)
+        if formatted:
+            print(f"[agent] formatted unexpected reply keys={sorted(str(k) for k in decision.keys())}", flush=True)
+            return formatted
+    if isinstance(raw, str) and raw.strip():
         return raw.strip()
     return ""
 

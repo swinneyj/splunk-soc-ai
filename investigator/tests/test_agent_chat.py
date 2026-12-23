@@ -168,6 +168,17 @@ class AgentChatTests(unittest.TestCase):
             self.assertTrue(out["tools_enabled"])
             self.assertEqual(started_models, ["gemini-4-hydrogen"])
 
+    def test_formats_unexpected_json_reply_shapes_instead_of_failing(self):
+        class _CapabilitiesProvider:
+            def complete_json(self, system: str, user: str):
+                return {"capabilities": ["List notables", "Run bounded SPL"], "note": "All writes need approval."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(Path(tmp) / "agent_chat.sqlite3")
+            out = mgr.send_message("", "What can you do?", tools_mode="auto", provider=_CapabilitiesProvider())
+            self.assertIn("List notables", out["reply"]["content"])
+            self.assertIn("All writes need approval.", out["reply"]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
