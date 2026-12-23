@@ -724,7 +724,13 @@ class AgentChatManager:
                     return
                 try:
                     res = self._investigate_cve(ref_id, {"model": worker_model})
-                    self.update_task(task["id"], status="completed", summary=str(res.get("summary") or f"CVE hunt finished for {ref_id}"))
+                    linked_job_id = str(res.get("job_id") or "") or None
+                    self.update_task(
+                        task["id"],
+                        status="completed",
+                        job_id=linked_job_id,
+                        summary=str(res.get("summary") or f"CVE hunt finished for {ref_id}"),
+                    )
                 except Exception as exc:
                     self.update_task(task["id"], status="failed", summary=str(exc))
 
@@ -984,6 +990,23 @@ class AgentChatManager:
             )
 
         return {"error": f"Unknown tool: {t_name}"}
+
+    def delete_task(self, task_id: str) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM agent_tasks WHERE parent_task_id = ?", (task_id,))
+            cur = conn.execute("DELETE FROM agent_tasks WHERE id = ?", (task_id,))
+            conn.commit()
+            if cur.rowcount == 0:
+                raise ValueError(f"Task not found: {task_id}")
+        return {"ok": True, "id": task_id, "deleted": True}
+
+    def clear_finished_tasks(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM agent_tasks WHERE status IN ('completed', 'failed', 'rejected')"
+            )
+            conn.commit()
+        return {"ok": True, "deleted_count": cur.rowcount}
 
     def decide_task(self, task_id: str, decision: str) -> dict[str, Any]:
         """Explicit analyst gate to approve or reject a queued write-action task."""

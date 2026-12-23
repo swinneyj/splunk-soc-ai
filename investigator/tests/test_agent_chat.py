@@ -350,6 +350,18 @@ class AgentChatTests(unittest.TestCase):
             self.assertEqual(out["model_used"], "direct-dispatch")
             self.assertIn("CVE-2026-66240", out["reply"]["content"])
 
+    def test_delete_and_clear_finished_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AgentChatManager(Path(tmp) / "agent_chat.sqlite3")
+            mgr_t = mgr.record_task(thread_id=None, task_type="manager_goal", title="M", status="completed", role="manager")
+            mgr.record_task(thread_id=None, task_type="agent_cve_hunt", title="C1", status="failed", role="cve_hunt", parent_task_id=mgr_t["id"])
+            running_t = mgr.record_task(thread_id=None, task_type="agent_triage", title="R1", status="running", role="triage")
+            mgr.clear_finished_tasks()
+            remaining = mgr.list_tasks()
+            self.assertEqual([t["id"] for t in remaining], [running_t["id"]])
+            mgr.delete_task(running_t["id"])
+            self.assertEqual(mgr.list_tasks(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

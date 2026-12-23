@@ -316,8 +316,22 @@ class InvestigationWebApp:
             )
         payload["product_keyword"] = kw
         res = self.investigate_cve(cve_id, payload)
-        verdict = str((res or {}).get("verdict") or (res or {}).get("summary") or "completed")
-        return {"summary": f"{cve_id} ({kw}): {verdict}", "result": res}
+        verdict = (res or {}).get("verdict")
+        if isinstance(verdict, dict):
+            exposure = str(verdict.get("exposure_status") or "COMPLETED")
+            sev = str(verdict.get("severity") or "")
+            action = str(verdict.get("recommended_next_action") or "").strip()
+            plugin_note = str(verdict.get("plugin_coverage_note") or "").strip()
+            parts = [f"**{cve_id}** (`{kw}`) — **{exposure}**" + (f" ({sev})" if sev else "")]
+            if action:
+                parts.append(action)
+            if plugin_note:
+                parts.append(plugin_note)
+            summary = "\n".join(parts)
+        else:
+            summary = f"**{cve_id}** (`{kw}`): {verdict or (res or {}).get('summary') or 'completed'}"
+        linked_job_id = str((res or {}).get("job_id") or "") or None
+        return {"summary": summary, "job_id": linked_job_id, "result": res}
 
     def _safe_job_status(self, job_id: str) -> dict[str, Any] | None:
         try:
@@ -3047,9 +3061,18 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     </div>
 
     <div id="activeAgentsPanel" hidden>
-      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap">
-        <span class="muted" style="font-size:.8rem">All spawned investigations, searches, rule tunes, and pending approvals.</span>
-        <button id="agentTasksRefreshBtn" type="button" class="secondary xs">Refresh</button>
+      <div class="btn-row" style="margin-top:0;margin-bottom:.6rem;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem">
+        <div style="display:flex;gap:.35rem;align-items:center;flex-wrap:wrap" id="agentTaskFilters">
+          <button type="button" class="xs active" data-filter="all">All</button>
+          <button type="button" class="xs secondary" data-filter="running">Running</button>
+          <button type="button" class="xs secondary" data-filter="pending_approval">Approvals</button>
+          <button type="button" class="xs secondary" data-filter="completed">Completed</button>
+          <button type="button" class="xs secondary" data-filter="failed">Failed</button>
+        </div>
+        <div style="display:flex;gap:.4rem;align-items:center">
+          <button id="agentTasksClearBtn" type="button" class="secondary xs">Clear Finished</button>
+          <button id="agentTasksRefreshBtn" type="button" class="secondary xs">Refresh</button>
+        </div>
       </div>
       <div id="agentTasksList"><span class="muted">No spawned agent tasks yet.</span></div>
     </div>
@@ -5585,15 +5608,21 @@ async function sendAgentMessage() {
   }
 }
 
+let agentTaskFilter = 'all';
+
 async function loadAgentTasks() {
   const container = byId('agentTasksList');
   try {
     const res = await fetch('/api/agent/tasks');
     if (!res.ok) return;
     const data = await res.json();
-    const tasks = data.tasks || [];
+    let tasks = data.tasks || [];
+    if (agentTaskFilter !== 'all') {
+      const matchIds = new Set(tasks.filter(t => String(t.status || '').toLowerCase() === agentTaskFilter).map(t => t.id));
+      tasks = tasks.filter(t => matchIds.has(t.id) || tasks.some(c => matchIds.has(c.id) && c.parent_task_id === t.id));
+    }
     if (!tasks.length) {
-      container.innerHTML = '<span class="muted">No spawned agent tasks yet.</span>';
+      container.innerHTML = '<span class="muted">No matching agent tasks.</span>';
       return;
     }
     const renderTaskCard = (t, isChild) => {
@@ -5605,7 +5634,13 @@ async function loadAgentTasks() {
         ? `<div class="btn-row" style="margin:0"><button type="button" class="xs success agent-approve-btn" data-id="${escHtml(t.id)}">Approve &amp; Apply</button><button type="button" class="xs danger agent-reject-btn" data-id="${escHtml(t.id)}">Reject</button></div>`
         : '';
       const openBtn = t.job_id
-        ? `<button type="button" class="xs secondary agent-open-job-btn" data-job="${escHtml(t.job_id)}">Open in Console</button>`
+        ? `<button type="button" class="xs secondary agent-open-job-btn" data-job="${escHtml(t.job_id)}">Open Report</button>`
+        : '';
+      const followUpBtn = (st !== 'running' && role !== 'manager')
+        ? `<button type="button" class="xs secondary agent-followup-btn" data-title="${escHtml(t.title)}" data-summary="${escHtml((t.summary || '').slice(0, 300))}">Follow up</button>`
+        : '';
+      const delBtn = st !== 'running'
+        ? `<button type="button" class="xs secondary agent-delete-task-btn" data-id="${escHtml(t.id)}" title="Remove task">×</button>`
         : '';
       const elapsed = typeof t.elapsed_seconds === 'number' ? `<span class="muted" style="font-size:.74rem">${t.elapsed_seconds}s</span>` : '';
       return `<div class="agent-task-card${isChild ? ' child' : ''}">
@@ -5614,10 +5649,12 @@ async function loadAgentTasks() {
             <span class="agent-role-badge ${escHtml(role)}">${escHtml(role.replace('_', ' '))}</span>
             <strong>${escHtml(t.title)}</strong>
           </div>
-          <div style="display:flex;gap:.4rem;align-items:center">
+          <div style="display:flex;gap:.35rem;align-items:center;flex-wrap:wrap">
             ${elapsed}
             <span class="badge ${pillCls}">${escHtml(st.replace('_', ' ').toUpperCase())}</span>
             ${openBtn}
+            ${followUpBtn}
+            ${delBtn}
           </div>
         </div>
         <div class="muted" style="font-size:.78rem;white-space:pre-wrap">${renderInlineMd(t.summary || t.task_type)}</div>
@@ -5644,6 +5681,22 @@ async function loadAgentTasks() {
     });
     container.querySelectorAll('.agent-reject-btn').forEach(btn => {
       btn.onclick = () => decideAgentTask(btn.dataset.id, 'reject');
+    });
+    container.querySelectorAll('.agent-delete-task-btn').forEach(btn => {
+      btn.onclick = async () => {
+        await fetch('/api/agent/tasks/' + encodeURIComponent(btn.dataset.id) + '/delete', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+        loadAgentTasks();
+      };
+    });
+    container.querySelectorAll('.agent-followup-btn').forEach(btn => {
+      btn.onclick = () => {
+        setActiveTab('agentChat');
+        const inp = byId('agentChatInput');
+        if (inp) {
+          inp.value = `Follow up on ${btn.dataset.title} (${btn.dataset.summary}): `;
+          inp.focus();
+        }
+      };
     });
     container.querySelectorAll('.agent-open-job-btn').forEach(btn => {
       btn.onclick = async () => {
@@ -5719,6 +5772,20 @@ byId('agentChatInput').addEventListener('keydown', ev => {
   if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendAgentMessage(); }
 });
 byId('agentTasksRefreshBtn').onclick = loadAgentTasks;
+byId('agentTasksClearBtn').onclick = async () => {
+  await fetch('/api/agent/tasks/clear-finished', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+  loadAgentTasks();
+};
+document.querySelectorAll('#agentTaskFilters button').forEach(btn => {
+  btn.onclick = () => {
+    agentTaskFilter = btn.dataset.filter;
+    document.querySelectorAll('#agentTaskFilters button').forEach(b => {
+      b.classList.toggle('active', b === btn);
+      b.classList.toggle('secondary', b !== btn);
+    });
+    loadAgentTasks();
+  };
+});
 // --- Single-Box Centered SPL Zoom Modal (click any of the 4 Correlation/Drilldown boxes) ---
 let activeZoomTargetId = null;
 let activeZoomReadOnly = true;
@@ -6213,6 +6280,16 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     res = self.app.agent_chat.delete_thread(match_thread_del.group(1))
                     self.send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if path == "/api/agent/tasks/clear-finished":
+                self.send_json(HTTPStatus.OK, self.app.agent_chat.clear_finished_tasks())
+                return
+            match_task_del = re.fullmatch(r"/api/agent/tasks/([A-Za-z0-9_-]+)/delete", path)
+            if match_task_del:
+                try:
+                    self.send_json(HTTPStatus.OK, self.app.agent_chat.delete_task(match_task_del.group(1)))
                 except ValueError as exc:
                     self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
