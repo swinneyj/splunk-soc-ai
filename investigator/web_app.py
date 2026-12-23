@@ -2564,6 +2564,8 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
 .rule-editor-card>summary{cursor:pointer;font-weight:700;color:#93c5fd;font-size:.9rem;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:.5rem;min-width:0}
 .rule-editor-card>summary::-webkit-details-marker{display:none}
 .rule-spl-area{width:100%;max-width:100%;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.77rem;line-height:1.5;background:#050a14;color:#e2e8f0;border:1px solid #26354d;border-radius:8px;padding:.6rem .75rem;resize:vertical;min-height:9rem;max-height:26rem;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;overflow-x:hidden;overflow-y:auto;tab-size:2;box-sizing:border-box}
+.spl-zoomable{cursor:zoom-in;transition:border-color .15s,box-shadow .15s}
+.spl-zoomable:hover{border-color:rgba(56,189,248,.6);box-shadow:0 0 0 1px rgba(56,189,248,.22)}
 .rule-spl-area:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 2px rgba(56,189,248,.18)}
 .diff-view{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.76rem;line-height:1.42;background:#050a14;border:1px solid #26354d;border-radius:8px;padding:.55rem .7rem;overflow:auto;max-height:18rem;margin:.35rem 0 .6rem}
 .diff-line{white-space:pre-wrap;word-break:break-word;padding:0 .35rem;border-radius:3px}
@@ -3027,14 +3029,14 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <div class="spl-split-grid">
             <div class="spl-split-col">
               <label for="ruleSearchOrig" style="margin:0;font-size:.73rem;color:#94a3b8">Original</label>
-              <textarea id="ruleSearchOrig" class="rule-spl-area spl-area-ro" readonly spellcheck="false" placeholder="Load a rule to view original correlation SPL..."></textarea>
+              <textarea id="ruleSearchOrig" class="rule-spl-area spl-area-ro spl-zoomable" readonly spellcheck="false" title="Click to expand in centered view" placeholder="Load a rule to view original correlation SPL..."></textarea>
             </div>
             <div class="spl-split-col">
               <div style="display:flex;justify-content:space-between;align-items:center">
                 <label for="ruleSearchEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
                 <button type="button" class="secondary xs" id="copySearchFromOrigBtn" style="padding:.12rem .42rem;font-size:.68rem">Copy from Original</button>
               </div>
-              <textarea id="ruleSearchEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested."></textarea>
+              <textarea id="ruleSearchEdit" class="rule-spl-area spl-zoomable" spellcheck="false" title="Click to expand in centered view" placeholder="No tuning suggested."></textarea>
             </div>
           </div>
           <div class="spl-split-head" style="margin-top:.7rem">
@@ -3044,14 +3046,14 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
           <div class="spl-split-grid">
             <div class="spl-split-col">
               <label for="ruleDrilldownOrig" style="margin:0;font-size:.73rem;color:#94a3b8">Original</label>
-              <textarea id="ruleDrilldownOrig" class="rule-spl-area spl-area-ro" readonly spellcheck="false" placeholder="Load a rule to view original drilldown SPL..."></textarea>
+              <textarea id="ruleDrilldownOrig" class="rule-spl-area spl-area-ro spl-zoomable" readonly spellcheck="false" title="Click to expand in centered view" placeholder="Load a rule to view original drilldown SPL..."></textarea>
             </div>
             <div class="spl-split-col">
               <div style="display:flex;justify-content:space-between;align-items:center">
                 <label for="ruleDrilldownEdit" style="margin:0;font-size:.73rem;color:#7dd3fc">Suggested / Proposed</label>
                 <button type="button" class="secondary xs" id="copyDdFromOrigBtn" style="padding:.12rem .42rem;font-size:.68rem">Copy from Original</button>
               </div>
-              <textarea id="ruleDrilldownEdit" class="rule-spl-area" spellcheck="false" placeholder="No tuning suggested."></textarea>
+              <textarea id="ruleDrilldownEdit" class="rule-spl-area spl-zoomable" spellcheck="false" title="Click to expand in centered view" placeholder="No tuning suggested."></textarea>
             </div>
           </div>
           <div id="ruleDiffContainer" hidden style="margin-top:.6rem">
@@ -3140,6 +3142,28 @@ summary{cursor:pointer;color:var(--muted);font-size:.82rem}
     <div class="spl-modal-foot" style="justify-content:flex-end;gap:.55rem">
       <button type="button" class="secondary xs" id="editNotableCloseBtn">Close</button>
       <button type="button" class="xs" id="editNotableSaveBtn" style="background:#2563eb;border-color:#3b82f6;color:#fff;font-weight:600;padding:.45rem 1rem">Save Changes</button>
+    </div>
+  </div>
+</div>
+<div class="spl-modal-backdrop" id="splZoomModal" hidden>
+  <div class="spl-modal" role="dialog" aria-modal="true" aria-labelledby="splZoomTitle" style="width:min(92vw,1180px);height:82vh">
+    <div class="spl-modal-head">
+      <div>
+        <strong id="splZoomTitle" style="color:#f1f5f9;font-size:.98rem">SPL View</strong>
+        <div class="muted" id="splZoomSubtitle" style="font-size:.75rem"></div>
+      </div>
+      <div class="btn-row" style="margin:0">
+        <button type="button" class="secondary xs" id="splZoomFormatBtn">Format SPL</button>
+        <button type="button" class="xs" id="splZoomCopyBtn">Copy SPL</button>
+        <button type="button" class="secondary xs" id="splZoomCloseBtn">Close (Esc)</button>
+      </div>
+    </div>
+    <div class="spl-modal-body" style="padding:.85rem 1rem">
+      <textarea id="splZoomArea" class="rule-spl-area" spellcheck="false" style="flex:1;height:100%;max-height:none;min-height:18rem;font-size:.84rem;line-height:1.58"></textarea>
+    </div>
+    <div class="spl-modal-foot" style="justify-content:space-between">
+      <span class="muted" id="splZoomModeNote" style="font-size:.76rem"></span>
+      <button type="button" class="secondary xs" id="splZoomDoneBtn">Done</button>
     </div>
   </div>
 </div>
@@ -4894,6 +4918,7 @@ byId('splModalApproveCheckbox').onchange = syncApprovalButtons;
 byId('splExpandModal').onclick = ev => { if (ev.target === byId('splExpandModal')) closeSplExpandModal(); };
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
+    closeSplZoomModal();
     closeSplExpandModal();
     closeEditNotableModal();
   }
@@ -5151,6 +5176,90 @@ byId('jumpToRuleEditorBtn').onclick = async () => {
 };
 ['modelSelect', 'thinkingEffort', 'conclusionModelSelect'].forEach(id => {
   if (byId(id)) byId(id).addEventListener('change', updateModelConfigSummary);
+});
+
+// --- Single-Box Centered SPL Zoom Modal (click any of the 4 Correlation/Drilldown boxes) ---
+let activeZoomTargetId = null;
+let activeZoomReadOnly = true;
+
+function openSplZoomModal(sourceId, title, subtitle, readOnly) {
+  const src = byId(sourceId);
+  if (!src) return;
+  activeZoomTargetId = sourceId;
+  activeZoomReadOnly = Boolean(readOnly);
+  byId('splZoomTitle').textContent = title;
+  byId('splZoomSubtitle').textContent = subtitle || (loadedRuleDef ? loadedRuleDef.title : '');
+  const area = byId('splZoomArea');
+  area.value = src.value || '';
+  area.readOnly = activeZoomReadOnly;
+  area.classList.toggle('spl-area-ro', activeZoomReadOnly);
+  byId('splZoomModeNote').textContent = activeZoomReadOnly
+    ? 'Read-only original from Splunk. Use Copy SPL to copy.'
+    : 'Editable — changes sync back to the Rule Editor automatically.';
+  byId('splZoomCopyBtn').textContent = 'Copy SPL';
+  byId('splZoomModal').hidden = false;
+  setTimeout(() => area.focus(), 20);
+}
+
+function closeSplZoomModal() {
+  const modal = byId('splZoomModal');
+  if (!modal || modal.hidden) return;
+  if (activeZoomTargetId && !activeZoomReadOnly) {
+    const src = byId(activeZoomTargetId);
+    if (src && src.value !== byId('splZoomArea').value) {
+      src.value = byId('splZoomArea').value;
+      autoSizeSplArea(src);
+      resetRuleApproval();
+    }
+  }
+  modal.hidden = true;
+  activeZoomTargetId = null;
+}
+
+byId('splZoomArea').addEventListener('input', () => {
+  if (activeZoomTargetId && !activeZoomReadOnly) {
+    const src = byId(activeZoomTargetId);
+    if (src) {
+      src.value = byId('splZoomArea').value;
+      resetRuleApproval();
+    }
+  }
+});
+byId('splZoomFormatBtn').onclick = () => {
+  const area = byId('splZoomArea');
+  area.value = formatSplPretty(area.value);
+  if (activeZoomTargetId && !activeZoomReadOnly) {
+    const src = byId(activeZoomTargetId);
+    if (src) { src.value = area.value; resetRuleApproval(); }
+  }
+};
+byId('splZoomCopyBtn').onclick = async () => {
+  const text = byId('splZoomArea').value || '';
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (_) {
+    const area = byId('splZoomArea');
+    area.select();
+    document.execCommand('copy');
+  }
+  byId('splZoomCopyBtn').textContent = 'Copied!';
+  setTimeout(() => { byId('splZoomCopyBtn').textContent = 'Copy SPL'; }, 1200);
+};
+byId('splZoomCloseBtn').onclick = closeSplZoomModal;
+byId('splZoomDoneBtn').onclick = closeSplZoomModal;
+byId('splZoomModal').onclick = ev => { if (ev.target === byId('splZoomModal')) closeSplZoomModal(); };
+
+[
+  ['ruleSearchOrig', 'Correlation Search — Original', true],
+  ['ruleSearchEdit', 'Correlation Search — Suggested / Proposed', false],
+  ['ruleDrilldownOrig', 'Drilldown Search — Original', true],
+  ['ruleDrilldownEdit', 'Drilldown Search — Suggested / Proposed', false],
+].forEach(([id, label, ro]) => {
+  const el = byId(id);
+  if (!el) return;
+  el.addEventListener('click', () => {
+    openSplZoomModal(id, label, loadedRuleDef ? loadedRuleDef.title : '', ro);
+  });
 });
 </script>
 </body>
