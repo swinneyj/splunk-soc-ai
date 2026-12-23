@@ -188,7 +188,7 @@ class AgentChatTests(unittest.TestCase):
                 self.n = 0
 
             def complete_json(self, system: str, user: str):
-                if "Findings Analyst" in system:
+                if "Findings Analyst SOC sub-agent" in system:
                     captured_prompts.append(user)
                     return {"summary": "2 of 2 alerts are PID-reuse false positives; prioritize tuning Rule A."}
                 self.n += 1
